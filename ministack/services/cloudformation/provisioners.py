@@ -701,8 +701,16 @@ _CUSTOM_NAME_REPLACEMENT = {
     "AWS::Cognito::UserPoolDomain": {"name": "Domain", "exists": "Domain already exists"},
     "AWS::Events::Archive": {"name": "ArchiveName"},
     # BudgetName sits inside the Budget property. Only NotificationsWithSubscribers
-    # can change under a kept name: Budget updates in place.
-    "AWS::Budgets::Budget": {"name": ["Budget", "BudgetName"]},
+    # can change under a kept name: Budget updates in place. Recorded from a real
+    # account (us-east-1, 2026-12-11): the replacement's create fails in the Budgets
+    # handler on the taken name, not with the custom-named-resource sentence.
+    "AWS::Budgets::Budget": {
+        "name": ["Budget", "BudgetName"],
+        "exists": ('Resource handler returned message: "A budget or resource with the same name but a '
+                   'different internalId already exists. (Service: Budgets, Status Code: 400, '
+                   'Request ID: {request_id}) (SDK Attempt Count: 1)" '
+                   "(RequestToken: {request_token}, HandlerErrorCode: AlreadyExists)"),
+    },
     "AWS::Pipes::Pipe": {
         "name": "Name",
         "requires_replacement": _requires_replacement_pipes,
@@ -997,7 +1005,8 @@ def _replace_resource(resource_type, physical_id, old_props, new_props,
     """Create the resource anew under a new generated name."""
     name = _kept_custom_name(resource_type, old_props, new_props)
     if name:
-        raise ValueError(_CUSTOM_NAME_REPLACEMENT[resource_type]["exists"].format(name=name))
+        raise ValueError(_CUSTOM_NAME_REPLACEMENT[resource_type]["exists"].format(
+            name=name, request_id=new_uuid(), request_token=new_uuid()))
     # Not reset: the caller keeps the seed on the resource record.
     _NAME_SEED.set(new_uuid()[:8])
     created = _provision_resource(resource_type, logical_id or physical_id,
@@ -14250,8 +14259,25 @@ def _budget_notification_entries(props):
     return entries
 
 
+_BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
 def _budget_name(logical_id, props, stack_name):
-    return (props.get("Budget") or {}).get("BudgetName") or _physical_name(stack_name, logical_id, max_len=100)
+    """The explicit BudgetName, else the name a real account generated (us-east-1,
+    2026-12-11): ``{LogicalId}-{region}-{12 alphanumerics}``, with no stack name. The
+    suffix is derived from the stack and logical id (and the replacement seed) so an
+    update recomputes the same name, as ``_physical_name`` does."""
+    explicit = (props.get("Budget") or {}).get("BudgetName")
+    if explicit:
+        return explicit
+    seed = _NAME_SEED.get()
+    digest = int.from_bytes(hashlib.sha256(f"{stack_name}:{logical_id}:{seed}".encode()).digest(), "big")
+    suffix = ""
+    for _ in range(12):
+        digest, index = divmod(digest, len(_BASE62))
+        suffix += _BASE62[index]
+    tail = f"-{get_region()}-{suffix}"
+    return logical_id[:100 - len(tail)] + tail
 
 
 def _budget_call(fn, data, action):

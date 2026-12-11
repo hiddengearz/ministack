@@ -1,4 +1,5 @@
 import base64
+import datetime
 import io
 import json
 import os
@@ -40210,7 +40211,7 @@ def test_cfn_budgets_budget_create_reads_back_through_the_budgets_api(cfn):
         assert _output(stack, "Ref") == name
         budget = budgets.describe_budget(AccountId=account, BudgetName=name)["Budget"]
         assert (budget["BudgetType"], budget["TimeUnit"]) == ("COST", "MONTHLY")
-        assert budget["BudgetLimit"] == {"Amount": "100", "Unit": "USD"}
+        assert budget["BudgetLimit"] == {"Amount": "100.0", "Unit": "USD"}
         assert budget["CostFilters"] == {"Service": ["Amazon Elastic Compute Cloud - Compute"]}
         notes = budgets.describe_notifications_for_budget(AccountId=account, BudgetName=name)["Notifications"]
         assert [(n["NotificationType"], n["ComparisonOperator"], n["Threshold"]) for n in notes] == [
@@ -40237,8 +40238,16 @@ def test_cfn_budgets_budget_without_a_name_gets_a_generated_one(cfn):
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
         name = _output(stack, "Ref")
-        assert name and ":" not in name and "\\" not in name
-        assert budgets.describe_budget(AccountId=account, BudgetName=name)["Budget"]["BudgetName"] == name
+        # Recorded from a real account (us-east-1, 2026-12-11): {LogicalId}-{region}-{12 alphanumerics},
+        # with no stack name in it.
+        assert re.fullmatch(r"B-us-east-1-[A-Za-z0-9]{12}", name), name
+        budget = budgets.describe_budget(AccountId=account, BudgetName=name)["Budget"]
+        assert budget["BudgetName"] == name
+        # No TimePeriod in the template: Start is the first of the month (UTC), End 2087-06-15
+        # (recorded from a real account, 2026-12-11).
+        start = budget["TimePeriod"]["Start"].astimezone(datetime.timezone.utc)
+        assert (start.day, start.hour) == (1, 0)
+        assert budget["TimePeriod"]["End"].timestamp() == 3706473600
     finally:
         _delete_cfn_test_stack(cfn, stack_name)
 
@@ -40261,7 +40270,7 @@ def test_cfn_budgets_budget_budget_and_tags_update_in_place(cfn):
         assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
         assert _output(stack, "Ref") == name
         budget = budgets.describe_budget(AccountId=account, BudgetName=name)["Budget"]
-        assert budget["BudgetLimit"]["Amount"] == "250"
+        assert budget["BudgetLimit"]["Amount"] == "250.0"
         assert budget["CostFilters"] == {"Region": ["us-east-1"]}
         assert budgets.list_tags_for_resource(ResourceARN=arn)["ResourceTags"] == [
             {"Key": "team", "Value": "platform"}]
@@ -40296,8 +40305,9 @@ def test_cfn_budgets_budget_notification_change_replaces_a_generated_name(cfn):
 
 
 def test_cfn_budgets_budget_notification_change_with_a_kept_name_fails(cfn):
-    """A replacement of a budget that keeps its BudgetName fails with CloudFormation's custom-named
-    resource sentence and the original budget stays as it was."""
+    """Recorded from a real account (us-east-1, 2026-12-11): replacing a budget that keeps its BudgetName
+    fails in the Budgets handler with AlreadyExists, not CloudFormation's custom-named resource sentence,
+    and the stack rolls back with the original budget intact."""
     budgets = make_client("budgets")
     account = make_client("sts").get_caller_identity()["Account"]
     name = f"cfn-budget-{_uuid_mod.uuid4().hex[:8]}"
@@ -40311,9 +40321,11 @@ def test_cfn_budgets_budget_notification_change_with_a_kept_name_fails(cfn):
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE", stack["StackStatus"]
         reasons = _stack_event_reasons(cfn, stack_name)
-        assert ("CloudFormation cannot update a stack when a custom-named resource requires replacing. "
-                f"Rename {name} and update the stack again.") in reasons
-        assert "b'" not in reasons
+        assert ('Resource handler returned message: "A budget or resource with the same name but a different '
+                'internalId already exists. (Service: Budgets, Status Code: 400, Request ID: ') in reasons
+        assert "HandlerErrorCode: AlreadyExists" in reasons
+        assert "The following resource(s) failed to update: [B]." in reasons
+        assert "custom-named resource" not in reasons
         notes = budgets.describe_notifications_for_budget(AccountId=account, BudgetName=name)["Notifications"]
         assert [n["Threshold"] for n in notes] == [80.0]
     finally:
