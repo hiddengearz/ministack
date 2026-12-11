@@ -1,3 +1,5 @@
+import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -1667,11 +1669,20 @@ def test_put_image_repeat_on_immutable_repository_is_image_already_exists(ecr):
         ecr.delete_repository(repositoryName=name, force=True)
 
 
-# ── ECR_REGISTRY_HOST: a registry a Docker client on this machine can reach ──
-# On AWS, repositoryUri and proxyEndpoint name <account>.dkr.ecr.<region>.amazonaws.com. Docker
-# resolves that name to the real service, so `docker login` there answers 400 and image
-# publishing (CDK DockerImageAsset) cannot reach MiniStack. ECR_REGISTRY_HOST names the
-# host:port clients push to instead; unset keeps the AWS names.
+# ── ECR_REGISTRY_HOST: a registry a stock Docker client on this machine can push to ──
+# On AWS, repositoryUri and proxyEndpoint name <account>.dkr.ecr.<region>.amazonaws.com. A Docker
+# client resolves that to the real service, and a stock daemon pushes over plain HTTP only to a
+# loopback host, so image publishing (CDK DockerImageAsset) cannot reach MiniStack. ECR_REGISTRY_HOST
+# names the host:port clients push to instead and the account and region travel in the (opaque)
+# authorization token; unset keeps the AWS names and token.
+
+def _basic(password):
+    return {"authorization": "Basic " + base64.b64encode(f"AWS:{password}".encode()).decode()}
+
+
+def _registry_get(path, headers):
+    return asyncio.run(ecr_svc.handle_registry_request("GET", path, headers, b"", {}))
+
 
 def test_ecr_registry_host_unset_keeps_aws_names(ecr_module_state, monkeypatch):
     monkeypatch.delenv("ECR_REGISTRY_HOST", raising=False)
@@ -1679,6 +1690,7 @@ def test_ecr_registry_host_unset_keeps_aws_names(ecr_module_state, monkeypatch):
     assert repo["repositoryUri"] == "000000000000.dkr.ecr.us-east-1.amazonaws.com/aws-names"
     auth = _body(ecr_svc._get_authorization_token({}))["authorizationData"][0]
     assert auth["proxyEndpoint"] == "https://000000000000.dkr.ecr.us-east-1.amazonaws.com"
+    assert base64.b64decode(auth["authorizationToken"]) == b"AWS:ministack-auth-token"
     url = _body(ecr_svc._get_download_url_for_layer({"repositoryName": "aws-names", "layerDigest": "sha256:ab"}))
     assert url["downloadUrl"] == "https://000000000000.dkr.ecr.us-east-1.amazonaws.com/v2/aws-names/blobs/sha256:ab"
 
@@ -1700,3 +1712,54 @@ def test_ecr_registry_host_uses_https_with_use_ssl(ecr_module_state, monkeypatch
     monkeypatch.setenv("USE_SSL", "1")
     auth = _body(ecr_svc._get_authorization_token({}))["authorizationData"][0]
     assert auth["proxyEndpoint"] == "https://registry.example.test:4566"
+
+
+def test_ecr_registry_host_token_binds_account_and_region(ecr_module_state, monkeypatch):
+    monkeypatch.setenv("ECR_REGISTRY_HOST", "localhost:4566")
+    with request_scope("111111111111", "eu-west-1"):
+        token = _body(ecr_svc._get_authorization_token({}))["authorizationData"][0]["authorizationToken"]
+    user, _, password = base64.b64decode(token).decode().partition(":")
+    assert user == "AWS"
+    assert ecr_svc._token_scope_hint({"authorization": f"Basic {token}"}) == ("111111111111", "eu-west-1")
+
+
+def test_ecr_registry_host_token_scopes_registry_requests(ecr_module_state, monkeypatch):
+    monkeypatch.setenv("ECR_REGISTRY_HOST", "localhost:4566")
+    with request_scope("111111111111", "eu-west-1"):
+        _create_repository("tenant-repo")
+        token = _body(ecr_svc._get_authorization_token({}))["authorizationData"][0]["authorizationToken"]
+    bound = {"host": "localhost:4566", "authorization": f"Basic {token}"}
+    assert "tenant-repo" in json.loads(_registry_get("/v2/_catalog", bound)[2])["repositories"]
+    # No recognisable token: the request keeps its ambient scope, as before.
+    for headers in ({"host": "localhost:4566", **_basic("ministack-auth-token")},
+                    {"host": "localhost:4566", "authorization": "Basic !!"}):
+        assert "tenant-repo" not in json.loads(_registry_get("/v2/_catalog", headers)[2])["repositories"]
+    # An AWS-shaped Host still wins over the token.
+    aws_host = {"host": "000000000000.dkr.ecr.us-east-1.amazonaws.com", "authorization": f"Basic {token}"}
+    assert "tenant-repo" not in json.loads(_registry_get("/v2/_catalog", aws_host)[2])["repositories"]
+
+
+def test_ecr_registry_host_challenges_for_credentials(ecr_module_state, monkeypatch):
+    monkeypatch.delenv("ECR_REGISTRY_HOST", raising=False)
+    assert _registry_get("/v2/", {"host": "localhost:4566"})[0] == 200
+    assert _registry_get("/v2/", {})[0] == 200
+    monkeypatch.setenv("ECR_REGISTRY_HOST", "localhost:4566")
+    for path in ("/v2/", "/v2/_catalog"):
+        status, headers, _body = _registry_get(path, {"host": "localhost:4566"})
+        assert (status, headers["WWW-Authenticate"]) == (401, 'Basic realm="ministack"')
+        assert _registry_get(path, {"host": "localhost:4566", **_basic("x")})[0] == 200
+    # An AWS-named host carries its own tenant and is not challenged.
+    assert _registry_get("/v2/", {"host": "000000000000.dkr.ecr.us-east-1.amazonaws.com"})[0] == 200
+
+
+def test_ecr_registry_host_held_image_resolves_in_callers_scope(ecr_module_state, monkeypatch):
+    monkeypatch.setenv("ECR_REGISTRY_HOST", "localhost:4566")
+    with request_scope("111111111111", "eu-west-1"):
+        ecr_svc._repositories["held-local"] = {"repositoryName": "held-local"}
+        assert ecr_svc._held_image("localhost:4566/held-local:v1") == ("111111111111", "eu-west-1", "held-local", "v1")
+    with request_scope("222222222222", "us-west-2"):
+        assert ecr_svc._held_image("localhost:4566/held-local:v1") is None
+    assert ecr_svc._held_image("localhost:4566/held-local:v1") is None
+    monkeypatch.delenv("ECR_REGISTRY_HOST")
+    with request_scope("111111111111", "eu-west-1"):
+        assert ecr_svc._held_image("localhost:4566/held-local:v1") is None

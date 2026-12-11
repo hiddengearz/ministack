@@ -8,7 +8,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
-- **ECR — `ECR_REGISTRY_HOST`** — `repositoryUri`, the `proxyEndpoint` of `GetAuthorizationToken` and the `downloadUrl` of `GetDownloadUrlForLayer` name `<account>.dkr.ecr.<region>.amazonaws.com`, which Docker resolves to the real service: `docker login` answered `400 Bad Request` and CDK `DockerImageAsset` publishing failed. Set `ECR_REGISTRY_HOST` to the `host[:port]` your Docker client reaches MiniStack on (for example `localhost:4566`) and those fields name it, with `http://` or, under `USE_SSL`, `https://`. Unset, nothing changes.
+- **ECR — `ECR_REGISTRY_HOST`** — `repositoryUri`, the `proxyEndpoint` of `GetAuthorizationToken` and the `downloadUrl` of `GetDownloadUrlForLayer` name `<account>.dkr.ecr.<region>.amazonaws.com`, which a Docker client resolves to the real service, and a stock Docker daemon pushes over plain HTTP only to a loopback host: `docker login` answered `400 Bad Request` and CDK `DockerImageAsset` publishing failed. Set `ECR_REGISTRY_HOST` to the `host[:port]` your Docker client reaches MiniStack on (for example `localhost:4566`) and those fields name it, with `http://` or, under `USE_SSL`, `https://`. The account and region travel in the `GetAuthorizationToken` password (the registry challenges for Basic credentials), so accounts and regions stay isolated, and `<host>/<repo>:<tag>` images are held images of the caller's account and region. Unset, nothing changes.
 
 ## [1.6.1] — 2026-12-10
 
