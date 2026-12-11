@@ -816,6 +816,12 @@ _CUSTOM_NAME_REPLACEMENT = {
             old.get("Scope", "REGIONAL") != new.get("Scope", "REGIONAL")
         ),
     },
+    "AWS::WAFv2::IPSet": {
+        "name": "Name",
+        "requires_replacement": lambda old, new: (
+            old.get("Scope", "REGIONAL") != new.get("Scope", "REGIONAL")
+        ),
+    },
     "AWS::EKS::Cluster": {
         "name": "Name",
         "requires_replacement": lambda old, new: (
@@ -12174,6 +12180,53 @@ def _waf_web_acl_update(physical_id, old_props, new_props, stack_name,
 
 
 # ---------------------------------------------------------------------------
+# WAFv2 IPSet
+# ---------------------------------------------------------------------------
+
+def _waf_ip_set_create(logical_id, props, stack_name):
+    name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=128)
+    try:
+        uid, arn, record = _waf.create_ip_set_record(name, props.get("Scope", "REGIONAL"), props)
+    except _waf.DuplicateItemError as exc:
+        raise ValueError(f"WAFDuplicateItemException: IPSet {exc} already exists") from exc
+    # Ref is "name|id|scope" (aws-resource-wafv2-ipset).
+    return f"{name}|{uid}|{record['Scope']}", {"Arn": arn, "Id": uid}
+
+
+def _waf_ip_set_delete(physical_id, props):
+    _name, uid, scope = _waf_web_acl_parts(physical_id, props)
+    _waf.delete_ip_set_record(uid, scope)
+
+
+def _waf_ip_set_update(physical_id, old_props, new_props, stack_name,
+                       logical_id=None):
+    """Update an IP set in place, keeping its id and ARN so a web ACL rule's
+    ``IPSetReferenceStatement`` keeps pointing at a live set. ``Addresses``,
+    ``Description`` and ``IPAddressVersion`` are "Update requires: No
+    interruption" on the resource reference
+    (https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-wafv2-ipset.html);
+    ``Name`` and ``Scope`` require replacement, which ``_update_resource``
+    performs before this runs. ``Tags`` are left alone for the reason given
+    on ``_waf_web_acl_update``."""
+    name = new_props.get("Name") or _physical_name(
+        stack_name, logical_id or physical_id, max_len=128)
+    _old_name, uid, scope = _waf_web_acl_parts(physical_id, old_props)
+    ipset = _waf.ip_set_record(uid, scope)
+    replaced = _rename_replacement(
+        physical_id, old_props, new_props, stack_name, logical_id,
+        name, ipset.get("Name") if ipset else None,
+        _waf_ip_set_create, _waf_ip_set_delete,
+    )
+    if replaced is not None:
+        return replaced
+
+    if ipset["IPAddressVersion"] != new_props.get("IPAddressVersion", "IPV4"):
+        raise ValueError("IPAddressVersion cannot be changed on an existing IPSet")
+    _waf.update_ip_set_record(ipset, new_props)
+    return physical_id, {"Arn": ipset["ARN"], "Id": uid}
+
+
+# ---------------------------------------------------------------------------
 # CloudFront Origin Access Identity
 # ---------------------------------------------------------------------------
 
@@ -15680,6 +15733,7 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
         "IpAddressType",
     ),
     "AWS::WAFv2::WebACL": ("Name", "Scope"),
+    "AWS::WAFv2::IPSet": ("Name", "Scope"),
     "AWS::CertificateManager::Certificate": _ACM_REPLACEMENT_PROPERTIES,
     "AWS::CloudFront::Function": ("Name",),
     "AWS::CodeDeploy::Application": ("ApplicationName", "ComputePlatform"),
@@ -16646,6 +16700,12 @@ _RESOURCE_HANDLERS = {
         "update": _waf_web_acl_update,
         "update_with_logical_id": True,
         "delete": _waf_web_acl_delete,
+    },
+    "AWS::WAFv2::IPSet": {
+        "create": _waf_ip_set_create,
+        "update": _waf_ip_set_update,
+        "update_with_logical_id": True,
+        "delete": _waf_ip_set_delete,
     },
     "AWS::CloudFront::CloudFrontOriginAccessIdentity": {
         "create": _cf_oai_create,

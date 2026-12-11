@@ -1149,3 +1149,31 @@ def test_cfn_byte_match_search_string_becomes_base64():
              {"Statement": {"ByteMatchStatement": {"SearchStringBase64": "YmFk"}}}]
     assert [r["Statement"]["ByteMatchStatement"] for r in waf_service.api_rules_from_cfn(rules)] == [
         {"SearchString": "YmFk"}] * 2
+
+
+def test_cfn_ip_set_reference_arn_becomes_the_api_arn():
+    arn = "arn:aws:wafv2:us-east-1:000000000000:regional/ipset/s/11111111-1111-1111-1111-111111111111"
+    rules = [{"Statement": {"IPSetReferenceStatement": {"Arn": arn, "IPSetForwardedIPConfig": {"Position": "ANY"}}}}]
+    assert waf_service.api_rules_from_cfn(rules)[0]["Statement"]["IPSetReferenceStatement"] == {
+        "ARN": arn, "IPSetForwardedIPConfig": {"Position": "ANY"}}
+
+
+def test_waf_ip_set_update_and_delete_require_the_current_lock_token(wafv2):
+    """UpdateIPSet and DeleteIPSet take the LockToken from GetIPSet and fail with
+    WAFOptimisticLockException when it is stale (AWS WAFV2 API reference)."""
+    name = f"lock-ipset-{_uuid_mod.uuid4().hex[:8]}"
+    created = wafv2.create_ip_set(Name=name, Scope="REGIONAL", IPAddressVersion="IPV4",
+                                  Addresses=["192.0.2.0/24"])["Summary"]
+    stale = created["LockToken"]
+    nxt = wafv2.update_ip_set(Name=name, Scope="REGIONAL", Id=created["Id"],
+                              Addresses=["198.51.100.0/24"], LockToken=stale)["NextLockToken"]
+    assert nxt != stale
+
+    with pytest.raises(wafv2.exceptions.WAFOptimisticLockException):
+        wafv2.update_ip_set(Name=name, Scope="REGIONAL", Id=created["Id"],
+                            Addresses=["203.0.113.0/24"], LockToken=stale)
+    with pytest.raises(wafv2.exceptions.WAFOptimisticLockException):
+        wafv2.delete_ip_set(Name=name, Scope="REGIONAL", Id=created["Id"], LockToken=stale)
+    assert wafv2.get_ip_set(Name=name, Scope="REGIONAL", Id=created["Id"])["IPSet"]["Addresses"] == [
+        "198.51.100.0/24"]
+    wafv2.delete_ip_set(Name=name, Scope="REGIONAL", Id=created["Id"], LockToken=nxt)
