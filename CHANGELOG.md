@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **CloudFormation — `AWS::Budgets::Budget`** — a stack creates the budget, its `NotificationsWithSubscribers` and `ResourceTags` through the Budgets service, so `DescribeBudget`, `DescribeBudgets`, `DescribeNotificationsForBudget`, `DescribeSubscribersForNotification` and `ListTagsForResource` read them back. `Ref` is the budget name (generated when `BudgetName` is omitted); the type has no `Fn::GetAtt` attributes. `Budget` and `ResourceTags` update in place; a new `BudgetName` or a changed `NotificationsWithSubscribers` replaces the budget, and a replacement that keeps its `BudgetName` fails because the new budget is created before the old one is deleted. `TimePeriod` accepts epoch seconds or an ISO 8601 date.
+
 ## [1.6.1] — 2026-12-10
 
 ### Added
