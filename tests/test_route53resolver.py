@@ -1,0 +1,378 @@
+import json
+import time
+import uuid
+
+import pytest
+from botocore.exceptions import ClientError
+
+
+def _name(prefix="fw"):
+    return f"{prefix}-{uuid.uuid4().hex[:8]}"
+
+
+def _code(exc):
+    return exc.value.response["Error"]["Code"]
+
+
+def _domain_list(r53r, domains=None):
+    resp = r53r.create_firewall_domain_list(CreatorRequestId=_name("req"), Name=_name("dl"))
+    dl = resp["FirewallDomainList"]
+    if domains:
+        r53r.update_firewall_domains(FirewallDomainListId=dl["Id"], Operation="ADD", Domains=domains)
+    return dl
+
+
+def _rule_group(r53r):
+    return r53r.create_firewall_rule_group(CreatorRequestId=_name("req"), Name=_name("rg"))["FirewallRuleGroup"]
+
+
+def _vpc(ec2):
+    return ec2.create_vpc(CidrBlock="10.77.0.0/16")["Vpc"]["VpcId"]
+
+
+# ---------------------------------------------------------------------------
+# Domain lists
+# ---------------------------------------------------------------------------
+
+def test_domain_list_create_get_list_delete(route53resolver):
+    r53r = route53resolver
+    req = _name("req")
+    name = _name("dl")
+    dl = r53r.create_firewall_domain_list(
+        CreatorRequestId=req, Name=name, Tags=[{"Key": "team", "Value": "sec"}])["FirewallDomainList"]
+    assert dl["Id"].startswith("rslvr-fdl-")
+    assert dl["Arn"].endswith(f":firewall-domain-list/{dl['Id']}")
+    assert dl["Arn"].startswith("arn:aws:route53resolver:")
+    assert dl["Name"] == name
+    assert dl["CreatorRequestId"] == req
+    assert dl["DomainCount"] == 0
+    assert dl["Status"] == "COMPLETE"
+    assert dl["CreationTime"] and dl["ModificationTime"]
+
+    got = r53r.get_firewall_domain_list(FirewallDomainListId=dl["Id"])["FirewallDomainList"]
+    assert got == dl
+    listed = r53r.list_firewall_domain_lists()["FirewallDomainLists"]
+    entry = next(d for d in listed if d["Id"] == dl["Id"])
+    assert entry == {"Id": dl["Id"], "Arn": dl["Arn"], "Name": name, "CreatorRequestId": req}
+    assert r53r.list_tags_for_resource(ResourceArn=dl["Arn"])["Tags"] == [{"Key": "team", "Value": "sec"}]
+
+    deleted = r53r.delete_firewall_domain_list(FirewallDomainListId=dl["Id"])["FirewallDomainList"]
+    assert deleted["Id"] == dl["Id"]
+    with pytest.raises(ClientError) as exc:
+        r53r.get_firewall_domain_list(FirewallDomainListId=dl["Id"])
+    assert _code(exc) == "ResourceNotFoundException"
+    with pytest.raises(ClientError) as exc:
+        r53r.delete_firewall_domain_list(FirewallDomainListId=dl["Id"])
+    assert _code(exc) == "ResourceNotFoundException"
+
+
+def test_update_and_list_firewall_domains(route53resolver):
+    r53r = route53resolver
+    dl = _domain_list(r53r)
+    resp = r53r.update_firewall_domains(
+        FirewallDomainListId=dl["Id"], Operation="ADD", Domains=["bad.example.com", "*.evil.example"])
+    assert resp["Id"] == dl["Id"] and resp["Name"] == dl["Name"] and resp["Status"] == "COMPLETE"
+    assert sorted(r53r.list_firewall_domains(FirewallDomainListId=dl["Id"])["Domains"]) == [
+        "*.evil.example", "bad.example.com"]
+    assert r53r.get_firewall_domain_list(FirewallDomainListId=dl["Id"])["FirewallDomainList"]["DomainCount"] == 2
+
+    r53r.update_firewall_domains(FirewallDomainListId=dl["Id"], Operation="REMOVE", Domains=["bad.example.com"])
+    assert r53r.list_firewall_domains(FirewallDomainListId=dl["Id"])["Domains"] == ["*.evil.example"]
+
+    r53r.update_firewall_domains(FirewallDomainListId=dl["Id"], Operation="REPLACE", Domains=["a.example", "b.example"])
+    assert sorted(r53r.list_firewall_domains(FirewallDomainListId=dl["Id"])["Domains"]) == ["a.example", "b.example"]
+
+    page = r53r.list_firewall_domains(FirewallDomainListId=dl["Id"], MaxResults=1)
+    assert len(page["Domains"]) == 1 and page["NextToken"]
+    rest = r53r.list_firewall_domains(FirewallDomainListId=dl["Id"], MaxResults=1, NextToken=page["NextToken"])
+    assert sorted(page["Domains"] + rest["Domains"]) == ["a.example", "b.example"]
+    assert "NextToken" not in rest
+
+
+def test_update_firewall_domains_unknown_list_and_bad_operation(route53resolver):
+    r53r = route53resolver
+    with pytest.raises(ClientError) as exc:
+        r53r.update_firewall_domains(FirewallDomainListId="rslvr-fdl-0000000000000000", Operation="ADD", Domains=["a.example"])
+    assert _code(exc) == "ResourceNotFoundException"
+    dl = _domain_list(r53r)
+    with pytest.raises(ClientError) as exc:
+        r53r.update_firewall_domains(FirewallDomainListId=dl["Id"], Operation="DENY", Domains=["a.example"])
+    assert _code(exc) == "ValidationException"
+
+
+# ---------------------------------------------------------------------------
+# Rule groups and rules
+# ---------------------------------------------------------------------------
+
+def test_rule_group_create_get_list_delete(route53resolver):
+    r53r = route53resolver
+    req = _name("req")
+    name = _name("rg")
+    rg = r53r.create_firewall_rule_group(
+        CreatorRequestId=req, Name=name, Tags=[{"Key": "k", "Value": "v"}])["FirewallRuleGroup"]
+    assert rg["Id"].startswith("rslvr-frg-")
+    assert rg["Arn"].endswith(f":firewall-rule-group/{rg['Id']}")
+    assert rg["Name"] == name and rg["CreatorRequestId"] == req
+    assert rg["RuleCount"] == 0 and rg["Status"] == "COMPLETE" and rg["ShareStatus"] == "NOT_SHARED"
+    assert rg["OwnerId"] == rg["Arn"].split(":")[4]
+
+    assert r53r.get_firewall_rule_group(FirewallRuleGroupId=rg["Id"])["FirewallRuleGroup"] == rg
+    entry = next(g for g in r53r.list_firewall_rule_groups()["FirewallRuleGroups"] if g["Id"] == rg["Id"])
+    assert entry == {"Id": rg["Id"], "Arn": rg["Arn"], "Name": name, "OwnerId": rg["OwnerId"],
+                     "CreatorRequestId": req, "ShareStatus": "NOT_SHARED"}
+    assert r53r.list_tags_for_resource(ResourceArn=rg["Arn"])["Tags"] == [{"Key": "k", "Value": "v"}]
+
+    r53r.delete_firewall_rule_group(FirewallRuleGroupId=rg["Id"])
+    with pytest.raises(ClientError) as exc:
+        r53r.get_firewall_rule_group(FirewallRuleGroupId=rg["Id"])
+    assert _code(exc) == "ResourceNotFoundException"
+
+
+def test_rule_create_update_list_delete(route53resolver):
+    r53r = route53resolver
+    rg = _rule_group(r53r)
+    block_list = _domain_list(r53r, ["bad.example.com"])
+    allow_list = _domain_list(r53r, ["good.example.com"])
+
+    block = r53r.create_firewall_rule(
+        CreatorRequestId=_name("req"), FirewallRuleGroupId=rg["Id"], FirewallDomainListId=block_list["Id"],
+        Priority=100, Action="BLOCK", BlockResponse="NXDOMAIN", Name="block-bad")["FirewallRule"]
+    assert block["FirewallRuleGroupId"] == rg["Id"]
+    assert block["FirewallDomainListId"] == block_list["Id"]
+    assert (block["Priority"], block["Action"], block["BlockResponse"], block["Name"]) == (
+        100, "BLOCK", "NXDOMAIN", "block-bad")
+    assert block["CreationTime"] and block["ModificationTime"]
+    allow = r53r.create_firewall_rule(
+        CreatorRequestId=_name("req"), FirewallRuleGroupId=rg["Id"], FirewallDomainListId=allow_list["Id"],
+        Priority=200, Action="ALLOW", Name="allow-good")["FirewallRule"]
+    assert "BlockResponse" not in allow
+
+    assert r53r.get_firewall_rule_group(FirewallRuleGroupId=rg["Id"])["FirewallRuleGroup"]["RuleCount"] == 2
+    rules = r53r.list_firewall_rules(FirewallRuleGroupId=rg["Id"])["FirewallRules"]
+    assert [r["Priority"] for r in rules] == [100, 200]
+    assert [r["Name"] for r in r53r.list_firewall_rules(FirewallRuleGroupId=rg["Id"], Action="ALLOW")["FirewallRules"]] == [
+        "allow-good"]
+    assert [r["Name"] for r in r53r.list_firewall_rules(FirewallRuleGroupId=rg["Id"], Priority=100)["FirewallRules"]] == [
+        "block-bad"]
+
+    updated = r53r.update_firewall_rule(
+        FirewallRuleGroupId=rg["Id"], FirewallDomainListId=block_list["Id"], Priority=150, Action="BLOCK",
+        BlockResponse="OVERRIDE", BlockOverrideDomain="sinkhole.example.com", BlockOverrideDnsType="CNAME",
+        BlockOverrideTtl=60)["FirewallRule"]
+    assert (updated["Priority"], updated["BlockResponse"], updated["BlockOverrideDomain"],
+            updated["BlockOverrideDnsType"], updated["BlockOverrideTtl"]) == (
+        150, "OVERRIDE", "sinkhole.example.com", "CNAME", 60)
+    assert updated["Name"] == "block-bad"
+
+    deleted = r53r.delete_firewall_rule(FirewallRuleGroupId=rg["Id"], FirewallDomainListId=allow_list["Id"])["FirewallRule"]
+    assert deleted["FirewallDomainListId"] == allow_list["Id"]
+    assert r53r.get_firewall_rule_group(FirewallRuleGroupId=rg["Id"])["FirewallRuleGroup"]["RuleCount"] == 1
+    with pytest.raises(ClientError) as exc:
+        r53r.delete_firewall_rule(FirewallRuleGroupId=rg["Id"], FirewallDomainListId=allow_list["Id"])
+    assert _code(exc) == "ResourceNotFoundException"
+
+
+def test_rule_validation(route53resolver):
+    r53r = route53resolver
+    rg = _rule_group(r53r)
+    dl = _domain_list(r53r)
+    other = _domain_list(r53r)
+    base = dict(CreatorRequestId=_name("req"), FirewallRuleGroupId=rg["Id"], FirewallDomainListId=dl["Id"],
+                Priority=100, Name="r")
+    with pytest.raises(ClientError) as exc:  # BLOCK needs a BlockResponse
+        r53r.create_firewall_rule(Action="BLOCK", **base)
+    assert _code(exc) == "ValidationException"
+    with pytest.raises(ClientError) as exc:  # OVERRIDE needs the three BlockOverride settings
+        r53r.create_firewall_rule(Action="BLOCK", BlockResponse="OVERRIDE", **base)
+    assert _code(exc) == "ValidationException"
+    with pytest.raises(ClientError) as exc:  # unknown domain list
+        r53r.create_firewall_rule(Action="ALLOW", **{**base, "FirewallDomainListId": "rslvr-fdl-0000000000000000"})
+    assert _code(exc) == "ResourceNotFoundException"
+    with pytest.raises(ClientError) as exc:  # unknown rule group
+        r53r.create_firewall_rule(Action="ALLOW", **{**base, "FirewallRuleGroupId": "rslvr-frg-0000000000000000"})
+    assert _code(exc) == "ResourceNotFoundException"
+    r53r.create_firewall_rule(Action="ALLOW", **base)
+    with pytest.raises(ClientError) as exc:  # a priority is unique within the group
+        r53r.create_firewall_rule(Action="ALLOW", **{**base, "FirewallDomainListId": other["Id"]})
+    assert _code(exc) == "ValidationException"
+
+
+# ---------------------------------------------------------------------------
+# Associations
+# ---------------------------------------------------------------------------
+
+def test_association_lifecycle(route53resolver, ec2):
+    r53r = route53resolver
+    rg = _rule_group(r53r)
+    vpc = _vpc(ec2)
+    req = _name("req")
+    assoc = r53r.associate_firewall_rule_group(
+        CreatorRequestId=req, FirewallRuleGroupId=rg["Id"], VpcId=vpc, Priority=101, Name="assoc",
+        Tags=[{"Key": "k", "Value": "v"}])["FirewallRuleGroupAssociation"]
+    assert assoc["Id"].startswith("rslvr-frgassoc-")
+    assert assoc["Arn"].endswith(f":firewall-rule-group-association/{assoc['Id']}")
+    assert (assoc["FirewallRuleGroupId"], assoc["VpcId"], assoc["Priority"], assoc["Name"]) == (rg["Id"], vpc, 101, "assoc")
+    assert assoc["MutationProtection"] == "DISABLED"
+    assert assoc["CreatorRequestId"] == req
+    assert assoc["Status"] in ("COMPLETE", "UPDATING")
+
+    got = r53r.get_firewall_rule_group_association(FirewallRuleGroupAssociationId=assoc["Id"])["FirewallRuleGroupAssociation"]
+    assert got["Id"] == assoc["Id"] and got["Status"] == "COMPLETE"
+    assert r53r.list_tags_for_resource(ResourceArn=assoc["Arn"])["Tags"] == [{"Key": "k", "Value": "v"}]
+    by_vpc = r53r.list_firewall_rule_group_associations(VpcId=vpc)["FirewallRuleGroupAssociations"]
+    assert [a["Id"] for a in by_vpc] == [assoc["Id"]]
+    by_group = r53r.list_firewall_rule_group_associations(FirewallRuleGroupId=rg["Id"])["FirewallRuleGroupAssociations"]
+    assert [a["Id"] for a in by_group] == [assoc["Id"]]
+
+    updated = r53r.update_firewall_rule_group_association(
+        FirewallRuleGroupAssociationId=assoc["Id"], Priority=300, Name="renamed",
+        MutationProtection="ENABLED")["FirewallRuleGroupAssociation"]
+    assert (updated["Priority"], updated["Name"], updated["MutationProtection"]) == (300, "renamed", "ENABLED")
+
+    with pytest.raises(ClientError) as exc:  # mutation protection forbids removal
+        r53r.disassociate_firewall_rule_group(FirewallRuleGroupAssociationId=assoc["Id"])
+    assert _code(exc) == "ConflictException"
+    r53r.update_firewall_rule_group_association(FirewallRuleGroupAssociationId=assoc["Id"], MutationProtection="DISABLED")
+
+    with pytest.raises(ClientError) as exc:  # a rule group in use by a VPC cannot be deleted
+        r53r.delete_firewall_rule_group(FirewallRuleGroupId=rg["Id"])
+    assert _code(exc) == "ConflictException"
+
+    r53r.disassociate_firewall_rule_group(FirewallRuleGroupAssociationId=assoc["Id"])
+    with pytest.raises(ClientError) as exc:
+        r53r.get_firewall_rule_group_association(FirewallRuleGroupAssociationId=assoc["Id"])
+    assert _code(exc) == "ResourceNotFoundException"
+    r53r.delete_firewall_rule_group(FirewallRuleGroupId=rg["Id"])
+
+
+def test_association_validation(route53resolver, ec2):
+    r53r = route53resolver
+    rg = _rule_group(r53r)
+    vpc = _vpc(ec2)
+    base = dict(CreatorRequestId=_name("req"), FirewallRuleGroupId=rg["Id"], VpcId=vpc, Priority=101, Name="a")
+    with pytest.raises(ClientError) as exc:
+        r53r.associate_firewall_rule_group(**{**base, "VpcId": "vpc-0000000000000000"})
+    assert _code(exc) == "ResourceNotFoundException"
+    with pytest.raises(ClientError) as exc:
+        r53r.associate_firewall_rule_group(**{**base, "FirewallRuleGroupId": "rslvr-frg-0000000000000000"})
+    assert _code(exc) == "ResourceNotFoundException"
+    for bad in (100, 9900):  # the allowed priorities exclude 100 and 9900
+        with pytest.raises(ClientError) as exc:
+            r53r.associate_firewall_rule_group(**{**base, "Priority": bad})
+        assert _code(exc) == "ValidationException"
+    r53r.associate_firewall_rule_group(**base)
+    other = _rule_group(r53r)
+    with pytest.raises(ClientError) as exc:  # one priority per VPC
+        r53r.associate_firewall_rule_group(**{**base, "FirewallRuleGroupId": other["Id"]})
+    assert _code(exc) == "ValidationException"
+
+
+def test_tag_untag(route53resolver):
+    r53r = route53resolver
+    dl = _domain_list(r53r)
+    r53r.tag_resource(ResourceArn=dl["Arn"], Tags=[{"Key": "a", "Value": "1"}, {"Key": "b", "Value": "2"}])
+    r53r.untag_resource(ResourceArn=dl["Arn"], TagKeys=["a"])
+    assert r53r.list_tags_for_resource(ResourceArn=dl["Arn"])["Tags"] == [{"Key": "b", "Value": "2"}]
+    with pytest.raises(ClientError) as exc:
+        r53r.tag_resource(ResourceArn=dl["Arn"].replace(dl["Id"], "rslvr-fdl-0000000000000000"),
+                          Tags=[{"Key": "a", "Value": "1"}])
+    assert _code(exc) == "ResourceNotFoundException"
+
+
+# ---------------------------------------------------------------------------
+# CloudFormation
+# ---------------------------------------------------------------------------
+
+def _wait(cfn, name, timeout=60):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        stack = cfn.describe_stacks(StackName=name)["Stacks"][0]
+        if not stack["StackStatus"].endswith("IN_PROGRESS"):
+            return stack
+        time.sleep(0.3)
+    raise AssertionError(f"{name} still in progress")
+
+
+def _fw_template(domains=("bad.example.com",), priority=101):
+    return json.dumps({"Resources": {
+        "Vpc": {"Type": "AWS::EC2::VPC", "Properties": {"CidrBlock": "10.88.0.0/16"}},
+        "Bad": {"Type": "AWS::Route53Resolver::FirewallDomainList", "Properties": {
+            "Name": "bad", "Domains": list(domains), "Tags": [{"Key": "k", "Value": "v"}]}},
+        "Good": {"Type": "AWS::Route53Resolver::FirewallDomainList", "Properties": {
+            "Name": "good", "Domains": ["good.example.com"]}},
+        "Group": {"Type": "AWS::Route53Resolver::FirewallRuleGroup", "Properties": {
+            "Name": "group", "FirewallRules": [
+                {"Action": "BLOCK", "BlockResponse": "NXDOMAIN", "FirewallDomainListId": {"Ref": "Bad"},
+                 "Priority": 100},
+                {"Action": "ALLOW", "FirewallDomainListId": {"Ref": "Good"}, "Priority": 200}]}},
+        "Assoc": {"Type": "AWS::Route53Resolver::FirewallRuleGroupAssociation", "Properties": {
+            "FirewallRuleGroupId": {"Ref": "Group"}, "VpcId": {"Ref": "Vpc"}, "Priority": priority,
+            "Name": "assoc", "MutationProtection": "DISABLED"}}},
+        "Outputs": {
+            "BadId": {"Value": {"Ref": "Bad"}}, "BadArn": {"Value": {"Fn::GetAtt": ["Bad", "Arn"]}},
+            "BadCount": {"Value": {"Fn::GetAtt": ["Bad", "DomainCount"]}},
+            "BadStatus": {"Value": {"Fn::GetAtt": ["Bad", "Status"]}},
+            "GroupId": {"Value": {"Ref": "Group"}}, "GroupArn": {"Value": {"Fn::GetAtt": ["Group", "Arn"]}},
+            "GroupRules": {"Value": {"Fn::GetAtt": ["Group", "RuleCount"]}},
+            "GroupOwner": {"Value": {"Fn::GetAtt": ["Group", "OwnerId"]}},
+            "AssocId": {"Value": {"Ref": "Assoc"}}, "AssocArn": {"Value": {"Fn::GetAtt": ["Assoc", "Arn"]}},
+            "AssocStatus": {"Value": {"Fn::GetAtt": ["Assoc", "Status"]}},
+            "VpcId": {"Value": {"Ref": "Vpc"}}}})
+
+
+def test_cfn_dns_firewall_stack(cfn, route53resolver):
+    r53r = route53resolver
+    name = f"fw-{uuid.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=name, TemplateBody=_fw_template())
+    stack = _wait(cfn, name)
+    assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+    out = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
+
+    assert out["BadId"].startswith("rslvr-fdl-") and out["BadArn"].endswith(out["BadId"])
+    assert out["BadCount"] == "1" and out["BadStatus"] == "COMPLETE"
+    assert r53r.list_firewall_domains(FirewallDomainListId=out["BadId"])["Domains"] == ["bad.example.com"]
+    tags = {t["Key"]: t["Value"] for t in r53r.list_tags_for_resource(ResourceArn=out["BadArn"])["Tags"]}
+    assert tags["k"] == "v"
+
+    assert out["GroupId"].startswith("rslvr-frg-") and out["GroupArn"].endswith(out["GroupId"])
+    assert out["GroupRules"] == "2"
+    rg = r53r.get_firewall_rule_group(FirewallRuleGroupId=out["GroupId"])["FirewallRuleGroup"]
+    assert rg["OwnerId"] == out["GroupOwner"] and rg["RuleCount"] == 2
+    rules = r53r.list_firewall_rules(FirewallRuleGroupId=out["GroupId"])["FirewallRules"]
+    assert [(r["Priority"], r["Action"], r.get("BlockResponse")) for r in rules] == [
+        (100, "BLOCK", "NXDOMAIN"), (200, "ALLOW", None)]
+    assert rules[0]["FirewallDomainListId"] == out["BadId"]
+
+    assert out["AssocId"].startswith("rslvr-frgassoc-") and out["AssocArn"].endswith(out["AssocId"])
+    assert out["AssocStatus"] == "COMPLETE"
+    assoc = r53r.get_firewall_rule_group_association(FirewallRuleGroupAssociationId=out["AssocId"])[
+        "FirewallRuleGroupAssociation"]
+    assert (assoc["FirewallRuleGroupId"], assoc["VpcId"], assoc["Priority"], assoc["Name"]) == (
+        out["GroupId"], out["VpcId"], 101, "assoc")
+
+    # In-place update: domains, priority.
+    cfn.update_stack(StackName=name, TemplateBody=_fw_template(domains=("bad.example.com", "worse.example.com"),
+                                                                priority=150))
+    stack = _wait(cfn, name)
+    assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+    assert sorted(r53r.list_firewall_domains(FirewallDomainListId=out["BadId"])["Domains"]) == [
+        "bad.example.com", "worse.example.com"]
+    assert r53r.get_firewall_rule_group_association(FirewallRuleGroupAssociationId=out["AssocId"])[
+        "FirewallRuleGroupAssociation"]["Priority"] == 150
+
+    cfn.delete_stack(StackName=name)
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        try:
+            if cfn.describe_stacks(StackName=name)["Stacks"][0]["StackStatus"] == "DELETE_FAILED":
+                break
+        except ClientError:
+            break
+        time.sleep(0.3)
+    for call, kw in ((r53r.get_firewall_domain_list, {"FirewallDomainListId": out["BadId"]}),
+                     (r53r.get_firewall_rule_group, {"FirewallRuleGroupId": out["GroupId"]}),
+                     (r53r.get_firewall_rule_group_association,
+                      {"FirewallRuleGroupAssociationId": out["AssocId"]})):
+        with pytest.raises(ClientError) as exc:
+            call(**kw)
+        assert _code(exc) == "ResourceNotFoundException"

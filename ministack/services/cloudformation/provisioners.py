@@ -58,6 +58,7 @@ import ministack.services.opensearch as _opensearch
 import ministack.services.pipes as _pipes
 import ministack.services.rds as _rds
 import ministack.services.route53 as _r53
+import ministack.services.route53resolver as _r53r
 import ministack.services.s3 as _s3
 import ministack.services.s3tables as _s3tables
 import ministack.services.secretsmanager as _sm
@@ -1139,6 +1140,9 @@ _STACK_TAG_PROPERTY: dict[str, tuple[str, str]] = {
     "AWS::CloudFront::Distribution": ("Tags", "list"),
     "AWS::CloudWatch::Alarm": ("Tags", "list"),
     "AWS::CodeBuild::Project": ("Tags", "list"),
+    "AWS::Route53Resolver::FirewallDomainList": ("Tags", "list"),
+    "AWS::Route53Resolver::FirewallRuleGroup": ("Tags", "list"),
+    "AWS::Route53Resolver::FirewallRuleGroupAssociation": ("Tags", "list"),
     "AWS::Cognito::IdentityPool": ("IdentityPoolTags", "map"),
     "AWS::Cognito::UserPool": ("UserPoolTags", "map"),
     "AWS::DynamoDB::Table": ("Tags", "list"),
@@ -8197,6 +8201,85 @@ def _codedeploy_group_update(physical_id, old_props, new_props, stack_name):
 
 def _codedeploy_group_delete(physical_id, props):
     _codedeploy.delete_deployment_group(props.get("ApplicationName", ""), physical_id)
+
+
+def _r53r_domain_list_create(logical_id, props, stack_name):
+    if props.get("DomainFileUrl"):
+        raise ValueError("DomainFileUrl is not supported: import the domains through Domains")
+    name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
+    record = _r53r.create_domain_list(name, _physical_name(stack_name, logical_id, seeded=False),
+                                      props.get("Tags"), props.get("Domains"))
+    return record["Id"], _r53r_attrs(record)
+
+
+def _r53r_domain_list_update(physical_id, old_props, new_props, stack_name):
+    if new_props.get("DomainFileUrl"):
+        raise ValueError("DomainFileUrl is not supported: import the domains through Domains")
+    record = _r53r.update_domains(physical_id, "REPLACE", new_props.get("Domains") or [])
+    _r53r.sync_tags(record["Arn"], old_props.get("Tags"), new_props.get("Tags"))
+    return physical_id, _r53r_attrs(record)
+
+
+def _r53r_domain_list_delete(physical_id, props):
+    try:
+        _r53r.delete_domain_list(physical_id)
+    except _r53r.ResolverError:
+        pass
+
+
+def _r53r_rule_specs(props):
+    return [{**{k: v for k, v in rule.items() if k != "FirewallDomainListId"},
+             "FirewallDomainListId": rule["FirewallDomainListId"]} for rule in props.get("FirewallRules") or []]
+
+
+def _r53r_rule_group_create(logical_id, props, stack_name):
+    name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
+    record = _r53r.create_rule_group(name, _physical_name(stack_name, logical_id, seeded=False),
+                                     props.get("Tags"))
+    _r53r.set_rules(record["Id"], _r53r_rule_specs(props))
+    return record["Id"], _r53r_attrs(record)
+
+
+def _r53r_rule_group_update(physical_id, old_props, new_props, stack_name):
+    _r53r.set_rules(physical_id, _r53r_rule_specs(new_props))
+    record = _r53r._rule_groups[physical_id]
+    _r53r.sync_tags(record["Arn"], old_props.get("Tags"), new_props.get("Tags"))
+    return physical_id, _r53r_attrs(record)
+
+
+def _r53r_rule_group_delete(physical_id, props):
+    try:
+        _r53r.delete_rule_group(physical_id)
+    except _r53r.ResolverError:
+        pass
+
+
+def _r53r_association_create(logical_id, props, stack_name):
+    name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
+    record = _r53r.create_association(
+        props.get("FirewallRuleGroupId"), props.get("VpcId"), _physical_name(stack_name, logical_id, seeded=False),
+        props.get("Priority"), name, props.get("MutationProtection") or "DISABLED", props.get("Tags"))
+    return record["Id"], _r53r_attrs(record)
+
+
+def _r53r_association_update(physical_id, old_props, new_props, stack_name):
+    record = _r53r.update_association(physical_id, new_props.get("Priority"), new_props.get("Name"),
+                                      new_props.get("MutationProtection") or "DISABLED")
+    _r53r.sync_tags(record["Arn"], old_props.get("Tags"), new_props.get("Tags"))
+    return physical_id, _r53r_attrs(record)
+
+
+def _r53r_association_delete(physical_id, props):
+    try:
+        _r53r.delete_association(physical_id)
+    except _r53r.ResolverError:
+        pass
+
+
+def _r53r_attrs(record):
+    """The GetAtt attributes of a DNS Firewall resource: its record without the members CloudFormation omits."""
+    return {k: v for k, v in record.items() if k not in ("Name", "FirewallRuleGroupId", "VpcId", "Priority",
+                                                          "MutationProtection")}
 
 
 def _codebuild_project_delete(physical_id, props):
@@ -15683,6 +15766,9 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     "AWS::CertificateManager::Certificate": _ACM_REPLACEMENT_PROPERTIES,
     "AWS::CloudFront::Function": ("Name",),
     "AWS::CodeDeploy::Application": ("ApplicationName", "ComputePlatform"),
+    "AWS::Route53Resolver::FirewallDomainList": ("Name",),
+    "AWS::Route53Resolver::FirewallRuleGroup": ("Name",),
+    "AWS::Route53Resolver::FirewallRuleGroupAssociation": ("FirewallRuleGroupId", "VpcId"),
     "AWS::CodeDeploy::DeploymentGroup": ("ApplicationName", "DeploymentGroupName"),
     "AWS::SSM::Parameter": ("Name",),
     "AWS::SES::ConfigurationSet": ("Name",),
@@ -16411,6 +16497,15 @@ _RESOURCE_HANDLERS = {
                                      "delete": _codedeploy_application_delete},
     "AWS::CodeDeploy::DeploymentGroup": {"create": _codedeploy_group_create, "update": _codedeploy_group_update,
                                          "delete": _codedeploy_group_delete},
+    "AWS::Route53Resolver::FirewallDomainList": {"create": _r53r_domain_list_create,
+                                                 "update": _r53r_domain_list_update,
+                                                 "delete": _r53r_domain_list_delete},
+    "AWS::Route53Resolver::FirewallRuleGroup": {"create": _r53r_rule_group_create,
+                                                "update": _r53r_rule_group_update,
+                                                "delete": _r53r_rule_group_delete},
+    "AWS::Route53Resolver::FirewallRuleGroupAssociation": {"create": _r53r_association_create,
+                                                           "update": _r53r_association_update,
+                                                           "delete": _r53r_association_delete},
     "AWS::IAM::ManagedPolicy": {
         "create": _iam_managed_policy_create,
         "update": _iam_managed_policy_update,
