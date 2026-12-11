@@ -143,8 +143,64 @@ def _registry_id():
     return get_account_id()
 
 
+def _local_registry_host():
+    """The ECR_REGISTRY_HOST setting (host[:port]), lower-cased; "" when unset."""
+    return os.environ.get("ECR_REGISTRY_HOST", "").strip().lower()
+
+
+def _registry_endpoint():
+    """(host, scheme) of the registry Docker clients push to.
+
+    AWS names it <account>.dkr.ecr.<region>.amazonaws.com, which Docker resolves to the real
+    service, and a stock Docker daemon pushes over plain HTTP only to a loopback host. ECR_REGISTRY_HOST
+    (host[:port], e.g. localhost:4566) names a registry that reaches this MiniStack instead; the
+    account and region then travel in the authorization token (_auth_password) rather than the host.
+    """
+    host = _local_registry_host()
+    if host:
+        return host, "https" if os.environ.get("USE_SSL", "").strip().lower() in ("1", "true", "yes") else "http"
+    return f"{get_account_id()}.dkr.ecr.{get_region()}.amazonaws.com", "https"
+
+
+_AUTH_PASSWORD = "ministack-auth-token"
+_AUTH_PASSWORD_RE = re.compile(rf"^{_AUTH_PASSWORD}\.(\d{{12}})\.([a-z0-9-]+)$")
+
+
+def _auth_password():
+    """The registry password GetAuthorizationToken hands out. AWS documents the token as opaque; with
+    ECR_REGISTRY_HOST it also names the caller's account and region, which the bare registry host cannot."""
+    if _local_registry_host():
+        return f"{_AUTH_PASSWORD}.{get_account_id()}.{get_region()}"
+    return _AUTH_PASSWORD
+
+
+def _token_scope_hint(headers):
+    """(account, region) bound into the Basic credentials of a registry request, else None."""
+    scheme, _, credentials = (headers.get("authorization") or "").partition(" ")
+    if scheme.lower() != "basic":
+        return None
+    try:
+        _user, _, password = base64.b64decode(credentials.strip()).decode().partition(":")
+    except (ValueError, UnicodeDecodeError):
+        return None
+    match = _AUTH_PASSWORD_RE.match(password)
+    return match.groups() if match else None
+
+
+def _image_registry_scope(host):
+    """(account, region) an image reference's registry host names, else None. The AWS host names them;
+    the ECR_REGISTRY_HOST registry names the caller's own."""
+    match = _ECR_REGISTRY_HOST_RE.match(host.lower() + ".")
+    if match:
+        return match.groups()
+    local = _local_registry_host()
+    if local and host.lower() == local:
+        return get_account_id(), get_region()
+    return None
+
+
 def _repo_uri(name):
-    return f"{get_account_id()}.dkr.ecr.{get_region()}.amazonaws.com/{name}"
+    return f"{_registry_endpoint()[0]}/{name}"
 
 
 def _image_digest(manifest):
@@ -521,12 +577,12 @@ def _describe_images(data):
 
 
 def _get_authorization_token(data):
-    token = base64.b64encode(b"AWS:ministack-auth-token").decode()
+    token = base64.b64encode(f"AWS:{_auth_password()}".encode()).decode()
     return json_response({
         "authorizationData": [{
             "authorizationToken": token,
             "expiresAt": int(time.time()) + 43200,
-            "proxyEndpoint": f"https://{get_account_id()}.dkr.ecr.{get_region()}.amazonaws.com",
+            "proxyEndpoint": "{1}://{0}".format(*_registry_endpoint()),
         }]
     })
 
@@ -716,7 +772,7 @@ def _get_download_url_for_layer(data):
                                    f"The repository with name '{name}' does not exist in the registry with id '{_registry_id()}'", 400)
     layer_digest = data.get("layerDigest", "")
     return json_response({
-        "downloadUrl": f"https://{get_account_id()}.dkr.ecr.{get_region()}.amazonaws.com/v2/{name}/blobs/{layer_digest}",
+        "downloadUrl": "{1}://{0}/v2/{2}/blobs/{3}".format(*_registry_endpoint(), name, layer_digest),
         "layerDigest": layer_digest,
     })
 
@@ -966,6 +1022,8 @@ def _select_registry_request_scope(name, headers, query_params):
     scope_hint = _registry_scope_hint(headers.get("host"))
     if scope_hint is None:
         scope_hint = _registry_scope_hint(_query_first(query_params, "ns"))
+    if scope_hint is None:
+        scope_hint = _token_scope_hint(headers)
     if scope_hint is not None:
         account_id, region = scope_hint
         set_request_account_id(account_id)
@@ -1280,8 +1338,8 @@ _INDEX_MEDIA_TYPES = frozenset((
 def _held_image(image):
     """(account, region, repository, reference) when ``image`` names a repository this MiniStack holds, else None."""
     host, _, rest = (image or "").partition("/")
-    match = _ECR_REGISTRY_HOST_RE.match(host.lower() + ".")
-    if not match or not rest:
+    scope = _image_registry_scope(host)
+    if not scope or not rest:
         return None
     if "@" in rest:
         repo, ref = rest.split("@", 1)
@@ -1289,7 +1347,7 @@ def _held_image(image):
         repo, ref = rest.rsplit(":", 1)
     else:
         repo, ref = rest, "latest"
-    account, region = match.groups()
+    account, region = scope
     if _repositories.get_scoped(account, region, repo) is None:
         return None
     return account, region, repo, ref
@@ -1634,6 +1692,13 @@ async def handle_registry_request(method, path, headers, body, query_params):
     verb, name, ref = parsed
     method = method.upper()
     headers = {k.lower(): v for k, v in (headers or {}).items()}
+
+    local_host = _local_registry_host()
+    if local_host and "authorization" not in headers and headers.get("host", "").lower() == local_host:
+        # A Docker client sends its `docker login` credentials, which carry the tenant, only after a challenge.
+        status, out, body = _registry_error(401, "UNAUTHORIZED", "authentication required")
+        out["WWW-Authenticate"] = 'Basic realm="ministack"'
+        return status, out, body
 
     _select_registry_request_scope(name, headers, query_params)
 
@@ -3074,11 +3139,11 @@ def fill_pull_through(image, principal_arn=None, docker_client=None):
     stored manifest digest; None when *image* is not a tag miss a rule covers for *principal_arn*.
     Raises PullThroughMiss when a rule covers it but it cannot be filled."""
     host, _, rest = (image or "").partition("/")
-    match = _ECR_REGISTRY_HOST_RE.match(host.lower() + ".")
-    if not match or not rest or "@" in rest:
+    scope = _image_registry_scope(host)
+    if not scope or not rest or "@" in rest:
         return None
     repo, tag = rest.rsplit(":", 1) if ":" in rest.rsplit("/", 1)[-1] else (rest, "latest")
-    account, region = match.groups()
+    account, region = scope
     with request_scope(account, region):
         return _ptc_fill(repo, tag, principal_arn or f"arn:aws:iam::{account}:root", docker_client)
 
