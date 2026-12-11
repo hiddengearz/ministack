@@ -8209,13 +8209,14 @@ def _r53r_domain_list_create(logical_id, props, stack_name):
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
     record = _r53r.create_domain_list(name, _physical_name(stack_name, logical_id, seeded=False),
                                       props.get("Tags"), props.get("Domains"))
-    return record["Id"], _r53r_attrs(record)
+    return record["Id"], _r53r_attrs(_r53r.finish_domain_list(record))
 
 
 def _r53r_domain_list_update(physical_id, old_props, new_props, stack_name):
     if new_props.get("DomainFileUrl"):
         raise ValueError("DomainFileUrl is not supported: import the domains through Domains")
-    record = _r53r.update_domains(physical_id, "REPLACE", new_props.get("Domains") or [])
+    _r53r.update_domains(physical_id, "REPLACE", new_props.get("Domains") or [])
+    record = _r53r.finish_domain_list(_r53r._domain_lists[physical_id])
     _r53r.sync_tags(record["Arn"], old_props.get("Tags"), new_props.get("Tags"))
     return physical_id, _r53r_attrs(record)
 
@@ -8240,12 +8241,12 @@ def _r53r_rule_group_create(logical_id, props, stack_name):
     record = _r53r.create_rule_group(name, _physical_name(stack_name, logical_id, seeded=False),
                                      props.get("Tags"))
     _r53r.set_rules(record["Id"], specs)
-    return record["Id"], _r53r_attrs(record)
+    return record["Id"], _r53r_attrs(_r53r.finish_rule_group(record))
 
 
 def _r53r_rule_group_update(physical_id, old_props, new_props, stack_name):
     _r53r.set_rules(physical_id, _r53r_rule_specs(new_props))
-    record = _r53r._rule_groups[physical_id]
+    record = _r53r.finish_rule_group(_r53r._rule_groups[physical_id])
     _r53r.sync_tags(record["Arn"], old_props.get("Tags"), new_props.get("Tags"))
     return physical_id, _r53r_attrs(record)
 
@@ -8278,6 +8279,10 @@ def _r53r_association_delete(physical_id, props):
     try:
         _r53r.delete_association(physical_id)
     except _r53r.ResolverError as e:
+        if e.code == "ValidationException":  # mutation protection: the handler relays the refusal
+            raise ValueError('Resource handler returned message: "Invalid request provided: '
+                             f'DisassociateFirewallRuleGroupRequest(FirewallRuleGroupAssociationId={physical_id})" '
+                             f"(RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)") from e
         if e.code != "ResourceNotFoundException":
             raise
 

@@ -40,6 +40,8 @@ _RULE_FIELDS = ("Name", "Priority", "Action", "BlockResponse", "BlockOverrideDom
                 "BlockOverrideTtl", "FirewallDomainRedirectionAction", "Qtype", "DnsThreatProtection",
                 "ConfidenceThreshold")
 _ASSOCIATION_PRIORITIES = range(101, 9900)  # AWS excludes 100 and 9900
+_PROTECTED = ("[RSLVR-02307] The DNS Firewall rule group association is under mutation protection. "
+              "Remove the mutation protection and try again.")
 _PAGE_MAX = 100
 
 
@@ -95,6 +97,17 @@ def _tag_list(tags):
     return {t["Key"]: t.get("Value", "") for t in tags or []}
 
 
+def _finish(record, message):
+    """Settle a record: AWS moves an UPDATING resource to COMPLETE some seconds later, Ministack on the next read."""
+    record["Status"] = "COMPLETE"
+    record["StatusMessage"] = message
+    return record
+
+
+def _settle(record, message):
+    return _finish(record, message) if record["Status"] == "UPDATING" else record
+
+
 def _view(record, hidden=()):
     return {k: v for k, v in record.items() if k not in hidden}
 
@@ -135,8 +148,8 @@ def create_domain_list(name, creator_request_id, tags=None, domains=None):
     now = now_iso()
     _domain_lists[list_id] = {
         "Id": list_id, "Arn": _arn("firewall-domain-list", list_id), "Name": name, "DomainCount": 0,
-        "Status": "COMPLETE", "CreatorRequestId": creator_request_id,
-        "CreationTime": now, "ModificationTime": now,
+        "Status": "COMPLETE", "StatusMessage": "Created Firewall Domain List",
+        "CreatorRequestId": creator_request_id, "CreationTime": now, "ModificationTime": now,
     }
     _domains[list_id] = []
     _tags[_domain_lists[list_id]["Arn"]] = _tag_list(tags)
@@ -145,36 +158,53 @@ def create_domain_list(name, creator_request_id, tags=None, domains=None):
     return _domain_lists[list_id]
 
 
-def _domain_list(list_id):
+def _stored_domain_list(list_id):
     record = _domain_lists.get(list_id)
     if record is None:
         raise _not_found("domain list", list_id)
     return record
 
 
+def _domain_list(list_id):
+    return _settle(_stored_domain_list(list_id), "Finished domain list update")
+
+
+def finish_domain_list(record):
+    return _finish(record, "Finished domain list update")
+
+
+def _normalise_domain(domain):
+    """AWS stores domain names lowercase with a trailing dot."""
+    domain = domain.lower()
+    return domain if domain.endswith(".") else domain + "."
+
+
 def update_domains(list_id, operation, domains):
-    record = _domain_list(list_id)
+    """Returns the list as it stood before the change, which is what AWS answers; the list then reads UPDATING
+    until its next read."""
+    record = _stored_domain_list(list_id)
     _enum(operation, ("ADD", "REMOVE", "REPLACE"), "Operation")
-    current = _domains[list_id]
-    if operation == "ADD":
-        current.extend(d for d in dict.fromkeys(domains) if d not in current)
-    elif operation == "REMOVE":
-        current[:] = [d for d in current if d not in domains]
-    else:
-        current[:] = list(dict.fromkeys(domains))
-    record["DomainCount"] = len(current)
+    before = dict(record)
+    names = {_normalise_domain(d) for d in domains}
+    current = set(_domains[list_id])
+    _domains[list_id] = sorted(current | names if operation == "ADD" else current - names if operation == "REMOVE"
+                               else names)
+    record["DomainCount"] = len(_domains[list_id])
+    record["Status"], record["StatusMessage"] = "UPDATING", "Updating the Firewall Domain List"
     _touch(record)
-    return record
+    return before
 
 
 def delete_domain_list(list_id):
     record = _domain_list(list_id)
-    if any(r["FirewallDomainListId"] == list_id for rules in _rules.values() for r in rules):
-        raise ResolverError("ConflictException", f"The domain list {list_id} is used by a rule and can't be deleted.")
+    for group_id, rules in _rules.items():
+        if any(r["FirewallDomainListId"] == list_id for r in rules):
+            raise ResolverError("ConflictException", "[RSLVR-02304] The DNS Firewall domain list is associated "
+                                f'with a DNS Firewall rule : "{group_id}". Delete the rule and then try again.')
     _domain_lists.pop(list_id)
     _domains.pop(list_id, None)
     _tags.pop(record["Arn"], None)
-    return record
+    return {**record, "Status": "DELETING", "StatusMessage": "Deleting the Firewall Domain List"}
 
 
 # ---------------------------------------------------------------------------
@@ -187,7 +217,7 @@ def create_rule_group(name, creator_request_id, tags=None):
     now = now_iso()
     _rule_groups[group_id] = {
         "Id": group_id, "Arn": _arn("firewall-rule-group", group_id), "Name": name, "RuleCount": 0,
-        "Status": "COMPLETE", "OwnerId": get_account_id(),
+        "Status": "COMPLETE", "StatusMessage": "Created Firewall Rule Group", "OwnerId": get_account_id(),
         "CreatorRequestId": creator_request_id, "ShareStatus": "NOT_SHARED",
         "CreationTime": now, "ModificationTime": now,
     }
@@ -200,14 +230,21 @@ def _rule_group(group_id):
     record = _rule_groups.get(group_id)
     if record is None:
         raise _not_found("rule group", group_id)
-    return record
+    return _settle(record, "Finished rule group update")
+
+
+def finish_rule_group(record):
+    return _finish(record, "Finished rule group update")
 
 
 def delete_rule_group(group_id):
     record = _rule_group(group_id)
     if any(a["FirewallRuleGroupId"] == group_id for a in _associations.values()):
-        raise ResolverError("ConflictException",
-                            f"The rule group {group_id} is associated with a VPC and can't be deleted.")
+        if _rules[group_id]:
+            raise ResolverError("ConflictException", "[RSLVR-02103] The DNS Firewall rule group has an associated "
+                                f'rule: "{group_id}". Delete the rule and try again later.')
+        raise ResolverError("ConflictException", "[RSLVR-02101] The DNS Firewall rule group is associated to a "
+                            f'VPC: "{group_id}". Delete the association and try again later.')
     _rule_groups.pop(group_id)
     _rules.pop(group_id, None)
     _tags.pop(record["Arn"], None)
@@ -216,14 +253,20 @@ def delete_rule_group(group_id):
 
 def _validate_rule(spec):
     _enum(spec.get("Action"), _ACTIONS, "Action")
+    if spec["Action"] != "BLOCK" and spec.get("BlockResponse"):
+        raise ResolverError("ValidationException",
+                            "[RSLVR-02010] You can't provide a block option if the ACTION is ALLOW or ALERT.")
     if spec["Action"] == "BLOCK":
         if not spec.get("BlockResponse"):
-            raise ResolverError("ValidationException", "BlockResponse is required when Action is BLOCK")
+            raise ResolverError("ValidationException", "[RSLVR-02016] Your block option BLOCK RESPONSE is not valid.")
         _enum(spec["BlockResponse"], _BLOCK_RESPONSES, "BlockResponse")
         if spec["BlockResponse"] == "OVERRIDE" and not all(
                 spec.get(f) is not None for f in ("BlockOverrideDomain", "BlockOverrideDnsType", "BlockOverrideTtl")):
-            raise ResolverError("ValidationException", "BlockOverrideDomain, BlockOverrideDnsType and "
-                                "BlockOverrideTtl are required when BlockResponse is OVERRIDE")
+            raise ResolverError("ValidationException", "[RSLVR-02014] Your block option DNS type is not valid.")
+        if spec["BlockResponse"] != "OVERRIDE" and (spec.get("BlockOverrideDomain")
+                                                    or spec.get("BlockOverrideDnsType")):
+            raise ResolverError("ValidationException", "[RSLVR-02012] You can’t specify an override DNS type or "
+                                "an override domain when you are using NODATA or NXDOMAIN.")
     if spec.get("Name") is not None:
         _validate_name(spec["Name"])
 
@@ -245,12 +288,21 @@ def _find_rule(group_id, domain_list_id, qtype=None):
 
 def _check_priority(group_id, priority, ignore=None):
     if any(r["Priority"] == priority for r in _rules[group_id] if r is not ignore):
-        raise ResolverError("ValidationException", f"Priority {priority} is already used by a rule in the rule group")
+        raise ResolverError("ValidationException", "[RSLVR-02203] The DNS Firewall rule group already has a rule "
+                            f'associated with the same priority: "{group_id}". Provide another priority.')
+
+
+def _domain_list_taken(group_id, domain_list_id):
+    return ResolverError("ValidationException", f"[RSLVR-02202] You can\u2019t associate a rule with this DNS "
+                         f'Firewall rule group "{group_id}". It already has a rule associated with the domain '
+                         f'list "{domain_list_id}".')
 
 
 def _refresh_rule_count(group_id):
+    """A rule change leaves the group UPDATING until its next read."""
     group = _rule_groups[group_id]
     group["RuleCount"] = len(_rules[group_id])
+    group["Status"], group["StatusMessage"] = "UPDATING", "Updating Firewall Rule Group"
     _touch(group)
 
 
@@ -259,6 +311,8 @@ def create_rule(group_id, domain_list_id, creator_request_id, spec):
     _domain_list(_domain_list_id({"FirewallDomainListId": domain_list_id}))
     _validate_rule(spec)
     _check_priority(group_id, spec["Priority"])
+    if any(r["FirewallDomainListId"] == domain_list_id for r in _rules[group_id]):
+        raise _domain_list_taken(group_id, domain_list_id)
     now = now_iso()
     rule = {"FirewallRuleGroupId": group_id, "FirewallDomainListId": domain_list_id,
             **{f: spec[f] for f in _RULE_FIELDS if spec.get(f) is not None},
@@ -286,7 +340,7 @@ def update_rule(group_id, domain_list_id, spec):
     rule.update({f: merged[f] for f in _RULE_FIELDS if f in merged})
     _touch(rule)
     _rules[group_id].sort(key=lambda r: r["Priority"])
-    _touch(_rule_groups[group_id])
+    _refresh_rule_count(group_id)
     return rule
 
 
@@ -304,10 +358,16 @@ def validate_rules(specs):
     """Check a CloudFormation FirewallRules list before anything is created or changed."""
     priorities = [s["Priority"] for s in specs]
     if len(set(priorities)) != len(priorities):
-        raise ResolverError("ValidationException", "Each rule in a rule group needs its own priority")
+        raise ResolverError("ValidationException", "[RSLVR-02203] The DNS Firewall rule group already has a rule "
+                            "associated with the same priority. Provide another priority.")
+    lists = [s.get("FirewallDomainListId") for s in specs]
     for spec in specs:
         _domain_list(_domain_list_id(spec))
         _validate_rule(spec)
+        if lists.count(spec["FirewallDomainListId"]) > 1:
+            raise ResolverError("ValidationException", "[RSLVR-02202] You can\u2019t associate a rule with this DNS "
+                                "Firewall rule group. It already has a rule associated with the domain list "
+                                f'"{spec["FirewallDomainListId"]}".')
 
 
 def set_rules(group_id, specs):
@@ -339,11 +399,12 @@ def _vpc_exists(vpc_id):
 
 def _validate_association_priority(priority, vpc_id, ignore=None):
     if priority not in _ASSOCIATION_PRIORITIES:
-        raise ResolverError("ValidationException", f"Priority {priority} is not valid: "
-                            "it must be between 100 and 9900, exclusive")
-    if any(a["VpcId"] == vpc_id and a["Priority"] == priority for a in _associations.values() if a is not ignore):
-        raise ResolverError("ValidationException", f"Priority {priority} is already used by another rule group "
-                            f"associated with VPC {vpc_id}")
+        raise ResolverError("ValidationException", "[RSLVR-02017] The priority value you provided is reserved. "
+                            'Provide a number between "100" and "9900".')
+    for other in _associations.values():
+        if other is not ignore and other["VpcId"] == vpc_id and other["Priority"] == priority:
+            raise ResolverError("ValidationException", "[RSLVR-02303] This priority is the same with another "
+                                f'association: "{other["Id"]}" . Try again with another priority number.')
 
 
 def create_association(group_id, vpc_id, creator_request_id, priority, name, mutation_protection="DISABLED",
@@ -368,12 +429,9 @@ def create_association(group_id, vpc_id, creator_request_id, priority, name, mut
 
 
 def settle_association(record):
-    """A new association answers UPDATING, as the AssociateFirewallRuleGroup API reference shows; the first
-    later read, list or change finds it COMPLETE."""
-    if record["Status"] == "UPDATING":
-        record["Status"] = "COMPLETE"
-        record.pop("StatusMessage", None)
-    return record
+    """A new association answers UPDATING; AWS takes about a minute to settle it, Ministack the next read, which
+    finds it COMPLETE with AWS's final message."""
+    return _settle(record, "Finished rule group association update")
 
 
 def _association(assoc_id):
@@ -386,8 +444,7 @@ def _association(assoc_id):
 def update_association(assoc_id, priority=None, name=None, mutation_protection=None):
     record = _association(assoc_id)
     if record["MutationProtection"] == "ENABLED" and mutation_protection != "DISABLED":
-        raise ResolverError("ConflictException", f"The association {assoc_id} has mutation protection enabled "
-                            "and can't be changed.")
+        raise ResolverError("ValidationException", _PROTECTED)
     if mutation_protection is not None:
         _enum(mutation_protection, ("ENABLED", "DISABLED"), "MutationProtection")
         record["MutationProtection"] = mutation_protection
@@ -404,11 +461,10 @@ def update_association(assoc_id, priority=None, name=None, mutation_protection=N
 def delete_association(assoc_id):
     record = _association(assoc_id)
     if record["MutationProtection"] == "ENABLED":
-        raise ResolverError("ConflictException", f"The association {assoc_id} has mutation protection enabled "
-                            "and can't be removed.")
+        raise ResolverError("ValidationException", _PROTECTED)
     _associations.pop(assoc_id)
     _tags.pop(record["Arn"], None)
-    return record
+    return {**record, "Status": "DELETING", "StatusMessage": "Deleting the Firewall Rule Group Association"}
 
 
 # ---------------------------------------------------------------------------
@@ -459,7 +515,7 @@ def _delete_firewall_domain_list(data):
 
 def _update_firewall_domains(data):
     record = update_domains(data.get("FirewallDomainListId"), data.get("Operation"), data.get("Domains") or [])
-    return {k: record[k] for k in ("Id", "Name", "Status")}
+    return {k: record[k] for k in ("Id", "Name", "Status", "StatusMessage")}
 
 
 def _list_firewall_domains(data):
