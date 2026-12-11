@@ -907,6 +907,7 @@ When Docker is available, `StartApplication` for a `FLINK-1_19` or `FLINK-1_20` 
 |----------|---------|-------------|
 | `GATEWAY_PORT` | `4566` | Port to listen on. Also accepts `EDGE_PORT` (LocalStack compatibility alias) |
 | `MINISTACK_HOST` | `localhost` | Hostname used in response URLs and EKS cluster endpoints. Set a hostname reachable by your clients, not a wildcard bind address |
+| `ECR_REGISTRY_HOST` | _(unset)_ | `host[:port]` a Docker client on your machine pushes to, e.g. `localhost:4566`. Set, `repositoryUri`, `GetAuthorizationToken`'s `proxyEndpoint` and `GetDownloadUrlForLayer` name it (`http://`, or `https://` with `USE_SSL`) instead of `<account>.dkr.ecr.<region>.amazonaws.com`, which Docker resolves to the real service, so `docker login`/`push` and CDK `DockerImageAsset` publishing reach MiniStack. Docker allows plain HTTP only for loopback hosts such as `localhost` and `127.0.0.1` |
 | `MINISTACK_ACCOUNT_ID` | `000000000000` | Default AWS account ID. Overridden per-request when `AWS_ACCESS_KEY_ID` is a 12-digit number (see [Multi-Tenancy](#multi-tenancy)) |
 | `MINISTACK_REGION` | `us-east-1` | AWS region reported in ARNs and service responses across all services |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |

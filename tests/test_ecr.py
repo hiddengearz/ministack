@@ -1665,3 +1665,38 @@ def test_put_image_repeat_on_immutable_repository_is_image_already_exists(ecr):
         assert [sorted(i["imageTags"]) for i in images] == [["v1", "v2"]]
     finally:
         ecr.delete_repository(repositoryName=name, force=True)
+
+
+# ── ECR_REGISTRY_HOST: a registry a Docker client on this machine can reach ──
+# On AWS, repositoryUri and proxyEndpoint name <account>.dkr.ecr.<region>.amazonaws.com. Docker
+# resolves that name to the real service, so `docker login` there answers 400 and image
+# publishing (CDK DockerImageAsset) cannot reach MiniStack. ECR_REGISTRY_HOST names the
+# host:port clients push to instead; unset keeps the AWS names.
+
+def test_ecr_registry_host_unset_keeps_aws_names(ecr_module_state, monkeypatch):
+    monkeypatch.delenv("ECR_REGISTRY_HOST", raising=False)
+    repo = _create_repository("aws-names")
+    assert repo["repositoryUri"] == "000000000000.dkr.ecr.us-east-1.amazonaws.com/aws-names"
+    auth = _body(ecr_svc._get_authorization_token({}))["authorizationData"][0]
+    assert auth["proxyEndpoint"] == "https://000000000000.dkr.ecr.us-east-1.amazonaws.com"
+    url = _body(ecr_svc._get_download_url_for_layer({"repositoryName": "aws-names", "layerDigest": "sha256:ab"}))
+    assert url["downloadUrl"] == "https://000000000000.dkr.ecr.us-east-1.amazonaws.com/v2/aws-names/blobs/sha256:ab"
+
+
+def test_ecr_registry_host_names_the_reachable_registry(ecr_module_state, monkeypatch):
+    monkeypatch.setenv("ECR_REGISTRY_HOST", "localhost:4566")
+    repo = _create_repository("local-names")
+    assert repo["repositoryUri"] == "localhost:4566/local-names"
+    auth = _body(ecr_svc._get_authorization_token({}))["authorizationData"][0]
+    assert auth["proxyEndpoint"] == "http://localhost:4566"
+    url = _body(ecr_svc._get_download_url_for_layer({"repositoryName": "local-names", "layerDigest": "sha256:ab"}))
+    assert url["downloadUrl"] == "http://localhost:4566/v2/local-names/blobs/sha256:ab"
+    described = _body(ecr_svc._describe_repositories({"repositoryNames": ["local-names"]}))["repositories"][0]
+    assert described["repositoryUri"] == "localhost:4566/local-names"
+
+
+def test_ecr_registry_host_uses_https_with_use_ssl(ecr_module_state, monkeypatch):
+    monkeypatch.setenv("ECR_REGISTRY_HOST", "registry.example.test:4566")
+    monkeypatch.setenv("USE_SSL", "1")
+    auth = _body(ecr_svc._get_authorization_token({}))["authorizationData"][0]
+    assert auth["proxyEndpoint"] == "https://registry.example.test:4566"

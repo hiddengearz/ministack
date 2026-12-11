@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **ECR — `ECR_REGISTRY_HOST`** — `repositoryUri`, the `proxyEndpoint` of `GetAuthorizationToken` and the `downloadUrl` of `GetDownloadUrlForLayer` name `<account>.dkr.ecr.<region>.amazonaws.com`, which Docker resolves to the real service: `docker login` answered `400 Bad Request` and CDK `DockerImageAsset` publishing failed. Set `ECR_REGISTRY_HOST` to the `host[:port]` your Docker client reaches MiniStack on (for example `localhost:4566`) and those fields name it, with `http://` or, under `USE_SSL`, `https://`. Unset, nothing changes.
+
 ## [1.6.1] — 2026-12-10
 
 ### Added

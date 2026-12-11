@@ -143,8 +143,21 @@ def _registry_id():
     return get_account_id()
 
 
+def _registry_endpoint():
+    """(host, scheme) of the registry Docker clients push to.
+
+    AWS names it <account>.dkr.ecr.<region>.amazonaws.com, which Docker resolves to the real
+    service. ECR_REGISTRY_HOST (host[:port], e.g. localhost:4566) names a registry that reaches
+    this MiniStack instead; Docker speaks plain HTTP to a loopback host unless USE_SSL is on.
+    """
+    host = os.environ.get("ECR_REGISTRY_HOST", "").strip()
+    if host:
+        return host, "https" if os.environ.get("USE_SSL", "").strip().lower() in ("1", "true", "yes") else "http"
+    return f"{get_account_id()}.dkr.ecr.{get_region()}.amazonaws.com", "https"
+
+
 def _repo_uri(name):
-    return f"{get_account_id()}.dkr.ecr.{get_region()}.amazonaws.com/{name}"
+    return f"{_registry_endpoint()[0]}/{name}"
 
 
 def _image_digest(manifest):
@@ -526,7 +539,7 @@ def _get_authorization_token(data):
         "authorizationData": [{
             "authorizationToken": token,
             "expiresAt": int(time.time()) + 43200,
-            "proxyEndpoint": f"https://{get_account_id()}.dkr.ecr.{get_region()}.amazonaws.com",
+            "proxyEndpoint": "{1}://{0}".format(*_registry_endpoint()),
         }]
     })
 
@@ -716,7 +729,7 @@ def _get_download_url_for_layer(data):
                                    f"The repository with name '{name}' does not exist in the registry with id '{_registry_id()}'", 400)
     layer_digest = data.get("layerDigest", "")
     return json_response({
-        "downloadUrl": f"https://{get_account_id()}.dkr.ecr.{get_region()}.amazonaws.com/v2/{name}/blobs/{layer_digest}",
+        "downloadUrl": "{1}://{0}/v2/{2}/blobs/{3}".format(*_registry_endpoint(), name, layer_digest),
         "layerDigest": layer_digest,
     })
 
