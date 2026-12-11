@@ -9351,12 +9351,36 @@ def test_cfn_wafv2_ip_set_update_keeps_its_id_and_rolls_the_lock_token(cfn, wafv
         _delete_cfn_test_stack(cfn, stack_name)
 
 
-def test_cfn_wafv2_ip_set_rejects_an_ip_address_version_change(cfn, wafv2):
-    """The resource reference lists IPAddressVersion as No interruption, but
-    UpdateIPSet has no IPAddressVersion member, so there is no call that could
-    apply it. The update fails and the set is left as it was."""
+def test_cfn_wafv2_ip_set_version_only_change_is_a_silent_no_op(cfn, wafv2):
+    """Recorded from a real account (us-east-1, 2026-12-11): changing only
+    IPAddressVersion gives UPDATE_COMPLETE and GetIPSet still answers IPV4,
+    because UpdateIPSet has no IPAddressVersion member."""
     uid = _uuid_mod.uuid4().hex[:8]
     stack_name = f"cfn-ipset-ver-{uid}"
+    name = f"cfn-ipset-{uid}"
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(uid))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        set_id = _output(stack, "SetId")
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(uid, version="IPV6"))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert _output(stack, "SetId") == set_id
+        got = wafv2.get_ip_set(Name=name, Scope="REGIONAL", Id=set_id)["IPSet"]
+        assert (got["IPAddressVersion"], got["Addresses"]) == ("IPV4", ["192.0.2.0/24"])
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_wafv2_ip_set_version_and_addresses_to_ipv6_fails_address_validation(cfn, wafv2):
+    """Recorded from a real account: the new addresses are validated against
+    the set's existing IPV4 version, so the update fails with the service's
+    InvalidRequest handler error and rolls back."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-ipset-v6-{uid}"
     name = f"cfn-ipset-{uid}"
 
     cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(uid))
@@ -9369,8 +9393,59 @@ def test_cfn_wafv2_ip_set_rejects_an_ip_address_version_change(cfn, wafv2):
             uid, addresses=("2001:db8::/32",), version="IPV6"))
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE", stack.get("StackStatusReason")
+        reasons = [e.get("ResourceStatusReason", "")
+                   for e in cfn.describe_stack_events(StackName=stack_name)["StackEvents"]
+                   if e["LogicalResourceId"] == "Blocked" and e["ResourceStatus"] == "UPDATE_FAILED"]
+        assert len(reasons) == 1
+        assert ('Resource handler returned message: "Error reason: The parameter contains formatting '
+                'that is not valid., field: IP_ADDRESS, parameter: 2001:db8::/32 (Service: Wafv2, '
+                'Status Code: 400') in reasons[0]
+        assert "HandlerErrorCode: InvalidRequest" in reasons[0]
         got = wafv2.get_ip_set(Name=name, Scope="REGIONAL", Id=set_id)["IPSet"]
         assert (got["IPAddressVersion"], got["Addresses"]) == ("IPV4", ["192.0.2.0/24"])
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_wafv2_ip_set_tags_update_in_place(cfn, wafv2):
+    """Recorded from a real account: a changed Tags value is applied to the
+    existing set (same id), and the stack is UPDATE_COMPLETE."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-ipset-tags-{uid}"
+    name = f"cfn-ipset-{uid}"
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(uid))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        set_id, arn = _output(stack, "SetId"), _output(stack, "SetArn")
+
+        template = json.loads(_cfn_ip_set_template(uid))
+        template["Resources"]["Blocked"]["Properties"]["Tags"] = [{"Key": "from", "Value": "cfn-v2"}]
+        cfn.update_stack(StackName=stack_name, TemplateBody=json.dumps(template))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert _output(stack, "SetId") == set_id
+        tags = wafv2.list_tags_for_resource(ResourceARN=arn)["TagInfoForResource"]["TagList"]
+        assert tags == [{"Key": "from", "Value": "cfn-v2"}]
+        assert wafv2.get_ip_set(Name=name, Scope="REGIONAL", Id=set_id)["IPSet"]["Id"] == set_id
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_wafv2_ip_set_description_pattern_fails_the_stack(cfn):
+    """Recorded from a real account: a Description under the pattern's
+    three-character minimum is refused before the set is created."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-ipset-desc-{uid}"
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(uid, description="d1"))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] in ("ROLLBACK_COMPLETE", "CREATE_FAILED"), stack.get("StackStatusReason")
+        reasons = " ".join(e.get("ResourceStatusReason", "")
+                           for e in cfn.describe_stack_events(StackName=stack_name)["StackEvents"])
+        assert "#/Description: failed validation constraint for keyword [pattern]" in reasons
     finally:
         _delete_cfn_test_stack(cfn, stack_name)
 

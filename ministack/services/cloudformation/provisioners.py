@@ -12183,12 +12183,27 @@ def _waf_web_acl_update(physical_id, old_props, new_props, stack_name,
 # WAFv2 IPSet
 # ---------------------------------------------------------------------------
 
+def _waf_ip_set_error(logical_id, exc):
+    """The failure a real account reported for a refused IP set: CloudFormation
+    checks the Description pattern itself before calling the service; an
+    address the service refuses comes back as the resource handler's
+    InvalidRequest (recorded 2026-12-11)."""
+    if exc.code == "ValidationException":
+        return ValueError(f"Properties validation failed for resource {logical_id} with message: "
+                          "#/Description: failed validation constraint for keyword [pattern]")
+    return ValueError(f'Resource handler returned message: "{exc.message} (Service: Wafv2, Status Code: 400, '
+                      f'Request ID: {new_uuid()}) (SDK Attempt Count: 1)" '
+                      f"(RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)")
+
+
 def _waf_ip_set_create(logical_id, props, stack_name):
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=128)
     try:
         uid, arn, record = _waf.create_ip_set_record(name, props.get("Scope", "REGIONAL"), props)
     except _waf.DuplicateItemError as exc:
         raise ValueError(f"WAFDuplicateItemException: IPSet {exc} already exists") from exc
+    except _waf.InvalidIPSetError as exc:
+        raise _waf_ip_set_error(logical_id, exc) from exc
     # Ref is "name|id|scope" (aws-resource-wafv2-ipset).
     return f"{name}|{uid}|{record['Scope']}", {"Arn": arn, "Id": uid}
 
@@ -12206,8 +12221,9 @@ def _waf_ip_set_update(physical_id, old_props, new_props, stack_name,
     interruption" on the resource reference
     (https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-wafv2-ipset.html);
     ``Name`` and ``Scope`` require replacement, which ``_update_resource``
-    performs before this runs. ``Tags`` are left alone for the reason given
-    on ``_waf_web_acl_update``."""
+    performs before this runs. A real account (2026-12-11) applied a changed
+    ``Tags`` in place, and ended UPDATE_COMPLETE with the set still IPV4 when
+    only ``IPAddressVersion`` changed, since UpdateIPSet cannot carry it."""
     name = new_props.get("Name") or _physical_name(
         stack_name, logical_id or physical_id, max_len=128)
     _old_name, uid, scope = _waf_web_acl_parts(physical_id, old_props)
@@ -12220,9 +12236,12 @@ def _waf_ip_set_update(physical_id, old_props, new_props, stack_name,
     if replaced is not None:
         return replaced
 
-    if ipset["IPAddressVersion"] != new_props.get("IPAddressVersion", "IPV4"):
-        raise ValueError("IPAddressVersion cannot be changed on an existing IPSet")
-    _waf.update_ip_set_record(ipset, new_props)
+    try:
+        _waf.update_ip_set_record(ipset, new_props)
+    except _waf.InvalidIPSetError as exc:
+        raise _waf_ip_set_error(logical_id or physical_id, exc) from exc
+    if new_props.get("Tags") != old_props.get("Tags"):
+        _waf.replace_tags(ipset["ARN"], new_props.get("Tags", []))
     return physical_id, {"Arn": ipset["ARN"], "Id": uid}
 
 

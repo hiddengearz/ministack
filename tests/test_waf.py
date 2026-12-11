@@ -3,6 +3,7 @@ import json
 import uuid as _uuid_mod
 
 import pytest
+from botocore.exceptions import ClientError
 
 from ministack.core.responses import (
     AccountScopedDict,
@@ -1177,3 +1178,75 @@ def test_waf_ip_set_update_and_delete_require_the_current_lock_token(wafv2):
     assert wafv2.get_ip_set(Name=name, Scope="REGIONAL", Id=created["Id"])["IPSet"]["Addresses"] == [
         "198.51.100.0/24"]
     wafv2.delete_ip_set(Name=name, Scope="REGIONAL", Id=created["Id"], LockToken=nxt)
+
+
+_LOCK_MESSAGE = ("AWS WAF couldn’t save your changes because someone changed the resource after you "
+                 "started to edit it. Reapply your changes.")
+
+
+def test_waf_ip_set_stale_lock_token_message_is_the_one_aws_returns(wafv2):
+    """Recorded from a real account (us-east-1, 2026-12-11): UpdateIPSet and
+    DeleteIPSet share one WAFOptimisticLockException message."""
+    name = f"lockmsg-ipset-{_uuid_mod.uuid4().hex[:8]}"
+    created = wafv2.create_ip_set(Name=name, Scope="REGIONAL", IPAddressVersion="IPV4",
+                                  Addresses=["192.0.2.0/24"])["Summary"]
+    try:
+        with pytest.raises(wafv2.exceptions.WAFOptimisticLockException) as upd:
+            wafv2.update_ip_set(Name=name, Scope="REGIONAL", Id=created["Id"],
+                                Addresses=["198.51.100.0/24"], LockToken=str(_uuid_mod.uuid4()))
+        assert upd.value.response["Error"]["Message"] == _LOCK_MESSAGE
+        with pytest.raises(wafv2.exceptions.WAFOptimisticLockException) as dele:
+            wafv2.delete_ip_set(Name=name, Scope="REGIONAL", Id=created["Id"],
+                                LockToken=str(_uuid_mod.uuid4()))
+        assert dele.value.response["Error"]["Message"] == _LOCK_MESSAGE
+    finally:
+        wafv2.delete_ip_set(Name=name, Scope="REGIONAL", Id=created["Id"], LockToken=created["LockToken"])
+
+
+def test_waf_ip_set_description_must_match_the_model_pattern(wafv2):
+    """Description has the pattern and 256-character maximum of the botocore
+    model; the message is the one a real account returned (2026-12-11)."""
+    name = f"desc-ipset-{_uuid_mod.uuid4().hex[:8]}"
+    with pytest.raises(ClientError) as exc:
+        wafv2.create_ip_set(Name=name, Scope="REGIONAL", IPAddressVersion="IPV4",
+                            Addresses=[], Description="d1")
+    err = exc.value.response["Error"]
+    assert err["Code"] == "ValidationException"
+    assert err["Message"] == (
+        "1 validation error detected: Value 'd1' at 'description' failed to satisfy constraint: "
+        "Member must satisfy regular expression pattern: "
+        r"^[\w+=:#@/\-,\.][\w+=:#@/\-,\.\s]+[\w+=:#@/\-,\.]$")
+    assert name not in {s["Name"] for s in wafv2.list_ip_sets(Scope="REGIONAL")["IPSets"]}
+
+    with pytest.raises(ClientError) as long_exc:
+        wafv2.create_ip_set(Name=name, Scope="REGIONAL", IPAddressVersion="IPV4",
+                            Addresses=[], Description="x" * 257)
+    assert long_exc.value.response["Error"]["Code"] == "ValidationException"
+
+    created = wafv2.create_ip_set(Name=name, Scope="REGIONAL", IPAddressVersion="IPV4",
+                                  Addresses=[], Description="three ok")["Summary"]
+    with pytest.raises(ClientError) as upd:
+        wafv2.update_ip_set(Name=name, Scope="REGIONAL", Id=created["Id"], Description="d1",
+                            Addresses=[], LockToken=created["LockToken"])
+    assert upd.value.response["Error"]["Code"] == "ValidationException"
+    wafv2.delete_ip_set(Name=name, Scope="REGIONAL", Id=created["Id"], LockToken=created["LockToken"])
+
+
+def test_waf_ip_set_update_validates_addresses_against_the_stored_version(wafv2):
+    """UpdateIPSet has no IPAddressVersion member, so addresses are checked
+    against the version the set was created with. The error text is the
+    reason a real account's CloudFormation handler reported (2026-12-11)."""
+    name = f"ver-ipset-{_uuid_mod.uuid4().hex[:8]}"
+    created = wafv2.create_ip_set(Name=name, Scope="REGIONAL", IPAddressVersion="IPV4",
+                                  Addresses=["192.0.2.0/24"])["Summary"]
+    try:
+        with pytest.raises(wafv2.exceptions.WAFInvalidParameterException) as exc:
+            wafv2.update_ip_set(Name=name, Scope="REGIONAL", Id=created["Id"],
+                                Addresses=["2001:db8::/32"], LockToken=created["LockToken"])
+        assert exc.value.response["Error"]["Message"] == (
+            "Error reason: The parameter contains formatting that is not valid., "
+            "field: IP_ADDRESS, parameter: 2001:db8::/32")
+        assert wafv2.get_ip_set(Name=name, Scope="REGIONAL", Id=created["Id"])["IPSet"]["Addresses"] == [
+            "192.0.2.0/24"]
+    finally:
+        wafv2.delete_ip_set(Name=name, Scope="REGIONAL", Id=created["Id"], LockToken=created["LockToken"])
