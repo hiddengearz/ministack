@@ -9315,9 +9315,9 @@ def test_cfn_wafv2_ip_set_reads_back_through_the_sdk(cfn, wafv2, scope, arn_segm
 
 
 def test_cfn_wafv2_ip_set_update_keeps_its_id_and_rolls_the_lock_token(cfn, wafv2):
-    """Addresses, Description and IPAddressVersion are No interruption on the
-    resource reference, so the set keeps its id and ARN; a rename or a new
-    Scope is a replacement."""
+    """Addresses and Description are No interruption on the resource
+    reference, so the set keeps its id and ARN; a rename or a new Scope is a
+    replacement."""
     uid = _uuid_mod.uuid4().hex[:8]
     stack_name = f"cfn-ipset-upd-{uid}"
     name = f"cfn-ipset-{uid}"
@@ -9339,14 +9339,6 @@ def test_cfn_wafv2_ip_set_update_keeps_its_id_and_rolls_the_lock_token(cfn, wafv
         assert after["IPSet"]["Description"] == "after"
         assert after["LockToken"] != before["LockToken"]
 
-        cfn.update_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(
-            uid, addresses=("2001:db8::/32",), description="after", version="IPV6"))
-        stack = _wait_stack(cfn, stack_name)
-        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
-        assert _output(stack, "SetId") == set_id
-        got = wafv2.get_ip_set(Name=name, Scope="REGIONAL", Id=set_id)["IPSet"]
-        assert (got["IPAddressVersion"], got["Addresses"]) == ("IPV6", ["2001:db8::/32"])
-
         renamed = _cfn_ip_set_template(uid, description="after").replace(
             f'"Name": "{name}"', f'"Name": "{name}-b"')
         cfn.update_stack(StackName=stack_name, TemplateBody=renamed)
@@ -9357,6 +9349,50 @@ def test_cfn_wafv2_ip_set_update_keeps_its_id_and_rolls_the_lock_token(cfn, wafv
                 if s["Name"].startswith(name)] == [f"{name}-b"]
     finally:
         _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_wafv2_ip_set_rejects_an_ip_address_version_change(cfn, wafv2):
+    """The resource reference lists IPAddressVersion as No interruption, but
+    UpdateIPSet has no IPAddressVersion member, so there is no call that could
+    apply it. The update fails and the set is left as it was."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-ipset-ver-{uid}"
+    name = f"cfn-ipset-{uid}"
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(uid))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        set_id = _output(stack, "SetId")
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(
+            uid, addresses=("2001:db8::/32",), version="IPV6"))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE", stack.get("StackStatusReason")
+        got = wafv2.get_ip_set(Name=name, Scope="REGIONAL", Id=set_id)["IPSet"]
+        assert (got["IPAddressVersion"], got["Addresses"]) == ("IPV4", ["192.0.2.0/24"])
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_wafv2_ip_set_refuses_a_name_already_used_in_the_scope(cfn, wafv2):
+    """CreateIPSet lists WAFDuplicateItemException, so a stack whose set has
+    the Name and Scope of an existing one fails instead of creating a second."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-ipset-dup-{uid}"
+    name = f"cfn-ipset-{uid}"
+    made = wafv2.create_ip_set(Name=name, Scope="REGIONAL", IPAddressVersion="IPV4",
+                               Addresses=["192.0.2.0/24"])["Summary"]
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(uid))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "ROLLBACK_COMPLETE", stack.get("StackStatusReason")
+        assert [s["Id"] for s in wafv2.list_ip_sets(Scope="REGIONAL")["IPSets"]
+                if s["Name"] == name] == [made["Id"]]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+        wafv2.delete_ip_set(Name=name, Scope="REGIONAL", Id=made["Id"], LockToken=made["LockToken"])
 
 
 def test_cfn_wafv2_web_acl_rule_references_the_ip_set(cfn, wafv2):

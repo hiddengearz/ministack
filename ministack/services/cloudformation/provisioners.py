@@ -12185,7 +12185,10 @@ def _waf_web_acl_update(physical_id, old_props, new_props, stack_name,
 
 def _waf_ip_set_create(logical_id, props, stack_name):
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=128)
-    uid, arn, record = _waf.create_ip_set_record(name, props.get("Scope", "REGIONAL"), props)
+    try:
+        uid, arn, record = _waf.create_ip_set_record(name, props.get("Scope", "REGIONAL"), props)
+    except _waf.DuplicateItemError as exc:
+        raise ValueError(f"WAFDuplicateItemException: IPSet {exc} already exists") from exc
     # Ref is "name|id|scope" (aws-resource-wafv2-ipset).
     return f"{name}|{uid}|{record['Scope']}", {"Arn": arn, "Id": uid}
 
@@ -12217,8 +12220,9 @@ def _waf_ip_set_update(physical_id, old_props, new_props, stack_name,
     if replaced is not None:
         return replaced
 
+    if ipset["IPAddressVersion"] != new_props.get("IPAddressVersion", "IPV4"):
+        raise ValueError("IPAddressVersion cannot be changed on an existing IPSet")
     _waf.update_ip_set_record(ipset, new_props)
-    ipset["IPAddressVersion"] = new_props.get("IPAddressVersion", "IPV4")
     return physical_id, {"Arn": ipset["ARN"], "Id": uid}
 
 

@@ -642,10 +642,19 @@ def _associated_resource_type(resource_arn):
 # IPSet
 # ---------------------------------------------------------------------------
 
+class DuplicateItemError(Exception):
+    """An IP set with this name already exists in the scope."""
+
+
 def create_ip_set_record(name, scope, props):
     """Store an IP set and return ``(id, arn, record)``. The API handler and
-    the CloudFormation provisioner both create through it."""
+    the CloudFormation provisioner both create through it, so both refuse a
+    name already used in the scope with ``DuplicateItemError`` (the
+    WAFDuplicateItemException that CreateIPSet lists)."""
     scope = _normalize_scope(scope)
+    for existing in _values_for_scope(_ip_sets, scope):
+        if existing["Name"] == name and existing.get("Scope", scope) == scope:
+            raise DuplicateItemError(name)
     uid = new_uuid()
     arn = _ipset_arn(name, uid, scope)
     record = {
@@ -685,10 +694,10 @@ def delete_ip_set_record(uid, scope):
 def _create_ip_set(data):
     name = data.get("Name", "")
     scope = _normalize_scope(data.get("Scope", "REGIONAL"))
-    for existing in _values_for_scope(_ip_sets, scope):
-        if existing["Name"] == name and existing.get("Scope", scope) == scope:
-            return _waf_err("WAFDuplicateItemException", _DUPLICATE_ITEM_MESSAGE)
-    uid, arn, record = create_ip_set_record(name, scope, data)
+    try:
+        uid, arn, record = create_ip_set_record(name, scope, data)
+    except DuplicateItemError:
+        return _waf_err("WAFDuplicateItemException", _DUPLICATE_ITEM_MESSAGE)
     return json_response({"Summary": {"ARN": arn, "Id": uid, "Name": name, "LockToken": record["LockToken"]}})
 
 
