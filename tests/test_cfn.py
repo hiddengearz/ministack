@@ -40296,8 +40296,8 @@ def test_cfn_budgets_budget_notification_change_replaces_a_generated_name(cfn):
 
 
 def test_cfn_budgets_budget_notification_change_with_a_kept_name_fails(cfn):
-    """A replacement of a budget that keeps its BudgetName cannot create the new budget beside the old
-    one: the update fails and the original budget stays as it was."""
+    """A replacement of a budget that keeps its BudgetName fails with CloudFormation's custom-named
+    resource sentence and the original budget stays as it was."""
     budgets = make_client("budgets")
     account = make_client("sts").get_caller_identity()["Account"]
     name = f"cfn-budget-{_uuid_mod.uuid4().hex[:8]}"
@@ -40310,7 +40310,10 @@ def test_cfn_budgets_budget_notification_change_with_a_kept_name_fails(cfn):
             "Subscribers": [{"SubscriptionType": "EMAIL", "Address": "ops@example.com"}]}]))
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE", stack["StackStatus"]
-        assert "already exists" in _stack_event_reasons(cfn, stack_name)
+        reasons = _stack_event_reasons(cfn, stack_name)
+        assert ("CloudFormation cannot update a stack when a custom-named resource requires replacing. "
+                f"Rename {name} and update the stack again.") in reasons
+        assert "b'" not in reasons
         notes = budgets.describe_notifications_for_budget(AccountId=account, BudgetName=name)["Notifications"]
         assert [n["Threshold"] for n in notes] == [80.0]
     finally:

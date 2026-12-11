@@ -700,6 +700,9 @@ _CUSTOM_NAME_REPLACEMENT = {
     # name, as the replacement's CreateUserPoolDomain does.
     "AWS::Cognito::UserPoolDomain": {"name": "Domain", "exists": "Domain already exists"},
     "AWS::Events::Archive": {"name": "ArchiveName"},
+    # BudgetName sits inside the Budget property. Only NotificationsWithSubscribers
+    # can change under a kept name: Budget updates in place.
+    "AWS::Budgets::Budget": {"name": ["Budget", "BudgetName"]},
     "AWS::Pipes::Pipe": {
         "name": "Name",
         "requires_replacement": _requires_replacement_pipes,
@@ -889,11 +892,21 @@ def _custom_named_replacement_error(resource_type, old_props, new_props,
     return None
 
 
+def _nested_get(props, path):
+    for key in path:
+        props = props.get(key) if isinstance(props, dict) else None
+    return props
+
+
 def _kept_custom_name(resource_type, old_props, new_props):
     """The explicit name (or tuple of names) an update keeps unchanged, else None."""
     spec = _CUSTOM_NAME_REPLACEMENT.get(resource_type)
     if not spec:
         return None
+    if isinstance(spec["name"], list):
+        # The name sits inside a nested property: a path of keys.
+        old_name, new_name = (_nested_get(props, spec["name"]) for props in (old_props, new_props))
+        return old_name if old_name and old_name == new_name else None
     if isinstance(spec["name"], tuple):
         names = [old_props.get(p) for p in spec["name"]]
         kept = all(names) and names == [new_props.get(p) for p in spec["name"]]
@@ -14244,7 +14257,8 @@ def _budget_name(logical_id, props, stack_name):
 def _budget_call(fn, data, action):
     status, _headers, body = fn(data)
     if status >= 400:
-        raise ValueError(f"AWS::Budgets::Budget {action} failed: {body!r}")
+        message = json.loads(body).get("message") if body else None
+        raise ValueError(f"AWS::Budgets::Budget {action} failed: {message or body.decode()}")
 
 
 def _budget_create(logical_id, props, stack_name):
