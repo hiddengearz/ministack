@@ -135,7 +135,7 @@ def create_domain_list(name, creator_request_id, tags=None, domains=None):
     now = now_iso()
     _domain_lists[list_id] = {
         "Id": list_id, "Arn": _arn("firewall-domain-list", list_id), "Name": name, "DomainCount": 0,
-        "Status": "COMPLETE", "StatusMessage": "", "CreatorRequestId": creator_request_id,
+        "Status": "COMPLETE", "CreatorRequestId": creator_request_id,
         "CreationTime": now, "ModificationTime": now,
     }
     _domains[list_id] = []
@@ -169,6 +169,8 @@ def update_domains(list_id, operation, domains):
 
 def delete_domain_list(list_id):
     record = _domain_list(list_id)
+    if any(r["FirewallDomainListId"] == list_id for rules in _rules.values() for r in rules):
+        raise ResolverError("ConflictException", f"The domain list {list_id} is used by a rule and can't be deleted.")
     _domain_lists.pop(list_id)
     _domains.pop(list_id, None)
     _tags.pop(record["Arn"], None)
@@ -185,7 +187,7 @@ def create_rule_group(name, creator_request_id, tags=None):
     now = now_iso()
     _rule_groups[group_id] = {
         "Id": group_id, "Arn": _arn("firewall-rule-group", group_id), "Name": name, "RuleCount": 0,
-        "Status": "COMPLETE", "StatusMessage": "", "OwnerId": get_account_id(),
+        "Status": "COMPLETE", "OwnerId": get_account_id(),
         "CreatorRequestId": creator_request_id, "ShareStatus": "NOT_SHARED",
         "CreationTime": now, "ModificationTime": now,
     }
@@ -222,10 +224,16 @@ def _validate_rule(spec):
                 spec.get(f) is not None for f in ("BlockOverrideDomain", "BlockOverrideDnsType", "BlockOverrideTtl")):
             raise ResolverError("ValidationException", "BlockOverrideDomain, BlockOverrideDnsType and "
                                 "BlockOverrideTtl are required when BlockResponse is OVERRIDE")
-    elif spec.get("BlockResponse"):
-        raise ResolverError("ValidationException", "BlockResponse is only valid when Action is BLOCK")
     if spec.get("Name") is not None:
         _validate_name(spec["Name"])
+
+
+def _domain_list_id(spec):
+    """Rules are keyed on a domain list; the model's alternative, DnsThreatProtection, is not supported."""
+    if spec.get("FirewallDomainListId") is None:
+        raise ResolverError("ValidationException", "FirewallDomainListId is not specified: "
+                            "DnsThreatProtection and FirewallRuleType are not supported")
+    return spec["FirewallDomainListId"]
 
 
 def _find_rule(group_id, domain_list_id, qtype=None):
@@ -248,11 +256,8 @@ def _refresh_rule_count(group_id):
 
 def create_rule(group_id, domain_list_id, creator_request_id, spec):
     _rule_group(group_id)
-    _domain_list(domain_list_id)
+    _domain_list(_domain_list_id({"FirewallDomainListId": domain_list_id}))
     _validate_rule(spec)
-    if _find_rule(group_id, domain_list_id, spec.get("Qtype")):
-        raise ResolverError("ValidationException",
-                            f"A rule for domain list {domain_list_id} already exists in rule group {group_id}")
     _check_priority(group_id, spec["Priority"])
     now = now_iso()
     rule = {"FirewallRuleGroupId": group_id, "FirewallDomainListId": domain_list_id,
@@ -272,7 +277,8 @@ def update_rule(group_id, domain_list_id, spec):
     merged = {**{f: rule[f] for f in _RULE_FIELDS if f in rule}, **{k: v for k, v in spec.items() if v is not None}}
     if merged["Action"] != "BLOCK":
         for f in ("BlockResponse", "BlockOverrideDomain", "BlockOverrideDnsType", "BlockOverrideTtl"):
-            merged.pop(f, None)
+            if spec.get(f) is None:
+                merged.pop(f, None)
     _validate_rule(merged)
     _check_priority(group_id, merged["Priority"], ignore=rule)
     for f in _RULE_FIELDS:
@@ -294,19 +300,25 @@ def delete_rule(group_id, domain_list_id, qtype=None):
     return rule
 
 
+def validate_rules(specs):
+    """Check a CloudFormation FirewallRules list before anything is created or changed."""
+    priorities = [s["Priority"] for s in specs]
+    if len(set(priorities)) != len(priorities):
+        raise ResolverError("ValidationException", "Each rule in a rule group needs its own priority")
+    for spec in specs:
+        _domain_list(_domain_list_id(spec))
+        _validate_rule(spec)
+
+
 def set_rules(group_id, specs):
     """Make a rule group hold exactly these rules (the CloudFormation FirewallRules property).
     A rule for a domain list the group already has keeps its creation time."""
     _rule_group(group_id)
+    validate_rules(specs)
     old = {(r["FirewallDomainListId"], r.get("Qtype")): r for r in _rules[group_id]}
-    priorities = [s["Priority"] for s in specs]
-    if len(set(priorities)) != len(priorities):
-        raise ResolverError("ValidationException", "Each rule in a rule group needs its own priority")
     rules = []
     now = now_iso()
     for spec in specs:
-        _domain_list(spec["FirewallDomainListId"])
-        _validate_rule(spec)
         previous = old.get((spec["FirewallDomainListId"], spec.get("Qtype")))
         rules.append({"FirewallRuleGroupId": group_id, "FirewallDomainListId": spec["FirewallDomainListId"],
                       **{f: spec[f] for f in _RULE_FIELDS if spec.get(f) is not None},
@@ -347,18 +359,28 @@ def create_association(group_id, vpc_id, creator_request_id, priority, name, mut
     _associations[assoc_id] = {
         "Id": assoc_id, "Arn": _arn("firewall-rule-group-association", assoc_id),
         "FirewallRuleGroupId": group_id, "VpcId": vpc_id, "Name": name, "Priority": priority,
-        "MutationProtection": mutation_protection, "Status": "COMPLETE", "StatusMessage": "",
+        "MutationProtection": mutation_protection, "Status": "UPDATING",
+        "StatusMessage": "Creating Firewall Rule Group Association",
         "CreatorRequestId": creator_request_id, "CreationTime": now, "ModificationTime": now,
     }
     _tags[_associations[assoc_id]["Arn"]] = _tag_list(tags)
     return _associations[assoc_id]
 
 
+def settle_association(record):
+    """A new association answers UPDATING, as the AssociateFirewallRuleGroup API reference shows; the first
+    later read, list or change finds it COMPLETE."""
+    if record["Status"] == "UPDATING":
+        record["Status"] = "COMPLETE"
+        record.pop("StatusMessage", None)
+    return record
+
+
 def _association(assoc_id):
     record = _associations.get(assoc_id)
     if record is None:
         raise _not_found("association", assoc_id)
-    return record
+    return settle_association(record)
 
 
 def update_association(assoc_id, priority=None, name=None, mutation_protection=None):
@@ -437,7 +459,7 @@ def _delete_firewall_domain_list(data):
 
 def _update_firewall_domains(data):
     record = update_domains(data.get("FirewallDomainListId"), data.get("Operation"), data.get("Domains") or [])
-    return {k: record[k] for k in ("Id", "Name", "Status", "StatusMessage")}
+    return {k: record[k] for k in ("Id", "Name", "Status")}
 
 
 def _list_firewall_domains(data):
@@ -469,9 +491,7 @@ def _rule_spec(data):
 
 
 def _create_firewall_rule(data):
-    if data.get("FirewallDomainListId") is None:
-        raise ResolverError("ValidationException", "FirewallDomainListId is required")
-    return {"FirewallRule": create_rule(data.get("FirewallRuleGroupId"), data["FirewallDomainListId"],
+    return {"FirewallRule": create_rule(data.get("FirewallRuleGroupId"), data.get("FirewallDomainListId"),
                                         data.get("CreatorRequestId"), _rule_spec(data))}
 
 
@@ -503,7 +523,7 @@ def _get_firewall_rule_group_association(data):
 
 
 def _list_firewall_rule_group_associations(data):
-    items = [a for a in _associations.values()
+    items = [settle_association(a) for a in _associations.values()
              if all(data.get(f) in (None, a[k]) for f, k in (
                  ("FirewallRuleGroupId", "FirewallRuleGroupId"), ("VpcId", "VpcId"),
                  ("Priority", "Priority"), ("Status", "Status")))]

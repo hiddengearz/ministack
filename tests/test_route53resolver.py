@@ -46,7 +46,7 @@ def test_domain_list_create_get_list_delete(route53resolver):
     assert dl["Name"] == name
     assert dl["CreatorRequestId"] == req
     assert dl["DomainCount"] == 0
-    assert dl["Status"] == "COMPLETE"
+    assert dl["Status"] == "COMPLETE" and "StatusMessage" not in dl
     assert dl["CreationTime"] and dl["ModificationTime"]
 
     got = r53r.get_firewall_domain_list(FirewallDomainListId=dl["Id"])["FirewallDomainList"]
@@ -115,6 +115,7 @@ def test_rule_group_create_get_list_delete(route53resolver):
     assert rg["Name"] == name and rg["CreatorRequestId"] == req
     assert rg["RuleCount"] == 0 and rg["Status"] == "COMPLETE" and rg["ShareStatus"] == "NOT_SHARED"
     assert rg["OwnerId"] == rg["Arn"].split(":")[4]
+    assert "StatusMessage" not in rg
 
     assert r53r.get_firewall_rule_group(FirewallRuleGroupId=rg["Id"])["FirewallRuleGroup"] == rg
     entry = next(g for g in r53r.list_firewall_rule_groups()["FirewallRuleGroups"] if g["Id"] == rg["Id"])
@@ -197,6 +198,39 @@ def test_rule_validation(route53resolver):
     assert _code(exc) == "ValidationException"
 
 
+def test_delete_domain_list_in_use_by_a_rule(route53resolver):
+    r53r = route53resolver
+    rg = _rule_group(r53r)
+    dl = _domain_list(r53r)
+    r53r.create_firewall_rule(CreatorRequestId=_name("req"), FirewallRuleGroupId=rg["Id"],
+                              FirewallDomainListId=dl["Id"], Priority=10, Action="ALLOW", Name="r")
+    with pytest.raises(ClientError) as exc:
+        r53r.delete_firewall_domain_list(FirewallDomainListId=dl["Id"])
+    assert _code(exc) == "ConflictException"
+    r53r.delete_firewall_rule(FirewallRuleGroupId=rg["Id"], FirewallDomainListId=dl["Id"])
+    r53r.delete_firewall_domain_list(FirewallDomainListId=dl["Id"])
+
+
+def test_rule_without_domain_list_is_not_supported(route53resolver):
+    r53r = route53resolver
+    rg = _rule_group(r53r)
+    with pytest.raises(ClientError) as exc:  # DnsThreatProtection is the model's alternative: not supported
+        r53r.create_firewall_rule(CreatorRequestId=_name("req"), FirewallRuleGroupId=rg["Id"], Priority=10,
+                                  Action="BLOCK", BlockResponse="NODATA", Name="r",
+                                  DnsThreatProtection="DNS_TUNNELING", ConfidenceThreshold="HIGH")
+    assert _code(exc) == "ValidationException"
+
+
+def test_two_rules_may_share_a_domain_list(route53resolver):
+    r53r = route53resolver
+    rg = _rule_group(r53r)
+    dl = _domain_list(r53r)
+    for priority in (10, 20):
+        r53r.create_firewall_rule(CreatorRequestId=_name("req"), FirewallRuleGroupId=rg["Id"],
+                                  FirewallDomainListId=dl["Id"], Priority=priority, Action="ALLOW", Name=_name("r"))
+    assert r53r.get_firewall_rule_group(FirewallRuleGroupId=rg["Id"])["FirewallRuleGroup"]["RuleCount"] == 2
+
+
 # ---------------------------------------------------------------------------
 # Associations
 # ---------------------------------------------------------------------------
@@ -214,10 +248,11 @@ def test_association_lifecycle(route53resolver, ec2):
     assert (assoc["FirewallRuleGroupId"], assoc["VpcId"], assoc["Priority"], assoc["Name"]) == (rg["Id"], vpc, 101, "assoc")
     assert assoc["MutationProtection"] == "DISABLED"
     assert assoc["CreatorRequestId"] == req
-    assert assoc["Status"] in ("COMPLETE", "UPDATING")
+    # Create answers as the AssociateFirewallRuleGroup API reference sample does; the next read shows COMPLETE.
+    assert (assoc["Status"], assoc["StatusMessage"]) == ("UPDATING", "Creating Firewall Rule Group Association")
 
     got = r53r.get_firewall_rule_group_association(FirewallRuleGroupAssociationId=assoc["Id"])["FirewallRuleGroupAssociation"]
-    assert got["Id"] == assoc["Id"] and got["Status"] == "COMPLETE"
+    assert got["Id"] == assoc["Id"] and got["Status"] == "COMPLETE" and "StatusMessage" not in got
     assert r53r.list_tags_for_resource(ResourceArn=assoc["Arn"])["Tags"] == [{"Key": "k", "Value": "v"}]
     by_vpc = r53r.list_firewall_rule_group_associations(VpcId=vpc)["FirewallRuleGroupAssociations"]
     assert [a["Id"] for a in by_vpc] == [assoc["Id"]]
@@ -376,3 +411,67 @@ def test_cfn_dns_firewall_stack(cfn, route53resolver):
         with pytest.raises(ClientError) as exc:
             call(**kw)
         assert _code(exc) == "ResourceNotFoundException"
+
+
+def _stack_status(cfn, name, timeout=60):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            status = cfn.describe_stacks(StackName=name)["Stacks"][0]["StackStatus"]
+        except ClientError:
+            return "GONE"
+        if not status.endswith("IN_PROGRESS"):
+            return status
+        time.sleep(0.3)
+    raise AssertionError(f"{name} still in progress")
+
+
+def test_cfn_delete_fails_while_mutation_protection_is_enabled(cfn, route53resolver):
+    r53r = route53resolver
+    name = f"fwmp-{uuid.uuid4().hex[:8]}"
+    template = json.loads(_fw_template())
+    template["Resources"]["Assoc"]["Properties"]["MutationProtection"] = "ENABLED"
+    cfn.create_stack(StackName=name, TemplateBody=json.dumps(template))
+    stack = _wait(cfn, name)
+    assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+    out = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
+
+    cfn.delete_stack(StackName=name)
+    assert _stack_status(cfn, name) == "DELETE_FAILED"
+    assert r53r.get_firewall_rule_group_association(FirewallRuleGroupAssociationId=out["AssocId"])
+    assert r53r.get_firewall_rule_group(FirewallRuleGroupId=out["GroupId"])
+
+    r53r.update_firewall_rule_group_association(FirewallRuleGroupAssociationId=out["AssocId"],
+                                                MutationProtection="DISABLED")
+    cfn.delete_stack(StackName=name)
+    assert _stack_status(cfn, name) == "GONE"
+    with pytest.raises(ClientError) as exc:
+        r53r.get_firewall_rule_group(FirewallRuleGroupId=out["GroupId"])
+    assert _code(exc) == "ResourceNotFoundException"
+
+
+def test_cfn_delete_succeeds_when_resources_are_already_gone(cfn, route53resolver):
+    r53r = route53resolver
+    name = f"fwgone-{uuid.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=name, TemplateBody=_fw_template())
+    stack = _wait(cfn, name)
+    assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+    out = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
+    r53r.disassociate_firewall_rule_group(FirewallRuleGroupAssociationId=out["AssocId"])
+    r53r.delete_firewall_rule_group(FirewallRuleGroupId=out["GroupId"])
+    cfn.delete_stack(StackName=name)
+    assert _stack_status(cfn, name) == "GONE"
+
+
+def test_cfn_rule_group_with_invalid_rule_leaves_nothing_behind(cfn, route53resolver):
+    r53r = route53resolver
+    group = f"rg-{uuid.uuid4().hex[:8]}"
+    template = json.dumps({"Resources": {
+        "Bad": {"Type": "AWS::Route53Resolver::FirewallDomainList", "Properties": {"Name": "bad"}},
+        "Group": {"Type": "AWS::Route53Resolver::FirewallRuleGroup", "Properties": {
+            "Name": group, "FirewallRules": [
+                {"Action": "BLOCK", "FirewallDomainListId": {"Ref": "Bad"}, "Priority": 100}]}}}})
+    name = f"fwbad-{uuid.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=name, TemplateBody=template, OnFailure="DO_NOTHING")
+    assert _stack_status(cfn, name) == "CREATE_FAILED"
+    assert [g for g in r53r.list_firewall_rule_groups()["FirewallRuleGroups"] if g["Name"] == group] == []

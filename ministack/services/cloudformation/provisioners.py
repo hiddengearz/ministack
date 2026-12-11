@@ -8223,20 +8223,23 @@ def _r53r_domain_list_update(physical_id, old_props, new_props, stack_name):
 def _r53r_domain_list_delete(physical_id, props):
     try:
         _r53r.delete_domain_list(physical_id)
-    except _r53r.ResolverError:
-        pass
+    except _r53r.ResolverError as e:
+        if e.code != "ResourceNotFoundException":
+            raise
 
 
 def _r53r_rule_specs(props):
     return [{**{k: v for k, v in rule.items() if k != "FirewallDomainListId"},
-             "FirewallDomainListId": rule["FirewallDomainListId"]} for rule in props.get("FirewallRules") or []]
+             "FirewallDomainListId": rule.get("FirewallDomainListId")} for rule in props.get("FirewallRules") or []]
 
 
 def _r53r_rule_group_create(logical_id, props, stack_name):
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
+    specs = _r53r_rule_specs(props)
+    _r53r.validate_rules(specs)  # before the group exists, so a bad rule leaves nothing to roll back
     record = _r53r.create_rule_group(name, _physical_name(stack_name, logical_id, seeded=False),
                                      props.get("Tags"))
-    _r53r.set_rules(record["Id"], _r53r_rule_specs(props))
+    _r53r.set_rules(record["Id"], specs)
     return record["Id"], _r53r_attrs(record)
 
 
@@ -8250,8 +8253,9 @@ def _r53r_rule_group_update(physical_id, old_props, new_props, stack_name):
 def _r53r_rule_group_delete(physical_id, props):
     try:
         _r53r.delete_rule_group(physical_id)
-    except _r53r.ResolverError:
-        pass
+    except _r53r.ResolverError as e:
+        if e.code != "ResourceNotFoundException":
+            raise
 
 
 def _r53r_association_create(logical_id, props, stack_name):
@@ -8259,6 +8263,7 @@ def _r53r_association_create(logical_id, props, stack_name):
     record = _r53r.create_association(
         props.get("FirewallRuleGroupId"), props.get("VpcId"), _physical_name(stack_name, logical_id, seeded=False),
         props.get("Priority"), name, props.get("MutationProtection") or "DISABLED", props.get("Tags"))
+    _r53r.settle_association(record)  # CloudFormation reports the resource once it is stable
     return record["Id"], _r53r_attrs(record)
 
 
@@ -8272,8 +8277,9 @@ def _r53r_association_update(physical_id, old_props, new_props, stack_name):
 def _r53r_association_delete(physical_id, props):
     try:
         _r53r.delete_association(physical_id)
-    except _r53r.ResolverError:
-        pass
+    except _r53r.ResolverError as e:
+        if e.code != "ResourceNotFoundException":
+            raise
 
 
 def _r53r_attrs(record):
