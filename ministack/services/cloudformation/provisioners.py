@@ -8871,19 +8871,31 @@ def _ec2_sg_rule_permission(props):
     return _ec2_sg_permissions([props])[0]
 
 
+def _ec2_sg_is_default_egress(perm):
+    return (perm["IpProtocol"] == "-1" and [r["CidrIp"] for r in perm["IpRanges"]] == ["0.0.0.0/0"]
+            and not (perm["Ipv6Ranges"] or perm["PrefixListIds"] or perm["UserIdGroupPairs"]))
+
+
 def _ec2_sg_rule_create(is_egress, logical_id, props):
-    # IpProtocol is required by the registry schema of both rule types.
+    # AWS::EC2::SecurityGroupIngress/Egress fail at create without IpProtocol; the EC2 error is the reason.
     if not props.get("IpProtocol"):
-        raise ValueError(f"Properties validation failed for resource {logical_id} with message: "
-                         "#: required key [IpProtocol] not found")
+        raise ValueError('Resource handler returned message: "' + _sdk_error(
+            "Invalid value 'null' for protocol. VPC security group rules must specify protocols explicitly.",
+            "Ec2", 400) + f'" (RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)')
     group = _ec2_sg_rule_group(props)
     key = "IpPermissionsEgress" if is_egress else "IpPermissions"
     perm = _ec2_sg_rule_permission(props)
-    if any(_ec2._rules_match(perm, existing) for existing in group[key]):
-        raise ValueError("InvalidPermission.Duplicate: The specified inbound or outbound rule "
-                         "already exists for that security group.")
+    # Unlike AuthorizeSecurityGroupIngress, CloudFormation accepts a rule the group already has
+    # (inline or standalone) and answers the same sgr- id.
+    existing = next((e for e in group[key] if _ec2._rules_match(perm, e)), None)
+    if existing is not None:
+        rule_id = _ec2._sg_rule_id(group["GroupId"], is_egress, existing)
+        return rule_id, {"Id": rule_id}
     rule_id = _ec2._sg_rule_id(group["GroupId"], is_egress, perm)
     perm["SecurityGroupRuleId"] = rule_id
+    if is_egress:
+        # A group with an explicit egress rule no longer has the default allow-all one.
+        group[key] = [e for e in group[key] if not _ec2_sg_is_default_egress(e)]
     group[key].append(perm)
     return rule_id, {"Id": rule_id}
 

@@ -40347,29 +40347,29 @@ def _cfn_sg_failed_reasons(cfn, stack_name, logical_id, status):
             if e["LogicalResourceId"] == logical_id and e["ResourceStatus"] == status]
 
 
-_SG_DUPLICATE = "InvalidPermission.Duplicate: The specified inbound or outbound rule already exists for that security group."
-
-
-def test_cfn_ec2_security_group_rule_identical_to_an_inline_rule_fails(cfn, ec2):
-    """EC2 answers InvalidPermission.Duplicate for a rule the group already has; a stack
-    that repeats an inline rule as a standalone one fails and rolls back."""
+def test_cfn_ec2_security_group_rule_identical_to_an_inline_rule_succeeds(cfn, ec2):
+    """Recorded against AWS: a standalone rule that repeats an inline rule is CREATE_COMPLETE,
+    not InvalidPermission.Duplicate, and the group keeps one rule."""
     stack_name = f"cfn-sg-rule-dup-{_uuid_mod.uuid4().hex[:8]}"
     rule = {"CidrIp": "10.0.0.0/8", "IpProtocol": "tcp", "FromPort": 22, "ToPort": 22}
     template = json.dumps({"Resources": {
         "Sg": {"Type": "AWS::EC2::SecurityGroup", "Properties": {
             "GroupDescription": "s", "SecurityGroupIngress": [rule]}},
         "Dup": {"Type": "AWS::EC2::SecurityGroupIngress", "Properties": {
-            "GroupId": {"Fn::GetAtt": ["Sg", "GroupId"]}, **rule}}}})
+            "GroupId": {"Fn::GetAtt": ["Sg", "GroupId"]}, **rule}}},
+        "Outputs": {"Sg": {"Value": {"Ref": "Sg"}}, "Dup": {"Value": {"Ref": "Dup"}}}})
     cfn.create_stack(StackName=stack_name, TemplateBody=template)
     try:
         stack = _wait_stack(cfn, stack_name)
-        assert stack["StackStatus"] == "ROLLBACK_COMPLETE", stack.get("StackStatusReason")
-        assert _cfn_sg_failed_reasons(cfn, stack_name, "Dup", "CREATE_FAILED") == [_SG_DUPLICATE]
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        rules = [r for r in _cfn_sg_rules(ec2, _cfn_output(cfn, stack_name, "Sg")) if not r["IsEgress"]]
+        assert [r["SecurityGroupRuleId"] for r in rules] == [_cfn_output(cfn, stack_name, "Dup")]
     finally:
         _delete_cfn_test_stack(cfn, stack_name)
 
 
-def test_cfn_ec2_security_group_two_identical_standalone_rules_fail(cfn, ec2):
+def test_cfn_ec2_security_group_two_identical_standalone_rules_share_one_rule(cfn, ec2):
+    """Recorded against AWS (ingress): both succeed and answer the same sgr- id."""
     for kind, group in (("Ingress", "SgB"), ("Egress", "SgA")):
         stack_name = f"cfn-sg-rule-twin-{kind.lower()}-{_uuid_mod.uuid4().hex[:8]}"
         props = {"GroupId": {"Ref": group}, "CidrIp": "10.1.0.0/16", "IpProtocol": "tcp",
@@ -40382,15 +40382,19 @@ def test_cfn_ec2_security_group_two_identical_standalone_rules_fail(cfn, ec2):
         cfn.create_stack(StackName=stack_name, TemplateBody=template)
         try:
             stack = _wait_stack(cfn, stack_name)
-            assert stack["StackStatus"] == "ROLLBACK_COMPLETE", stack.get("StackStatusReason")
-            assert _cfn_sg_failed_reasons(cfn, stack_name, "R2", "CREATE_FAILED") == [_SG_DUPLICATE]
+            assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+            rule_id = _cfn_output(cfn, stack_name, "R1Ref")
+            assert _cfn_output(cfn, stack_name, "R2Ref") == rule_id
+            rules = [r for r in _cfn_sg_rules(ec2, _cfn_output(cfn, stack_name, group))
+                     if r.get("CidrIpv4") == "10.1.0.0/16"]
+            assert [r["SecurityGroupRuleId"] for r in rules] == [rule_id]
         finally:
             _delete_cfn_test_stack(cfn, stack_name)
 
 
 def test_cfn_ec2_security_group_source_name_to_id_switch_keeps_one_rule(cfn, ec2):
     """Naming the source group by id after naming it by SourceSecurityGroupName is the same
-    rule, so the replacement is a duplicate and rolls back, leaving the one original row."""
+    rule: the update completes and the group has one row for it, never two with one id."""
     suffix = _uuid_mod.uuid4().hex[:8]
     stack_name = f"cfn-sg-rule-swap-{suffix}"
     source = ec2.create_security_group(GroupName=f"src-{suffix}", Description="x")["GroupId"]
@@ -40406,11 +40410,11 @@ def test_cfn_ec2_security_group_source_name_to_id_switch_keeps_one_rule(cfn, ec2
     cfn.create_stack(StackName=stack_name, TemplateBody=template({"SourceSecurityGroupName": f"src-{suffix}"}))
     try:
         assert _wait_stack(cfn, stack_name)["StackStatus"] == "CREATE_COMPLETE"
-        group_id, rule_id = _cfn_output(cfn, stack_name, "G"), _cfn_output(cfn, stack_name, "R")
+        group_id = _cfn_output(cfn, stack_name, "G")
         cfn.update_stack(StackName=stack_name, TemplateBody=template({"SourceSecurityGroupId": source}))
         stack = _wait_stack(cfn, stack_name)
-        assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE", stack.get("StackStatusReason")
-        assert _cfn_sg_failed_reasons(cfn, stack_name, "R", "UPDATE_FAILED") == [_SG_DUPLICATE]
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        rule_id = _cfn_output(cfn, stack_name, "R")
         rules = [r for r in _cfn_sg_rules(ec2, group_id) if not r["IsEgress"]]
         assert [(r["SecurityGroupRuleId"], r["ReferencedGroupInfo"]["GroupId"]) for r in rules] == [
             (rule_id, source)]
@@ -40419,6 +40423,29 @@ def test_cfn_ec2_security_group_source_name_to_id_switch_keeps_one_rule(cfn, ec2
     finally:
         _delete_cfn_test_stack(cfn, stack_name)
         ec2.delete_security_group(GroupId=source)
+
+
+def test_cfn_ec2_security_group_standalone_egress_replaces_the_default_allow_all(cfn, ec2):
+    """Recorded against AWS: a group given a standalone egress rule loses its default
+    allow-all egress; a group with only an ingress rule keeps it."""
+    stack_name = f"cfn-sg-rule-egress-{_uuid_mod.uuid4().hex[:8]}"
+    template = _cfn_sg_rule_template({
+        "In": {"Type": "AWS::EC2::SecurityGroupIngress", "Properties": {
+            "GroupId": {"Ref": "SgB"}, "CidrIp": "10.0.0.0/8", "IpProtocol": "tcp",
+            "FromPort": 22, "ToPort": 22}},
+        "Out": {"Type": "AWS::EC2::SecurityGroupEgress", "Properties": {
+            "GroupId": {"Ref": "SgA"}, "DestinationSecurityGroupId": {"Ref": "SgB"},
+            "IpProtocol": "tcp", "FromPort": 443, "ToPort": 443}}})
+    cfn.create_stack(StackName=stack_name, TemplateBody=template)
+    try:
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "CREATE_COMPLETE"
+        sg_a, sg_b = _cfn_output(cfn, stack_name, "SgA"), _cfn_output(cfn, stack_name, "SgB")
+        egress_a = [r for r in _cfn_sg_rules(ec2, sg_a) if r["IsEgress"]]
+        assert [r["SecurityGroupRuleId"] for r in egress_a] == [_cfn_output(cfn, stack_name, "OutRef")]
+        egress_b = [r for r in _cfn_sg_rules(ec2, sg_b) if r["IsEgress"]]
+        assert [(r["IpProtocol"], r["CidrIpv4"]) for r in egress_b] == [("-1", "0.0.0.0/0")]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
 
 
 def test_cfn_ec2_security_group_ingress_unknown_source_group_name_fails(cfn, ec2):
@@ -40448,9 +40475,12 @@ def test_cfn_ec2_security_group_rule_requires_ip_protocol(cfn, ec2):
         try:
             stack = _wait_stack(cfn, stack_name)
             assert stack["StackStatus"] == "ROLLBACK_COMPLETE", stack.get("StackStatusReason")
-            assert _cfn_sg_failed_reasons(cfn, stack_name, "R", "CREATE_FAILED") == [
-                "Properties validation failed for resource R with message: "
-                "#: required key [IpProtocol] not found"]
+            assert re.fullmatch(
+                r'Resource handler returned message: "Invalid value \'null\' for protocol\. VPC security '
+                r'group rules must specify protocols explicitly\. \(Service: Ec2, Status Code: 400, '
+                r'Request ID: [0-9a-f-]{36}\) \(SDK Attempt Count: 1\)" \(RequestToken: [0-9a-f-]{36}, '
+                r'HandlerErrorCode: InvalidRequest\)',
+                _cfn_sg_failed_reasons(cfn, stack_name, "R", "CREATE_FAILED")[0])
         finally:
             _delete_cfn_test_stack(cfn, stack_name)
 
