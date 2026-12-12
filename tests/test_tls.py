@@ -703,3 +703,20 @@ def test_certificates_are_extracted_without_cryptography_too(tmp_path, monkeypat
     path = tls.public_cert_path(combined)
     text = open(path).read()
     assert "PRIVATE KEY" not in text and cert_text.strip() in text
+
+
+def test_generated_cert_names_ministacks_own_container_addresses(tmp_path, monkeypatch):
+    """ECS and AgentCore containers on MiniStack's network get AWS_ENDPOINT_URL with its address there."""
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    monkeypatch.setattr(tls, "_own_addresses", lambda: ["172.18.0.5"])
+    cert_path, _key = tls.resolve_tls_material()
+    assert "IP Address:172.18.0.5" in _san_of(cert_path)
+
+
+def test_own_addresses_are_none_outside_a_container(monkeypatch):
+    from ministack.core import tls
+
+    monkeypatch.setattr(tls, "_in_container", lambda: False)
+    assert tls._own_addresses() == []

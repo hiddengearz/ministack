@@ -115,9 +115,28 @@ def _generated_cert_names() -> "list[str]":
                               + emulated_endpoint_hosts()))
 
 
+def _in_container() -> bool:
+    return os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
+
+
+def _own_addresses() -> "list[str]":
+    """MiniStack's own IPv4 addresses when it runs in a container: ECS and AgentCore containers on its
+    network get AWS_ENDPOINT_URL with its address there."""
+    import socket
+
+    if not _in_container():
+        return []
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+    except OSError:
+        return []
+    return [a for a in dict.fromkeys(info[4][0] for info in infos) if not a.startswith("127.")]
+
+
 def _generated_cert_ips() -> "list[str]":
     host = _advertised_host()
-    return [host] if host and _is_ip(host) and host not in ("127.0.0.1", "::1") else []
+    ips = [host] if host and _is_ip(host) else []
+    return [ip for ip in dict.fromkeys(ips + _own_addresses()) if ip not in ("127.0.0.1", "::1")]
 
 
 def _certificates_pem(path: str) -> "bytes | None":
