@@ -17444,3 +17444,137 @@ def test_gateway_certificate_file_is_never_handed_to_a_container(monkeypatch, tm
         assert lsvc._CONTAINER_CA_PATH not in [m["Target"] for m in mounts] + [t for t, _s in copies or ()]
         assert "NODE_EXTRA_CA_CERTS" not in container_env
     assert "certificate" in caplog.text.lower()
+
+
+_SYSTEM_BUNDLE = "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+
+
+def _tar_of(name, content, mode=0o444):
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        info = tarfile.TarInfo(name)
+        info.size, info.mode = len(content), mode
+        tar.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
+
+
+def _spawn_with_own_ca_env(monkeypatch, tmp_path, env, flags=""):
+    """Spawn an Image function whose own environment is ``env`` against a fake docker; returns what it wrote."""
+    import posixpath
+    import subprocess
+    import tarfile
+    import tempfile
+    from unittest.mock import MagicMock
+
+    from ministack.services import lambda_svc as lsvc
+
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(tmp_path / "server.key"),
+                    "-out", str(tmp_path / "server.crt"), "-days", "1", "-subj", "/CN=gateway"],
+                   check=True, capture_output=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("USE_SSL", "1")
+    monkeypatch.setenv("MINISTACK_SSL_CERT", str(tmp_path / "server.crt"))
+    monkeypatch.setenv("MINISTACK_SSL_KEY", str(tmp_path / "server.key"))
+    monkeypatch.setattr(lsvc, "_is_in_container", True)
+    monkeypatch.setattr(lsvc, "_docker_available", True)
+    monkeypatch.setattr(lsvc, "LAMBDA_DOCKER_FLAGS", flags)
+
+    written, captured = {}, {}
+    container = _mk_container()
+    container.ports = {"8080/tcp": [{"HostPort": "9999"}]}
+    image_files = {_SYSTEM_BUNDLE.lstrip("/"): b"-----BEGIN CERTIFICATE-----\nROOTS\n-----END CERTIFICATE-----\n"}
+
+    def _get_archive(path):
+        name = path.lstrip("/")
+        if name not in image_files:
+            raise RuntimeError(f"Could not find the file {path} in container")
+        return iter([_tar_of(name.rsplit("/", 1)[-1], image_files[name])]), {"name": name, "linkTarget": ""}
+
+    def _put_archive(path, data):
+        with tarfile.open(fileobj=data) as tar:
+            for member in tar.getmembers():
+                if member.isfile():
+                    written[posixpath.join(path, member.name)] = (tar.extractfile(member).read(), member.mode)
+
+    container.get_archive.side_effect = _get_archive
+    container.put_archive.side_effect = _put_archive
+
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return container
+
+    client = MagicMock()
+    client.containers.create = _capture
+    monkeypatch.setattr(lsvc, "_get_docker_client", lambda: client)
+    lsvc._spawn_lambda_container(
+        {"FunctionName": "own-ca-fn", "PackageType": "Image", "ImageUri": "my-repo/my-image:latest",
+         "Timeout": 3, "MemorySize": 128, "Environment": {"Variables": env},
+         "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:own-ca-fn"},
+        None,
+    )
+    return written, captured, (tmp_path / "server.crt").read_bytes()
+
+
+def test_a_ca_bundle_the_function_names_is_extended_with_the_gateway_certificate(monkeypatch, tmp_path):
+    """CDK's BucketDeployment sets AWS_CA_BUNDLE to the Lambda image's system bundle. The value stays
+    the function's own; the gateway certificate is appended to that file in the container."""
+    written, captured, cert = _spawn_with_own_ca_env(monkeypatch, tmp_path, {"AWS_CA_BUNDLE": _SYSTEM_BUNDLE})
+    assert captured["environment"]["AWS_CA_BUNDLE"] == _SYSTEM_BUNDLE
+    content, mode = written[_SYSTEM_BUNDLE]
+    assert content.startswith(b"-----BEGIN CERTIFICATE-----\nROOTS\n")
+    assert content.endswith(cert)
+    assert mode == 0o444
+
+
+def test_a_ca_file_on_a_host_mount_is_never_written(monkeypatch, tmp_path, caplog):
+    """A file bind-mounted from the host is the caller's own: it is left alone, with a warning."""
+    import logging
+
+    host_file = tmp_path / "mine.pem"
+    host_file.write_text("mine\n")
+    with caplog.at_level(logging.WARNING):
+        written, _captured, _cert = _spawn_with_own_ca_env(
+            monkeypatch, tmp_path, {"AWS_CA_BUNDLE": "/certs/mine.pem"}, flags=f"-v {tmp_path}:/certs:ro")
+    assert "/certs/mine.pem" not in written
+    assert host_file.read_text() == "mine\n"
+    assert "/certs/mine.pem" in caplog.text
+
+
+@pytest.mark.data_plane
+def test_gateway_certificate_is_appended_to_an_image_ca_file_through_its_symlink(tmp_path):
+    """On a real Lambda image: the bundle a symlink names gains exactly the gateway certificate."""
+    import subprocess
+
+    docker = pytest.importorskip("docker")
+    try:
+        client = docker.from_env()
+        client.ping()
+    except docker.errors.DockerException as exc:
+        pytest.skip(f"Docker daemon unavailable: {exc}")
+    image = "public.ecr.aws/lambda/python:3.12"
+    try:
+        client.images.get(image)
+    except docker.errors.ImageNotFound:
+        client.images.pull(image)
+    from ministack.services.lambda_svc import _append_cert_to_container_file
+
+    cert = tmp_path / "gateway.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(tmp_path / "k"),
+                    "-out", str(cert), "-days", "1", "-subj", "/CN=gateway"], check=True, capture_output=True)
+    script = ("import ssl; c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); "
+              "c.load_verify_locations('/etc/pki/tls/certs/ca-bundle.crt'); print(c.cert_store_stats()['x509'])")
+    counts = []
+    for extend in (False, True):
+        container = client.containers.create(image, entrypoint=["python3", "-c", script], network_mode="none")
+        try:
+            if extend:
+                _append_cert_to_container_file(container, "/etc/pki/tls/certs/ca-bundle.crt", str(cert))
+            container.start()
+            assert container.wait(timeout=60)["StatusCode"] == 0, container.logs().decode()
+            counts.append(int(container.logs().decode().strip()))
+        finally:
+            container.remove(force=True)
+    client.close()
+    assert counts[1] == counts[0] + 1
