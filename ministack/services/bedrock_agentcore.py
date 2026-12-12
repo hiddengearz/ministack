@@ -2126,9 +2126,10 @@ def _runtime_container(runtime, session_id=None):
                         time.sleep(0.1)
                 container._ministack_invocations_url = url
                 lifecycle = runtime.get("lifecycleConfiguration") or {}
+                max_lifetime = lifecycle.get("maxLifetime", _DEFAULT_MAX_SESSION_LIFETIME)
+                container._ministack_max_lifetime = max_lifetime
                 container._ministack_idle_timeout = lifecycle.get(
-                    "idleRuntimeSessionTimeout", _DEFAULT_IDLE_SESSION_TIMEOUT)
-                container._ministack_max_lifetime = lifecycle.get("maxLifetime", _DEFAULT_MAX_SESSION_LIFETIME)
+                    "idleRuntimeSessionTimeout", min(_DEFAULT_IDLE_SESSION_TIMEOUT, max_lifetime))
                 container._ministack_started = _session_clock()
                 _containers[key] = container
             except Exception as error:

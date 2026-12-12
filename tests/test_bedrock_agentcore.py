@@ -2044,3 +2044,19 @@ def test_sessions_and_commands_against_a_real_container():
     finally:
         agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
         client.images.remove(image, force=True)
+
+
+def test_idle_timeout_defaults_to_max_lifetime_when_that_is_shorter(monkeypatch):
+    # AWS lifecycle docs: only maxLifetime given and <= 900s -> it is used for both.
+    server, thread, _ = _worker()
+    _fake_docker(monkeypatch, server.server_port)
+    runtime = _runtime("short_lifetime", lifecycleConfiguration={"maxLifetime": 120})
+    try:
+        container = agentcore._runtime_container(
+            agentcore._runtimes[runtime["agentRuntimeId"]], _SESSION_A)
+        assert (container._ministack_idle_timeout, container._ministack_max_lifetime) == (120, 120)
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        server.shutdown()
+        server.server_close()
+        thread.join()
