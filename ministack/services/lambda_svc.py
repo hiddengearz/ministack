@@ -4744,7 +4744,7 @@ def _runtime_api_address(client, network: str) -> tuple[str, str]:
             networks = (me.attrs.get("NetworkSettings") or {}).get("Networks") or {}
             ip = ((networks.get(network or "bridge") or {}).get("IPAddress")
                   or next((n.get("IPAddress") for n in networks.values() if n.get("IPAddress")), ""))
-            if ip:
+            if isinstance(ip, str) and ip:
                 return ip, ip
         except Exception as exc:
             logger.debug("Lambda Runtime API: MiniStack's own container address not found: %s", exc)
@@ -4753,7 +4753,7 @@ def _runtime_api_address(client, network: str) -> tuple[str, str]:
         gateway = ((client.networks.get("bridge").attrs.get("IPAM") or {}).get("Config") or [{}])[0].get("Gateway", "")
     except Exception:
         pass
-    if gateway:
+    if isinstance(gateway, str) and gateway:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
                 probe.bind((gateway, 0))
