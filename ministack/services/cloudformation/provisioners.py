@@ -2521,6 +2521,10 @@ def _lambda_create(logical_id, props, stack_name):
             func["config"]["ImageConfigResponse"] = {"ImageConfig": props["ImageConfig"]}
     if props.get("CapacityProviderConfig"):
         func["config"]["CapacityProviderConfig"] = props["CapacityProviderConfig"]
+    # As CreateFunction: stored when the template names it, so GetFunction
+    # returns it and an invoke starts a durable execution.
+    if "DurableConfig" in props:
+        func["config"]["DurableConfig"] = props["DurableConfig"]
     replaced = name in _lambda_svc._functions
     _lambda_svc._functions[name] = func
     # On a stack UPDATE this re-provisions over an existing function; recycle the
