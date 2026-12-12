@@ -2245,3 +2245,142 @@ def test_cfn_runtime_with_invalid_lifecycle_fails_the_resource():
     props = _runtime_resource(name="cfn_lifecycle", LifecycleConfiguration={"MaxLifetime": 10})["Properties"]
     with pytest.raises(ValueError, match="lifecycleConfiguration.maxLifetime"):
         provisioners._agentcore_runtime_create("Rt", props, "stack")
+
+
+# ---------------------------------------------------------------------------
+# One parser for the authorization gate and the handler
+# ---------------------------------------------------------------------------
+
+_DIFF_ARN = "arn:aws:bedrock-agentcore:us-east-1:000000000000:runtime/rt-example"
+_DIFF_ENCODED = _DIFF_ARN.replace(":", "%3A").replace("/", "%2F")
+_DIFF_ACTIONS = {"invocations": "InvokeAgentRuntime", "commands": "InvokeAgentRuntimeCommand",
+                 "stopruntimesession": "StopRuntimeSession"}
+
+
+def _handler_route(monkeypatch, path):
+    """(operation, runtime ARN) the handler dispatches this POST to, or None when it does not."""
+    seen = []
+
+    def recorder(name):
+        def record(arn, headers, body, query_params=None):
+            seen.append((name, arn))
+            return 200, {}, b"{}"
+        return record
+
+    monkeypatch.setattr(agentcore, "_invoke_agent_runtime", recorder("invocations"))
+    monkeypatch.setattr(agentcore, "_invoke_agent_runtime_command", recorder("commands"))
+    monkeypatch.setattr(agentcore, "_stop_runtime_session", recorder("stopruntimesession"))
+    asyncio.run(agentcore.handle_request("POST", path, {}, b"{}", {}))
+    return seen[0] if seen else None
+
+
+@pytest.mark.parametrize("suffix", sorted(_DIFF_ACTIONS))
+@pytest.mark.parametrize("template", [
+    "/runtimes/{arn}/{suffix}",
+    "//runtimes/{arn}/{suffix}",
+    "///runtimes/{arn}/{suffix}///",
+    "/runtimes/{arn}/{suffix}//",
+    "/runtimes/{encoded}/{suffix}",
+    "//runtimes/{encoded}/{suffix}/",
+])
+def test_agentcore_gate_authorizes_what_the_handler_routes(monkeypatch, template, suffix):
+    from ministack.core.iam_actions import extract_iam_action, extract_resource_arn
+
+    path = template.format(arn=_DIFF_ARN, encoded=_DIFF_ENCODED, suffix=suffix)
+    routed = _handler_route(monkeypatch, path)
+    assert routed == (suffix, _DIFF_ARN)
+    headers = {"authorization": "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20260101/us-east-1/bedrock-agentcore/aws4_request"}
+    assert extract_iam_action("bedrock-agentcore", "POST", path, headers, b"{}", {}) == (
+        f"bedrock-agentcore:{_DIFF_ACTIONS[suffix]}")
+    assert extract_resource_arn("bedrock-agentcore", "POST", path, headers, b"{}", {},
+                                "us-east-1", "000000000000") == _DIFF_ARN
+
+
+@pytest.mark.parametrize("path", [
+    "/runtimes/commands",
+    "/runtimes//commands",
+    "//runtimes//stopruntimesession//",
+    f"/runtimes/{_DIFF_ARN}/comm%61nds",
+    f"/runtimes/{_DIFF_ARN}/stopruntimesession%2F",
+])
+def test_agentcore_gate_denies_a_session_call_it_cannot_parse(monkeypatch, path):
+    """A POST under /runtimes ending in commands or stopruntimesession that no parser maps to a runtime is
+    authorized as that action on '*', which a policy naming runtimes does not allow, instead of skipped."""
+    from ministack.core.iam_actions import extract_iam_action, extract_resource_arn
+
+    assert _handler_route(monkeypatch, path) is None
+    headers = {"authorization": "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20260101/us-east-1/bedrock-agentcore/aws4_request"}
+    action = extract_iam_action("bedrock-agentcore", "POST", path, headers, b"{}", {})
+    assert action in ("bedrock-agentcore:InvokeAgentRuntimeCommand", "bedrock-agentcore:StopRuntimeSession")
+    assert extract_resource_arn("bedrock-agentcore", "POST", path, headers, b"{}", {},
+                                "us-east-1", "000000000000") == "*"
+
+
+# Forms the handler routes to the runtime: the gate must authorize them as that runtime.
+_ODD_ROUTED_PATHS = [
+    "//runtimes/{arn}/{suffix}",
+    "/runtimes/{arn}/{suffix}//",
+    "///runtimes/{encoded}/{suffix}///",
+    "/runtimes/{encoded}/{suffix}/",
+]
+# Forms the handler does not route: refused by the gate or not routed (400, 404), never run.
+_ODD_UNROUTED_PATHS = ["/runtimes//{suffix}", "/runtimes/{arn}/comm%61nds"]
+
+
+@pytest.mark.skipif(
+    not _AUTH_ENABLED,
+    reason="authorization requires a MiniStack server with AUTH=true",
+)
+@pytest.mark.parametrize("suffix", sorted(_DIFF_ACTIONS))
+def test_agentcore_odd_path_forms_never_skip_the_identity_policy(iam_user, suffix):
+    """A caller allowed on one runtime cannot reach another through a path form only the handler normalizes."""
+    import http.client
+    from urllib.parse import quote, urlsplit
+
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+    from conftest import second_access_key
+
+    ctl = _client("bedrock-agentcore-control")
+    allowed = _create(ctl, f"odd_ok_{_uuid_mod.uuid4().hex[:8]}", _CODE_ARTIFACT)
+    target = _create(ctl, f"odd_no_{_uuid_mod.uuid4().hex[:8]}", _CODE_ARTIFACT)
+    actions = [f"bedrock-agentcore:{action}" for action in _DIFF_ACTIONS.values()]
+    user = iam_user(policy={"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": actions, "Resource": [
+            allowed["agentRuntimeArn"], f"{allowed['agentRuntimeArn']}/runtime-endpoint/DEFAULT"]}]})
+    host = urlsplit(ENDPOINT)
+
+    def post(path, key, secret):
+        request = AWSRequest(method="POST", url=f"{ENDPOINT}{path}", data=b"{}", headers={
+            "Content-Type": "application/json",
+            "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id": _SESSION_A})
+        SigV4Auth(Credentials(key, secret), "bedrock-agentcore", "us-east-1").add_auth(request)
+        conn = http.client.HTTPConnection(host.hostname, host.port, timeout=10)
+        try:
+            conn.request("POST", path, b"{}", dict(request.headers))
+            response = conn.getresponse()
+            return response.status, response.read().decode()
+        finally:
+            conn.close()
+
+    try:
+        with second_access_key(user) as (key, secret):
+            arn = target["agentRuntimeArn"]
+            # Control: the plain form for the runtime the policy names gets past the gate.
+            status, _ = post(f"/runtimes/{quote(allowed['agentRuntimeArn'], safe='')}/{suffix}", key, secret)
+            assert status != 403
+            plain, _ = post(f"/runtimes/{quote(arn, safe='')}/{suffix}", key, secret)
+            assert plain == 403
+            for template in _ODD_ROUTED_PATHS:
+                path = template.format(arn=arn, encoded=quote(arn, safe=""), suffix=suffix)
+                status, text = post(path, key, secret)
+                assert status == 403 and "AccessDenied" in text, (path, status, text)
+            for template in _ODD_UNROUTED_PATHS:
+                path = template.format(arn=arn, suffix=suffix)
+                status, text = post(path, key, secret)
+                assert status in (400, 403, 404), (path, status, text)
+    finally:
+        for created in (allowed, target):
+            ctl.delete_agent_runtime(agentRuntimeId=created["agentRuntimeId"])
+
