@@ -554,16 +554,71 @@ def test_tls_directory_is_private_to_its_owner(tmp_path, monkeypatch):
     assert stat.S_IMODE(os.stat(key_path).st_mode) == 0o600
 
 
-def test_tls_directory_left_open_is_made_private(tmp_path, monkeypatch):
+def test_tls_directory_left_open_is_recreated_fresh(tmp_path, monkeypatch):
+    """Group- or world-accessible: anything inside may have been planted, so none of it is reused."""
     import stat
 
     from ministack.core import tls
 
     _fresh_tls(tmp_path, monkeypatch)
-    (tmp_path / "ministack-tls").mkdir(mode=0o777)
-    os.chmod(tmp_path / "ministack-tls", 0o777)
+    tls_dir = tmp_path / "ministack-tls"
+    tls_dir.mkdir()
+    os.chmod(tls_dir, 0o777)
+    (tls_dir / "planted").write_text("x")
     cert_path, _key = tls.resolve_tls_material()
-    assert stat.S_IMODE(os.stat(os.path.dirname(cert_path)).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(tls_dir).st_mode) == 0o700
+    assert not (tls_dir / "planted").exists()
+    assert os.path.exists(cert_path)
+
+
+def test_symlinked_certificate_is_not_used(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    cert_path, key_path = tls.resolve_tls_material()
+    elsewhere = tmp_path / "elsewhere.crt"
+    elsewhere.write_bytes(open(cert_path, "rb").read())
+    os.remove(cert_path)
+    os.symlink(elsewhere, cert_path)
+    assert tls.resolve_tls_material() == (cert_path, key_path)
+    assert not os.path.islink(cert_path)
+    assert elsewhere.exists()
+
+
+def test_certificate_not_0600_is_regenerated_with_its_key(tmp_path, monkeypatch):
+    import stat
+
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    cert_path, key_path = tls.resolve_tls_material()
+    old_key = open(key_path, "rb").read()
+    os.chmod(cert_path, 0o644)
+    tls.resolve_tls_material()
+    assert open(key_path, "rb").read() != old_key
+    for path in (cert_path, key_path):
+        assert stat.S_IMODE(os.lstat(path).st_mode) == 0o600, path
+
+
+def test_key_owned_by_another_user_is_regenerated(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    cert_path, key_path = tls.resolve_tls_material()
+    old_key = open(key_path, "rb").read()
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if str(path) == key_path:
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid + 1,
+                                   st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        return st
+
+    monkeypatch.setattr(tls.os, "lstat", lstat)
+    tls.resolve_tls_material()
+    monkeypatch.setattr(tls.os, "lstat", real_lstat)
+    assert open(key_path, "rb").read() != old_key
 
 
 def test_tls_directory_owned_by_another_user_is_refused(tmp_path, monkeypatch):

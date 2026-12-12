@@ -207,20 +207,39 @@ def trust_gateway_cert(env: dict) -> None:
             env.setdefault(var, bundle)
 
 
+def _uid(info) -> int:
+    return os.getuid() if hasattr(os, "getuid") else info.st_uid
+
+
 def private_tls_dir() -> str:
     """``${TMPDIR}/ministack-tls``, created 0700. It holds the gateway's private key, so a directory
-    another user created first in a shared temp directory is refused rather than used."""
+    another user owns is refused, and one left group- or world-accessible is recreated empty: anything
+    in it may have been planted."""
+    import shutil
+
     tls_dir = os.path.join(tempfile.gettempdir(), "ministack-tls")
     os.makedirs(tls_dir, mode=0o700, exist_ok=True)
     info = os.lstat(tls_dir)
-    owner = os.getuid() if hasattr(os, "getuid") else info.st_uid
-    if not os.path.isdir(tls_dir) or os.path.islink(tls_dir) or info.st_uid != owner:
+    if os.path.islink(tls_dir) or not os.path.isdir(tls_dir) or info.st_uid != _uid(info):
         print(f"ERROR: {tls_dir} is not a directory owned by this user; remove it or set "
               "MINISTACK_SSL_CERT and MINISTACK_SSL_KEY.", file=sys.stderr)
         raise SystemExit(1)
     if info.st_mode & 0o077:
+        shutil.rmtree(tls_dir)
+        os.makedirs(tls_dir, mode=0o700)
         os.chmod(tls_dir, 0o700)
     return tls_dir
+
+
+def _private_file(path: str) -> bool:
+    """A regular file (not a symlink) owned by this user with mode 0600."""
+    import stat
+
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_uid == _uid(info) and stat.S_IMODE(info.st_mode) == 0o600
 
 
 def resolve_tls_material() -> "tuple[str, str]":
@@ -246,11 +265,13 @@ def resolve_tls_material() -> "tuple[str, str]":
     tls_dir = private_tls_dir()
     cert_path = os.path.join(tls_dir, "server.crt")
     key_path = os.path.join(tls_dir, "server.key")
-    if (os.path.exists(cert_path) and os.path.exists(key_path)
-            and not _cert_names(cert_path, _generated_cert_names(), _generated_cert_ips())):
-        # Cached by an older build or another MINISTACK_HOST: regenerate so every name is covered.
-        os.remove(cert_path)
-        os.remove(key_path)
+    if not (_private_file(cert_path) and _private_file(key_path)
+            and _cert_names(cert_path, _generated_cert_names(), _generated_cert_ips())):
+        # A symlink, a file another user owns or one readable by others is not trusted; a cert cached by
+        # an older build or for another MINISTACK_HOST lacks names. Regenerate both.
+        for path in (cert_path, key_path):
+            if os.path.lexists(path):
+                os.remove(path)
     if not (os.path.exists(cert_path) and os.path.exists(key_path)):
         subprocess.run([
             "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
