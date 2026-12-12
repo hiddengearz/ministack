@@ -766,28 +766,45 @@ def _match_rest_action(service: str, method: str, path: str,
     return best_match
 
 
-def _agentcore_runtime_arn(path: str) -> str | None:
-    """Extract the runtime ARN from an InvokeAgentRuntime URI."""
-    match = re.fullmatch(r"/runtimes/(.+?)/invocations/?", unquote(path))
-    return match.group(1) if match else None
+_AGENTCORE_RUNTIME_ACTIONS = {
+    "invocations": "InvokeAgentRuntime",
+    "commands": "InvokeAgentRuntimeCommand",
+    "stopruntimesession": "StopRuntimeSession",
+}
 
 
-_AGENTCORE_SESSION_ACTIONS = {"commands": "InvokeAgentRuntimeCommand", "stopruntimesession": "StopRuntimeSession"}
+def agentcore_runtime_route(path: str) -> tuple[str, str] | None:
+    """(URI suffix, runtime ARN) of a POST /runtimes/{agentRuntimeArn}/{invocations|commands|stopruntimesession} URI.
+
+    The one parser the IAM gate and the AgentCore handler share, so a path form one of them accepts is never one
+    the other reads differently: surrounding slashes are stripped, the suffix is the last segment (the ARN
+    carries literal '/' and ':'), and only the ARN is percent-decoded.
+    """
+    inner = path.strip("/")
+    if not inner.startswith("runtimes/"):
+        return None
+    runtime, _, suffix = inner[len("runtimes/"):].rpartition("/")
+    if not runtime or suffix not in _AGENTCORE_RUNTIME_ACTIONS:
+        return None
+    return suffix, unquote(runtime)
 
 
-def _agentcore_session_call(path: str) -> tuple[str, str] | None:
-    """(action, runtime ARN) for InvokeAgentRuntimeCommand and StopRuntimeSession URIs."""
-    match = re.fullmatch(r"/runtimes/(.+?)/(commands|stopruntimesession)/?", unquote(path))
-    return (_AGENTCORE_SESSION_ACTIONS[match.group(2)], match.group(1)) if match else None
+def _agentcore_unparsed_action(path: str) -> str | None:
+    """The action of a runtime session call no parser could map to a runtime (fail closed).
+
+    Read the way a looser decoder would: a path that, decoded, is a command or stop call under /runtimes is
+    authorized as that action on every resource, which a policy naming runtimes does not allow."""
+    decoded = unquote(path).strip("/")
+    if not decoded.startswith("runtimes/"):
+        return None
+    suffix = decoded.rpartition("/")[2]
+    return _AGENTCORE_RUNTIME_ACTIONS[suffix] if suffix in ("commands", "stopruntimesession") else None
 
 
 def agentcore_runtime_call(path: str) -> tuple[str, str] | None:
     """(IAM action, runtime ARN) for InvokeAgentRuntime, InvokeAgentRuntimeCommand and StopRuntimeSession URIs."""
-    if invoke_arn := _agentcore_runtime_arn(path):
-        return "bedrock-agentcore:InvokeAgentRuntime", invoke_arn
-    if session_call := _agentcore_session_call(path):
-        return f"bedrock-agentcore:{session_call[0]}", session_call[1]
-    return None
+    route = agentcore_runtime_route(path)
+    return (f"bedrock-agentcore:{_AGENTCORE_RUNTIME_ACTIONS[route[0]]}", route[1]) if route else None
 
 
 def agentcore_endpoint_arn(path: str, query_params: dict) -> str | None:
@@ -837,10 +854,10 @@ def extract_iam_action(service: str, method: str, path: str,
             return f"lambda:{action_name}"
 
     if service == "bedrock-agentcore" and method == "POST":
-        if _agentcore_runtime_arn(path):
-            return "bedrock-agentcore:InvokeAgentRuntime"
-        if session_call := _agentcore_session_call(path):
-            return f"bedrock-agentcore:{session_call[0]}"
+        if call := agentcore_runtime_call(path):
+            return call[0]
+        if unparsed := _agentcore_unparsed_action(path):
+            return f"bedrock-agentcore:{unparsed}"
 
     if service == "bedrock-agentcore" and path.startswith("/resourcepolicy/"):
         policy_action = {
@@ -1165,8 +1182,8 @@ def extract_resource_arn(service: str, method: str, path: str,
         return unquote(path[len("/resourcepolicy/"):]) or "*"
 
     if service == "bedrock-agentcore" and method == "POST":
-        session_call = _agentcore_session_call(path)
-        return _agentcore_runtime_arn(path) or (session_call[1] if session_call else "*")
+        call = agentcore_runtime_call(path)
+        return call[1] if call else "*"
 
     if service == "lambda":
         # Path: /2015-03-31/functions/{name}/...

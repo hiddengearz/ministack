@@ -53,6 +53,7 @@ import urllib.request
 from urllib.parse import unquote
 
 from ministack.core import container_reaper
+from ministack.core.iam_actions import agentcore_runtime_route
 from ministack.core.responses import (
     AccountRegionScopedDict,
     StreamingResponse,
@@ -2451,22 +2452,13 @@ async def handle_request(method, path, headers, body, query_params):
             "InvalidAction", f"Unsupported AgentCore request: {method} {path}", 400
         )
 
-    # InvokeAgentRuntime: POST /runtimes/{agentRuntimeArn}/invocations. The ARN
-    # is a single path label but carries literal '/' and ':' (agent/{uuid}:{ver}),
-    # so match the suffix before splitting on '/'.
-    if (method == "POST" and inner.startswith("runtimes/")
-            and inner.endswith("/invocations")):
-        arn = inner[len("runtimes/"):-len("/invocations")]
-        return await asyncio.to_thread(
-            _invoke_agent_runtime, unquote(arn), headers, body, query_params
-        )
-
-    # InvokeAgentRuntimeCommand and StopRuntimeSession carry the ARN the same way.
-    for suffix, operation in (("/commands", _invoke_agent_runtime_command),
-                              ("/stopruntimesession", _stop_runtime_session)):
-        if method == "POST" and inner.startswith("runtimes/") and inner.endswith(suffix):
-            arn = inner[len("runtimes/"):-len(suffix)]
-            return await asyncio.to_thread(operation, unquote(arn), headers, body, query_params)
+    # InvokeAgentRuntime, InvokeAgentRuntimeCommand and StopRuntimeSession: POST /runtimes/{agentRuntimeArn}/
+    # {invocations|commands|stopruntimesession}. The ARN is one path label that carries literal '/' and ':', so
+    # the IAM gate's parser splits it off by the suffix before anything splits on '/'.
+    if method == "POST" and (route := agentcore_runtime_route(path)):
+        operation = {"invocations": _invoke_agent_runtime, "commands": _invoke_agent_runtime_command,
+                     "stopruntimesession": _stop_runtime_session}[route[0]]
+        return await asyncio.to_thread(operation, route[1], headers, body, query_params)
 
     parts = [p for p in inner.split("/") if p]
     # All remaining AgentCore paths are rooted at /runtimes.
@@ -2490,10 +2482,6 @@ async def handle_request(method, path, headers, body, query_params):
             return _delete_agent_runtime(runtime_id)
     elif n == 3:
         seg = parts[2]
-        if seg == "invocations" and method == "POST":
-            return await asyncio.to_thread(
-                _invoke_agent_runtime, unquote(parts[1]), headers, body, query_params
-            )
         runtime_id = unquote(parts[1])
         if seg == "versions" and method == "POST":
             return _list_agent_runtime_versions(runtime_id, query_params)

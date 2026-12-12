@@ -3273,12 +3273,13 @@ class TestBedrockAgentCoreAuthorization:
 
         assert response[0] == 403
         assert b"AccessDenied" in response[2]
+        # The endpoint is checked after an implicit deny too, so an explicit Deny on it is never missed.
         assert seen == [(
             "bedrock-agentcore:InvokeAgentRuntime",
             "bedrock-agentcore",
             "us-east-1",
-            self._OTHER_RUNTIME_ARN,
-        )]
+            arn,
+        ) for arn in (self._OTHER_RUNTIME_ARN, f"{self._OTHER_RUNTIME_ARN}/runtime-endpoint/DEFAULT")]
 
     @pytest.mark.parametrize("granted,decision", [
         ("iot:*", "ImplicitDeny"),

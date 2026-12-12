@@ -3497,10 +3497,15 @@ async def _dispatch_service_request(
                         break
             # PutEvents carries one entry per event, and entries may name
             # different buses: AWS authorizes each against its own bus.
-            if service == "bedrock-agentcore" and method == "POST" and not denied:
+            # The endpoint is checked after an implicit deny on the runtime too: an explicit Deny on either
+            # always wins over the resource-policy fallback below.
+            if (service == "bedrock-agentcore" and method == "POST"
+                    and (not denied or (not isinstance(denied, AuthError) and denied.decision != "Deny"))):
                 endpoint_arn = agentcore_endpoint_arn(path, routing_params)
                 if endpoint_arn:
-                    denied = enforce(access_key, iam_action, service, region, resource_arn=endpoint_arn)
+                    endpoint_denied = enforce(access_key, iam_action, service, region, resource_arn=endpoint_arn)
+                    if not denied or (endpoint_denied and endpoint_denied.decision == "Deny"):
+                        denied = endpoint_denied
             if service == "events" and not denied:
                 extra_checks = (eventbridge_entry_checks(body, region, get_account_id())[1:]
                                 if iam_action == "events:PutEvents"
@@ -3551,6 +3556,8 @@ async def _dispatch_service_request(
                                    "bedrock-agentcore:InvokeAgentRuntimeCommand",
                                    "bedrock-agentcore:StopRuntimeSession")
                 and not isinstance(denied, AuthError)
+                # IAM policy evaluation: an explicit Deny always wins, so only silence can be filled in.
+                and denied.decision != "Deny"
             ):
                 from ministack.services import bedrock_agentcore
 
