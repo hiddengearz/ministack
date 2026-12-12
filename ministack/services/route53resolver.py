@@ -1,9 +1,10 @@
 """
-Route 53 Resolver DNS Firewall: domain lists, rule groups with their rules, and rule group associations with VPCs.
+Route 53 Resolver DNS Firewall: domain lists, rule groups with their rules, rule group associations with VPCs, and
+the per-VPC firewall config (fail open or closed).
 
 Config is stored and returned; no DNS query is filtered. Domain lists, rule groups and associations also come
 from the AWS::Route53Resolver::FirewallDomainList, FirewallRuleGroup and FirewallRuleGroupAssociation
-provisioners. Wire shapes follow the botocore `route53resolver` model (json protocol, target prefix
+provisioners, and the VPC firewall config from AWS::Route53Resolver::FirewallConfig. Wire shapes follow the botocore `route53resolver` model (json protocol, target prefix
 Route53Resolver) and the CloudFormation resource reference. Resolver endpoints and rules are not implemented.
 """
 
@@ -32,6 +33,7 @@ _rule_groups = AccountRegionScopedDict()    # id -> FirewallRuleGroup
 _rules = AccountRegionScopedDict()          # rule group id -> [FirewallRule]
 _associations = AccountRegionScopedDict()   # id -> FirewallRuleGroupAssociation
 _tags = AccountRegionScopedDict()           # resource ARN -> {key: value}
+_firewall_configs = AccountRegionScopedDict()  # VPC id -> FirewallConfig
 
 _NAME = re.compile(r"(?!^[0-9]+$)([a-zA-Z0-9\-_' ']+)")
 _ACTIONS = ("ALLOW", "BLOCK", "ALERT")
@@ -43,6 +45,8 @@ _ASSOCIATION_PRIORITIES = range(101, 9900)  # AWS excludes 100 and 9900
 _PROTECTED = ("[RSLVR-02307] The DNS Firewall rule group association is under mutation protection. "
               "Remove the mutation protection and try again.")
 _PAGE_MAX = 100
+_FAIL_OPEN = ("ENABLED", "DISABLED", "USE_LOCAL_RESOURCE_SETTING")
+_CONFIG_PAGE = range(5, 11)  # ListFirewallConfigs MaxResults in the botocore model
 
 
 class ResolverError(ValueError):
@@ -54,13 +58,14 @@ class ResolverError(ValueError):
 
 
 def reset():
-    for store in (_domain_lists, _domains, _rule_groups, _rules, _associations, _tags):
+    for store in (_domain_lists, _domains, _rule_groups, _rules, _associations, _tags, _firewall_configs):
         store.clear()
 
 
 def get_state():
     return copy.deepcopy({"domain_lists": _domain_lists, "domains": _domains, "rule_groups": _rule_groups,
-                          "rules": _rules, "associations": _associations, "tags": _tags})
+                          "rules": _rules, "associations": _associations, "tags": _tags,
+                          "firewall_configs": _firewall_configs})
 
 
 def load_persisted_state(data):
@@ -70,6 +75,7 @@ def load_persisted_state(data):
     _rules.update(data.get("rules", {}))
     _associations.update(data.get("associations", {}))
     _tags.update(data.get("tags", {}))
+    _firewall_configs.update(data.get("firewall_configs", {}))
 
 
 # ---------------------------------------------------------------------------
@@ -116,11 +122,12 @@ def _touch(record):
     record["ModificationTime"] = now_iso()
 
 
-def _page(items, data, key):
+def _page(items, data, key, sizes=range(1, _PAGE_MAX + 1)):
     """One page of a list result, with the NextToken the SDK sends back (an offset)."""
     limit = data.get("MaxResults") or _PAGE_MAX
-    if not 1 <= limit <= _PAGE_MAX:
-        raise ResolverError("ValidationException", f"MaxResults must be between 1 and {_PAGE_MAX}")
+    if data.get("MaxResults") and limit not in sizes:
+        raise ResolverError("ValidationException",
+                            f"MaxResults must be between {sizes.start} and {sizes.stop - 1}")
     token = data.get("NextToken")
     try:
         start = int(token) if token else 0
@@ -473,6 +480,32 @@ def delete_association(assoc_id):
 
 
 # ---------------------------------------------------------------------------
+# Firewall config
+# ---------------------------------------------------------------------------
+
+def config_arn(config):
+    return _arn("firewall-config", config["Id"])
+
+
+def _firewall_config(vpc_id):
+    """The VPC's config. AWS keeps one per VPC, fail closed until changed; Ministack creates it on first use."""
+    if not vpc_id or not _vpc_exists(vpc_id):
+        _firewall_configs.pop(vpc_id, None)  # the VPC is gone and its config with it
+        raise _not_found("VPC", vpc_id)
+    if vpc_id not in _firewall_configs:
+        _firewall_configs[vpc_id] = {"Id": _new_id("rslvr-fc"), "ResourceId": vpc_id, "OwnerId": get_account_id(),
+                                     "FirewallFailOpen": "DISABLED"}
+    return _firewall_configs[vpc_id]
+
+
+def update_firewall_config(vpc_id, fail_open):
+    _enum(fail_open, _FAIL_OPEN, "FirewallFailOpen")
+    config = _firewall_config(vpc_id)
+    config["FirewallFailOpen"] = fail_open
+    return config
+
+
+# ---------------------------------------------------------------------------
 # Tags
 # ---------------------------------------------------------------------------
 
@@ -601,6 +634,22 @@ def _disassociate_firewall_rule_group(data):
     return {"FirewallRuleGroupAssociation": delete_association(data.get("FirewallRuleGroupAssociationId"))}
 
 
+def _get_firewall_config(data):
+    return {"FirewallConfig": _firewall_config(data.get("ResourceId"))}
+
+
+def _update_firewall_config(data):
+    return {"FirewallConfig": update_firewall_config(data.get("ResourceId"), data.get("FirewallFailOpen"))}
+
+
+def _list_firewall_configs(data):
+    from ministack.services import ec2
+    for vpc_id in list(_firewall_configs):  # a config goes with its VPC
+        if vpc_id not in ec2._vpcs:
+            del _firewall_configs[vpc_id]
+    return _page([_firewall_config(vpc_id) for vpc_id in list(ec2._vpcs)], data, "FirewallConfigs", _CONFIG_PAGE)
+
+
 def _tag_resource(data):
     set_tags(data.get("ResourceArn"), data.get("Tags"))
     return {}
@@ -638,6 +687,9 @@ _HANDLERS = {
     "ListFirewallRuleGroupAssociations": _list_firewall_rule_group_associations,
     "UpdateFirewallRuleGroupAssociation": _update_firewall_rule_group_association,
     "DisassociateFirewallRuleGroup": _disassociate_firewall_rule_group,
+    "GetFirewallConfig": _get_firewall_config,
+    "UpdateFirewallConfig": _update_firewall_config,
+    "ListFirewallConfigs": _list_firewall_configs,
     "TagResource": _tag_resource,
     "UntagResource": _untag_resource,
     "ListTagsForResource": _list_tags_for_resource,

@@ -431,6 +431,131 @@ def test_tag_untag(route53resolver):
 
 
 # ---------------------------------------------------------------------------
+# Firewall config
+# ---------------------------------------------------------------------------
+
+def _config_client(access_key="test", region="us-east-1"):
+    import boto3
+    from botocore.config import Config
+    from conftest import ENDPOINT
+    return boto3.client("route53resolver", endpoint_url=ENDPOINT, aws_access_key_id=access_key,
+                        aws_secret_access_key="test", region_name=region,
+                        config=Config(region_name=region, retries={"max_attempts": 0}))
+
+
+def test_get_firewall_config_defaults_to_fail_closed(route53resolver, ec2):
+    r53r = route53resolver
+    vpc = _vpc(ec2)
+    config = r53r.get_firewall_config(ResourceId=vpc)["FirewallConfig"]
+    assert config["ResourceId"] == vpc
+    assert config["FirewallFailOpen"] == "DISABLED"
+    assert config["Id"].startswith("rslvr-fc-")
+    assert config["OwnerId"] == "000000000000"
+    # The config is created once: its id does not change between reads.
+    assert r53r.get_firewall_config(ResourceId=vpc)["FirewallConfig"] == config
+
+
+def test_update_firewall_config(route53resolver, ec2):
+    r53r = route53resolver
+    vpc = _vpc(ec2)
+    default = r53r.get_firewall_config(ResourceId=vpc)["FirewallConfig"]
+    for value in ("ENABLED", "USE_LOCAL_RESOURCE_SETTING", "DISABLED"):
+        config = r53r.update_firewall_config(ResourceId=vpc, FirewallFailOpen=value)["FirewallConfig"]
+        assert (config["Id"], config["ResourceId"], config["OwnerId"]) == (
+            default["Id"], vpc, default["OwnerId"])
+        assert config["FirewallFailOpen"] == value
+        assert r53r.get_firewall_config(ResourceId=vpc)["FirewallConfig"] == config
+
+
+def test_update_firewall_config_creates_the_config(route53resolver, ec2):
+    r53r = route53resolver
+    vpc = _vpc(ec2)
+    config = r53r.update_firewall_config(ResourceId=vpc, FirewallFailOpen="DISABLED")["FirewallConfig"]
+    assert config["Id"].startswith("rslvr-fc-") and config["FirewallFailOpen"] == "DISABLED"
+    assert r53r.get_firewall_config(ResourceId=vpc)["FirewallConfig"] == config
+
+
+def test_firewall_config_validation(route53resolver, ec2):
+    r53r = route53resolver
+    vpc = _vpc(ec2)
+    with pytest.raises(ClientError) as exc:
+        r53r.update_firewall_config(ResourceId=vpc, FirewallFailOpen="MAYBE")
+    assert _code(exc) == "ValidationException"
+    assert "FirewallFailOpen" in exc.value.response["Error"]["Message"]
+    for call in (lambda: r53r.get_firewall_config(ResourceId="vpc-0123456789abcdef0"),
+                 lambda: r53r.update_firewall_config(ResourceId="vpc-0123456789abcdef0",
+                                                     FirewallFailOpen="DISABLED")):
+        with pytest.raises(ClientError) as exc:
+            call()
+        assert _code(exc) == "ResourceNotFoundException"
+        assert exc.value.response["Error"]["Message"] == "Can't find the resource with ID 'vpc-0123456789abcdef0'"
+
+
+def test_list_firewall_configs(route53resolver, ec2):
+    r53r = route53resolver
+    vpcs = [_vpc(ec2) for _ in range(2)]
+    r53r.update_firewall_config(ResourceId=vpcs[0], FirewallFailOpen="ENABLED")
+    configs = {c["ResourceId"]: c for c in r53r.list_firewall_configs()["FirewallConfigs"]}
+    assert configs[vpcs[0]]["FirewallFailOpen"] == "ENABLED"
+    assert configs[vpcs[1]]["FirewallFailOpen"] == "DISABLED"  # a VPC without a stored config reads as the default
+    assert configs[vpcs[1]] == r53r.get_firewall_config(ResourceId=vpcs[1])["FirewallConfig"]
+
+
+def test_list_firewall_configs_pages(route53resolver, ec2):
+    r53r = route53resolver
+    for _ in range(6):
+        _vpc(ec2)
+    seen, token = [], None
+    while True:
+        kw = {"MaxResults": 5, **({"NextToken": token} if token else {})}
+        page = r53r.list_firewall_configs(**kw)
+        assert len(page["FirewallConfigs"]) <= 5
+        seen += [c["Id"] for c in page["FirewallConfigs"]]
+        token = page.get("NextToken")
+        if not token:
+            break
+    assert len(seen) == len(set(seen)) >= 6
+
+
+def test_list_firewall_configs_max_results_range():
+    """The model's range is 5 to 10; botocore checks it client side, so send the request unsigned."""
+    import urllib.error
+    import urllib.request
+    from conftest import ENDPOINT
+    for bad in (4, 11):
+        req = urllib.request.Request(
+            ENDPOINT, data=json.dumps({"MaxResults": bad}).encode(),
+            headers={"X-Amz-Target": "Route53Resolver.ListFirewallConfigs",
+                     "Content-Type": "application/x-amz-json-1.1"})
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(req)
+        body = json.loads(exc.value.read())
+        assert (exc.value.code, body["__type"]) == (400, "ValidationException")
+
+
+def test_firewall_config_is_scoped_to_account_and_region(route53resolver, ec2):
+    r53r = route53resolver
+    vpc = _vpc(ec2)
+    r53r.update_firewall_config(ResourceId=vpc, FirewallFailOpen="ENABLED")
+    for other in (_config_client(access_key="111111111111"), _config_client(region="us-west-2")):
+        with pytest.raises(ClientError) as exc:  # the VPC does not exist there
+            other.get_firewall_config(ResourceId=vpc)
+        assert _code(exc) == "ResourceNotFoundException"
+        assert vpc not in [c["ResourceId"] for c in other.list_firewall_configs()["FirewallConfigs"]]
+
+
+def test_firewall_config_goes_with_its_vpc(route53resolver, ec2):
+    r53r = route53resolver
+    vpc = _vpc(ec2)
+    r53r.update_firewall_config(ResourceId=vpc, FirewallFailOpen="ENABLED")
+    ec2.delete_vpc(VpcId=vpc)
+    assert vpc not in [c["ResourceId"] for c in r53r.list_firewall_configs()["FirewallConfigs"]]
+    with pytest.raises(ClientError) as exc:
+        r53r.get_firewall_config(ResourceId=vpc)
+    assert _code(exc) == "ResourceNotFoundException"
+
+
+# ---------------------------------------------------------------------------
 # CloudFormation
 # ---------------------------------------------------------------------------
 
@@ -627,3 +752,36 @@ def test_cfn_counts_are_numbers():
     _, rg_attrs = p._r53r_rule_group_create("G", {"Name": "n"}, "s")
     assert dl_attrs["DomainCount"] == 2 and isinstance(dl_attrs["DomainCount"], int)
     assert rg_attrs["RuleCount"] == 0 and isinstance(rg_attrs["RuleCount"], int)
+
+
+def test_cfn_firewall_config(cfn, route53resolver, ec2):
+    r53r = route53resolver
+    name = f"fwcfg-{uuid.uuid4().hex[:8]}"
+
+    def template(fail_open):
+        return json.dumps({"Resources": {
+            "Vpc": {"Type": "AWS::EC2::VPC", "Properties": {"CidrBlock": "10.89.0.0/16"}},
+            "Config": {"Type": "AWS::Route53Resolver::FirewallConfig", "Properties": {
+                "ResourceId": {"Ref": "Vpc"}, "FirewallFailOpen": fail_open}}},
+            "Outputs": {
+                "VpcId": {"Value": {"Ref": "Vpc"}}, "ConfigId": {"Value": {"Ref": "Config"}},
+                "GetAttId": {"Value": {"Fn::GetAtt": ["Config", "Id"]}},
+                "Owner": {"Value": {"Fn::GetAtt": ["Config", "OwnerId"]}},
+                "Arn": {"Value": {"Fn::GetAtt": ["Config", "Arn"]}}}})
+
+    cfn.create_stack(StackName=name, TemplateBody=template("ENABLED"))
+    stack = _wait(cfn, name)
+    assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+    out = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
+    config = r53r.get_firewall_config(ResourceId=out["VpcId"])["FirewallConfig"]
+    assert config["FirewallFailOpen"] == "ENABLED"
+    assert out["ConfigId"] == out["GetAttId"] == config["Id"]
+    assert out["Owner"] == config["OwnerId"]
+    assert out["Arn"].endswith(f":firewall-config/{config['Id']}")
+
+    cfn.update_stack(StackName=name, TemplateBody=template("DISABLED"))
+    assert _wait(cfn, name)["StackStatus"] == "UPDATE_COMPLETE"
+    assert r53r.get_firewall_config(ResourceId=out["VpcId"])["FirewallConfig"]["FirewallFailOpen"] == "DISABLED"
+
+    cfn.delete_stack(StackName=name)
+    assert _stack_status(cfn, name) == "GONE"

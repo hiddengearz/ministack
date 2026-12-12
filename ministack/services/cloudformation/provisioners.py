@@ -8394,6 +8394,24 @@ def _r53r_association_delete(physical_id, props):
             raise
 
 
+def _r53r_config_create(logical_id, props, stack_name):
+    config = _r53r.update_firewall_config(props.get("ResourceId"), props.get("FirewallFailOpen"))
+    return config["Id"], {"Id": config["Id"], "OwnerId": config["OwnerId"], "Arn": _r53r.config_arn(config)}
+
+
+def _r53r_config_update(physical_id, old_props, new_props, stack_name):
+    return _r53r_config_create(None, new_props, stack_name)
+
+
+def _r53r_config_delete(physical_id, props):
+    """A VPC's config cannot be deleted; AWS leaves it at its default, fail closed."""
+    try:
+        _r53r.update_firewall_config(props.get("ResourceId"), "DISABLED")
+    except _r53r.ResolverError as e:
+        if e.code != "ResourceNotFoundException":
+            raise
+
+
 def _r53r_attrs(record):
     """The GetAtt attributes of a DNS Firewall resource: its record without the members CloudFormation omits."""
     return {k: v for k, v in record.items() if k not in ("Name", "FirewallRuleGroupId", "VpcId", "Priority",
@@ -16418,6 +16436,7 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     "AWS::Route53Resolver::FirewallDomainList": ("Name",),
     "AWS::Route53Resolver::FirewallRuleGroup": ("Name",),
     "AWS::Route53Resolver::FirewallRuleGroupAssociation": ("FirewallRuleGroupId", "VpcId"),
+    "AWS::Route53Resolver::FirewallConfig": ("ResourceId",),
     "AWS::CodeDeploy::DeploymentGroup": ("ApplicationName", "DeploymentGroupName"),
     "AWS::SSM::Parameter": ("Name",),
     "AWS::SES::ConfigurationSet": ("Name",),
@@ -17165,6 +17184,9 @@ _RESOURCE_HANDLERS = {
     "AWS::Route53Resolver::FirewallRuleGroup": {"create": _r53r_rule_group_create,
                                                 "update": _r53r_rule_group_update,
                                                 "delete": _r53r_rule_group_delete},
+    "AWS::Route53Resolver::FirewallConfig": {"create": _r53r_config_create,
+                                             "update": _r53r_config_update,
+                                             "delete": _r53r_config_delete},
     "AWS::Route53Resolver::FirewallRuleGroupAssociation": {"create": _r53r_association_create,
                                                            "update": _r53r_association_update,
                                                            "delete": _r53r_association_delete},
