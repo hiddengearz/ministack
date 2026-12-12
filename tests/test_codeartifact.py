@@ -1,4 +1,5 @@
 import json
+import re
 import time
 import uuid
 from urllib.parse import quote
@@ -39,13 +40,42 @@ def test_create_domain_returns_description(codeartifact):
         assert d["status"] == "Active"
         assert d["repositoryCount"] == 0
         assert d["assetSizeBytes"] == 0
-        assert d["encryptionKey"].startswith(f"arn:aws:kms:us-east-1:{ACCOUNT}:key/")
+        assert re.fullmatch(rf"arn:aws:kms:us-east-1:{ACCOUNT}:key/[0-9a-f-]{{36}}", d["encryptionKey"])
         assert d["createdTime"]
         assert codeartifact.describe_domain(domain=name)["domain"] == d
         tags = codeartifact.list_tags_for_resource(resourceArn=d["arn"])["tags"]
         assert tags == [{"key": "k", "value": "v"}]
     finally:
         codeartifact.delete_domain(domain=name)
+
+
+def test_default_encryption_key_is_one_shared_key_per_account_and_region(codeartifact, domain):
+    """Measured on AWS: every domain without an EncryptionKey reports the same AWS managed key ARN."""
+    other = _name("dom")
+    codeartifact.create_domain(domain=other)
+    try:
+        key = codeartifact.describe_domain(domain=domain)["domain"]["encryptionKey"]
+        assert codeartifact.describe_domain(domain=other)["domain"]["encryptionKey"] == key
+        assert [d["encryptionKey"] for d in codeartifact.list_domains()["domains"]
+                if d["name"] in (domain, other)] == [key, key]
+    finally:
+        codeartifact.delete_domain(domain=other)
+    # Another region and another account have their own key.
+    for region, access_key in (("eu-west-1", "test"), ("us-east-1", "111111111111")):
+        client = boto3.client("codeartifact", endpoint_url=ENDPOINT, region_name=region,
+                              aws_access_key_id=access_key, aws_secret_access_key="test")
+        name = _name("dom")
+        created = client.create_domain(domain=name)["domain"]
+        try:
+            assert created["encryptionKey"] != key
+            assert created["encryptionKey"].split(":")[3:5] == [region, created["owner"]]
+        finally:
+            client.delete_domain(domain=name)
+
+
+def test_describe_domain_has_no_s3_bucket_arn(codeartifact, domain):
+    # AWS returns the service-owned asset bucket's ARN; no such bucket exists here, so it is left out.
+    assert "s3BucketArn" not in codeartifact.describe_domain(domain=domain)["domain"]
 
 
 def test_create_domain_keeps_a_given_encryption_key(codeartifact):
@@ -104,6 +134,7 @@ def test_delete_domain_with_repository_is_a_conflict(codeartifact, domain):
     with pytest.raises(ClientError) as exc:
         codeartifact.delete_domain(domain=domain)
     assert _code(exc) == "ConflictException"
+    assert exc.value.response["Error"]["Message"] == "Domain must contain 0 repositories before deletion"
 
 
 def test_delete_domain_returns_it_deleted_and_removes_it(codeartifact):
@@ -186,7 +217,7 @@ def test_external_connection_associate_and_disassociate(codeartifact, domain):
     r = codeartifact.associate_external_connection(
         domain=domain, repository="pub", externalConnection="public:npmjs")["repository"]
     assert r["externalConnections"] == [
-        {"externalConnectionName": "public:npmjs", "packageFormat": "npm", "status": "Available"}]
+        {"externalConnectionName": "public:npmjs", "packageFormat": "npm", "status": "AVAILABLE"}]
     r = codeartifact.disassociate_external_connection(
         domain=domain, repository="pub", externalConnection="public:npmjs")["repository"]
     assert r["externalConnections"] == []
@@ -197,7 +228,20 @@ def test_only_one_external_connection_per_repository(codeartifact, domain):
     codeartifact.associate_external_connection(domain=domain, repository="pub", externalConnection="public:npmjs")
     with pytest.raises(ClientError) as exc:
         codeartifact.associate_external_connection(domain=domain, repository="pub", externalConnection="public:pypi")
-    assert _code(exc) in ("ConflictException", "ValidationException")
+    assert _code(exc) == "ValidationException"
+    assert exc.value.response["Error"]["Message"] == "ExternalConnections for repositories are currently limited to 1"
+    repo = codeartifact.describe_repository(domain=domain, repository="pub")["repository"]
+    assert [c["externalConnectionName"] for c in repo["externalConnections"]] == ["public:npmjs"]
+
+
+def test_associating_the_same_external_connection_again_succeeds(codeartifact, domain):
+    codeartifact.create_repository(domain=domain, repository="pub")
+    first = codeartifact.associate_external_connection(
+        domain=domain, repository="pub", externalConnection="public:npmjs")["repository"]
+    again = codeartifact.associate_external_connection(
+        domain=domain, repository="pub", externalConnection="public:npmjs")["repository"]
+    assert again == first
+    assert [c["externalConnectionName"] for c in again["externalConnections"]] == ["public:npmjs"]
 
 
 def test_unknown_external_connection_is_refused(codeartifact, domain):
@@ -547,6 +591,24 @@ def test_cloudformation_external_connection_and_upstream_updates(cfn, codeartifa
         assert _wait(cfn, stack)["StackStatus"] == "UPDATE_COMPLETE"
         repo = codeartifact.describe_repository(domain=dom, repository="repo")["repository"]
         assert repo["externalConnections"] == [] and repo["upstreams"] == [{"repositoryName": "up"}]
+    finally:
+        cfn.delete_stack(StackName=stack)
+        _wait_deleted(cfn, stack)
+
+
+def test_cloudformation_two_external_connections_fail_the_repository(cfn, codeartifact):
+    stack = f"cacfn-{uuid.uuid4().hex[:8]}"
+    dom = _name("cfn")
+    cfn.create_stack(StackName=stack, TemplateBody=json.dumps({"Resources": {
+        "Domain": {"Type": "AWS::CodeArtifact::Domain", "Properties": {"DomainName": dom}},
+        "Repo": {"Type": "AWS::CodeArtifact::Repository", "Properties": {
+            "DomainName": {"Fn::GetAtt": ["Domain", "Name"]}, "RepositoryName": "repo",
+            "ExternalConnections": ["public:npmjs", "public:pypi"]}}}}))
+    try:
+        assert _wait(cfn, stack)["StackStatus"] == "ROLLBACK_COMPLETE"
+        reasons = " ".join(e.get("ResourceStatusReason", "")
+                           for e in cfn.describe_stack_events(StackName=stack)["StackEvents"])
+        assert "ExternalConnections for repositories are currently limited to 1" in reasons
     finally:
         cfn.delete_stack(StackName=stack)
         _wait_deleted(cfn, stack)
