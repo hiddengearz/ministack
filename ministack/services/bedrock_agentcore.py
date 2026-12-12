@@ -1318,7 +1318,7 @@ def _version_summary(runtime, version):
         "agentRuntimeId": runtime["agentRuntimeId"],
         "agentRuntimeVersion": version,
         "agentRuntimeName": snapshot["agentRuntimeName"],
-        "description": snapshot.get("description", ""),
+        **({"description": snapshot["description"]} if snapshot.get("description") else {}),
         "lastUpdatedAt": _iso(snapshot["lastUpdatedAt"]),
         "status": snapshot["status"],
     }
@@ -1336,6 +1336,9 @@ def _create_agent_runtime(body):
     for field in ("agentRuntimeArtifact", "roleArn"):
         if not data.get(field):
             return _validation(f"{field} is required")
+    # Measured on AWS: required although the resource reference lists it as optional and the model omits it.
+    if not data.get("networkConfiguration"):
+        return _validation("NetworkConfiguration is required")
     if any(r.get("agentRuntimeName") == name for r in _runtimes.values()):
         return _conflict(f"Agent runtime with name {name} already exists")
 
@@ -1352,11 +1355,12 @@ def _create_agent_runtime(body):
         "createdAt": now,
         "lastUpdatedAt": now,
         "roleArn": data["roleArn"],
+        "networkConfiguration": data["networkConfiguration"],
         "status": "READY",
         "agentRuntimeArtifact": data["agentRuntimeArtifact"],
         "workloadIdentityDetails": workload,
     }
-    for opt in ("networkConfiguration", "description", "protocolConfiguration", "environmentVariables",
+    for opt in ("description", "protocolConfiguration", "environmentVariables",
                 "authorizerConfiguration", "requestHeaderConfiguration",
                 "lifecycleConfiguration", "metadataConfiguration",
                 "filesystemConfigurations", "capacityProviderConfiguration",
@@ -1448,6 +1452,9 @@ def _update_agent_runtime(runtime_id, body):
     for field in ("agentRuntimeArtifact", "roleArn"):
         if not data.get(field):
             return _validation(f"{field} is required")
+    # Measured on AWS: required although the resource reference lists it as optional and the model omits it.
+    if not data.get("networkConfiguration"):
+        return _validation("NetworkConfiguration is required")
 
     versions = record.get("_versions")
     if not versions:
@@ -1462,9 +1469,9 @@ def _update_agent_runtime(runtime_id, body):
     record["agentRuntimeVersion"] = new_version
     record["lastUpdatedAt"] = now
     record["status"] = "READY"
-    for field in ("agentRuntimeArtifact", "roleArn"):
+    for field in ("agentRuntimeArtifact", "roleArn", "networkConfiguration"):
         record[field] = data[field]
-    for opt in ("networkConfiguration", "description", "protocolConfiguration", "environmentVariables",
+    for opt in ("description", "protocolConfiguration", "environmentVariables",
                 "authorizerConfiguration", "requestHeaderConfiguration",
                 "lifecycleConfiguration", "metadataConfiguration",
                 "filesystemConfigurations", "capacityProviderConfiguration",
@@ -1587,13 +1594,14 @@ def _list_code_interpreters(query_params):
     interpreter_type = _agentcore_query_value(query_params, "type")
     if interpreter_type not in (None, "SYSTEM", "CUSTOM"):
         return _validation("type must be SYSTEM or CUSTOM")
-    # Only custom code interpreters exist here; AWS's system one is not modelled.
+    # Only custom code interpreters exist here; AWS's built-in aws.codeinterpreter.v1 (type SYSTEM) is not
+    # modelled, as sessions on it are not emulated.
     records = [] if interpreter_type == "SYSTEM" else list(_code_interpreters.values())
     summaries = [{
         "codeInterpreterId": r["codeInterpreterId"],
         "codeInterpreterArn": r["codeInterpreterArn"],
         "name": r["name"],
-        "description": r.get("description", ""),
+        **({"description": r["description"]} if r.get("description") else {}),
         "status": r["status"],
         "createdAt": r["createdAt"],
         "lastUpdatedAt": r["lastUpdatedAt"],

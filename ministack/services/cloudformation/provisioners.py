@@ -15653,9 +15653,17 @@ def _agentcore_body(props, skip=()):
 
 
 def _agentcore_call(resource_type, action, resp):
-    if resp[0] >= 400:
-        raise ValueError(f"{resource_type} {action} failed: {resp[2]!r}")
-    return json.loads(resp[2]) if resp[2] else {}
+    status, _headers, body = resp
+    if status >= 400:
+        data = json.loads(body) if body else {}
+        if data.get("__type") == "ValidationException":
+            # The handler's wording for a request the service refuses (measured on AWS).
+            message = _sdk_error(f"Invalid request provided: {data.get('message', '')}",
+                                 "BedrockAgentCoreControl", status)
+            raise ValueError(f'Resource handler returned message: "{message}" '
+                             f"(RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)")
+        raise ValueError(f"{resource_type} {action} failed: {body!r}")
+    return json.loads(body) if body else {}
 
 
 def _agentcore_runtime_attrs(rec):
@@ -15667,8 +15675,9 @@ def _agentcore_runtime_attrs(rec):
         "Status": rec["status"],
         "CreatedAt": _agentcore._iso(rec["createdAt"]),
         "LastUpdatedAt": _agentcore._iso(rec["lastUpdatedAt"]),
-        "WorkloadIdentityDetails.WorkloadIdentityArn":
-            rec["workloadIdentityDetails"]["workloadIdentityArn"],
+        # An object, as on AWS; the nested WorkloadIdentityArn is not a readable attribute.
+        "WorkloadIdentityDetails": {
+            "WorkloadIdentityArn": rec["workloadIdentityDetails"]["workloadIdentityArn"]},
     }
     if rec.get("failureReason"):
         attrs["FailureReason"] = rec["failureReason"]
@@ -15680,8 +15689,8 @@ def _agentcore_runtime_create(logical_id, props, stack_name):
     created = _agentcore_call("AWS::BedrockAgentCore::Runtime", "create",
                               _agentcore._create_agent_runtime(json.dumps(_agentcore_body(props))))
     rec = _agentcore._runtimes[created["agentRuntimeId"]]
-    # Ref is the runtime's ARN.
-    return rec["agentRuntimeArn"], _agentcore_runtime_attrs(rec)
+    # Ref is the runtime's id (measured on AWS).
+    return rec["agentRuntimeId"], _agentcore_runtime_attrs(rec)
 
 
 def _agentcore_runtime_update(physical_id, old_props, new_props, stack_name, logical_id=None):
@@ -15747,7 +15756,8 @@ def _agentcore_code_interpreter_create(logical_id, props, stack_name):
         "AWS::BedrockAgentCore::CodeInterpreterCustom", "create",
         _agentcore._create_code_interpreter(json.dumps(_agentcore_code_interpreter_body(props))))
     rec = _agentcore._code_interpreters[created["codeInterpreterId"]]
-    return rec["codeInterpreterArn"], _agentcore_code_interpreter_attrs(rec)
+    # Ref is the code interpreter's id (measured on AWS).
+    return rec["codeInterpreterId"], _agentcore_code_interpreter_attrs(rec)
 
 
 def _agentcore_code_interpreter_update(physical_id, old_props, new_props, stack_name,
