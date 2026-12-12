@@ -5397,3 +5397,67 @@ def test_apigwv2_quick_create_makes_managed_integration_route_and_stage(apigw, r
                 stage["DefaultRouteSettings"]) == ("$default", True, True, {"DetailedMetricsEnabled": False})
     finally:
         apigw.delete_api(ApiId=api_id)
+
+
+# ---------------------------------------------------------------------------
+# HTTP_PROXY to an AWS-owned host: never dialed. A host this MiniStack serves
+# goes to its own gateway with the original Host header; any other is refused.
+# ---------------------------------------------------------------------------
+
+
+def test_apigw_http_proxy_refuses_aws_host_not_served_here(monkeypatch):
+    dialed = []
+    monkeypatch.setattr(_apigw, "_urlopen_sync", lambda req, *_a: dialed.append(req.full_url))
+    status, _headers, _body = asyncio.run(_apigw._invoke_http_proxy(
+        {"integrationUri": "https://unknown.us-east-1.amazonaws.com"}, "/x", "GET", {}, b"", {}))
+    assert dialed == []
+    assert status == 502
+
+
+def test_apigw_http_proxy_routes_function_url_host_to_this_gateway(monkeypatch):
+    from conftest import GATEWAY_PORT
+
+    captured = {}
+
+    def _capture(req, *_args):
+        captured.update(url=req.full_url, host=req.get_header("Host"))
+        return 200, {"Content-Type": "text/plain"}, b"from-url"
+
+    monkeypatch.setattr(_apigw, "_urlopen_sync", _capture)
+    monkeypatch.delenv("USE_SSL", raising=False)
+    host = "abcdefghijklmnopqrstuvwxyz012345.lambda-url.us-east-1.on.aws"
+    status, _headers, body = asyncio.run(_apigw._invoke_http_proxy(
+        {"integrationUri": f"https://{host}"}, "/p", "GET", {}, b"", {"q": ["1"]}))
+    assert (status, body) == (200, b"from-url")
+    assert captured == {"url": f"http://localhost:{GATEWAY_PORT}/p?q=1", "host": host}
+
+
+def test_apigw_http_proxy_to_rest_api_invoke_url_reaches_that_api(apigw, apigw_v1):
+    """An HTTP API whose HTTP_PROXY integration names a REST API by its AWS invoke URL gets that API's answer."""
+    rest_id = apigw_v1.create_rest_api(name=f"proxy-target-{_uuid_mod.uuid4().hex[:8]}")["id"]
+    root = next(r for r in apigw_v1.get_resources(restApiId=rest_id)["items"] if r["path"] == "/")
+    hello = apigw_v1.create_resource(restApiId=rest_id, parentId=root["id"], pathPart="hello")["id"]
+    apigw_v1.put_method(restApiId=rest_id, resourceId=hello, httpMethod="GET", authorizationType="NONE")
+    apigw_v1.put_integration(restApiId=rest_id, resourceId=hello, httpMethod="GET", type="MOCK",
+                             requestTemplates={"application/json": '{"statusCode": 200}'})
+    apigw_v1.put_method_response(restApiId=rest_id, resourceId=hello, httpMethod="GET", statusCode="200")
+    apigw_v1.put_integration_response(restApiId=rest_id, resourceId=hello, httpMethod="GET", statusCode="200",
+                                      responseTemplates={"application/json": '{"from": "rest-api"}'})
+    apigw_v1.create_deployment(restApiId=rest_id, stageName="s")
+
+    api_id = apigw.create_api(Name=f"proxy-source-{_uuid_mod.uuid4().hex[:8]}", ProtocolType="HTTP")["ApiId"]
+    try:
+        int_id = apigw.create_integration(
+            ApiId=api_id, IntegrationType="HTTP_PROXY", IntegrationMethod="GET", PayloadFormatVersion="1.0",
+            IntegrationUri=f"https://{rest_id}.execute-api.us-east-1.amazonaws.com/s",
+        )["IntegrationId"]
+        apigw.create_route(ApiId=api_id, RouteKey="GET /hello", Target=f"integrations/{int_id}")
+        apigw.create_stage(ApiId=api_id, StageName="$default", AutoDeploy=True)
+
+        req = urllib.request.Request(f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/hello")
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read()) == {"from": "rest-api"}
+    finally:
+        apigw.delete_api(ApiId=api_id)
+        apigw_v1.delete_rest_api(restApiId=rest_id)
