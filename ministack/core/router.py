@@ -363,6 +363,11 @@ SERVICE_PATTERNS = {
         "host_patterns": [r"codedeploy\."],
         "credential_scope": "codedeploy",
     },
+    "route53resolver": {
+        "target_prefixes": ["Route53Resolver"],
+        "host_patterns": [r"route53resolver\."],
+        "credential_scope": "route53resolver",
+    },
     "transfer": {
         "target_prefixes": ["TransferService"],
         "host_patterns": [r"transfer\."],
@@ -893,6 +898,7 @@ def detect_service(method: str, path: str, headers: dict, query_params: dict) ->
                 "cloudfront": "cloudfront",
                 "codebuild": "codebuild",
                 "codedeploy": "codedeploy",
+                "route53resolver": "route53resolver",
                 "transfer": "transfer",
                 "iot": "iot",
                 "iotdata": "iot-data",
