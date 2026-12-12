@@ -1,6 +1,7 @@
 import json
 import time
 import uuid
+from urllib.parse import quote
 
 import boto3
 import pytest
@@ -412,7 +413,7 @@ def test_a_stray_resource_arn_does_not_change_what_a_request_is_authorized_again
     user = iam_user(policy={"Version": "2012-10-17", "Statement": [
         {"Effect": "Allow", "Action": "codeartifact:*", "Resource": arn_a}]})
     client = user.client("codeartifact")
-    status, _c = _signed_raw(client, "DELETE", f"/v1/repository?domain={domain}&repository=repo-b&resourceArn={arn_a}")
+    status, _c = _signed_raw(client, "DELETE", f"/v1/repository?domain={domain}&repository=repo-b&resourceArn={quote(arn_a, safe='')}")
     assert status == (403 if auth_enabled else 200)
     if auth_enabled:
         assert codeartifact.describe_repository(domain=domain, repository="repo-b")["repository"]["name"] == "repo-b"
