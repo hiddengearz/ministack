@@ -734,6 +734,10 @@ _CUSTOM_NAME_REPLACEMENT = {
         "name": "TrackerName",
         "requires_replacement": lambda old, new: old.get("KmsKeyId") != new.get("KmsKeyId"),
     },
+    # Both names are required, so always explicit; the create-only properties
+    # come from _REPLACING_PROPERTIES.
+    "AWS::BedrockAgentCore::Runtime": {"name": "AgentRuntimeName"},
+    "AWS::BedrockAgentCore::CodeInterpreterCustom": {"name": "Name"},
     # Every property of these two types is create-only.
     "AWS::S3::MultiRegionAccessPoint": {
         "name": "Name",
@@ -15609,6 +15613,161 @@ def _location_tracker_delete(physical_id, props):
     _location._delete_tracker(physical_id)
 
 
+# --- Amazon Bedrock AgentCore (AWS::BedrockAgentCore::Runtime / CodeInterpreterCustom) ---
+
+# Properties whose value is a map keyed by user-chosen names: their keys keep
+# their case when the template's PascalCase is turned into the API's camelCase.
+_AGENTCORE_VERBATIM_MAPS = ("EnvironmentVariables", "Tags", "AdvertisedScopeMapping")
+
+
+def _agentcore_api_value(value, verbatim=False):
+    """A template value in the API's shape: both sides name a structure's
+    members alike, PascalCase in the template and camelCase in the API."""
+    if isinstance(value, dict):
+        return {
+            (key if verbatim else key[:1].lower() + key[1:]):
+                _agentcore_api_value(item, key in _AGENTCORE_VERBATIM_MAPS)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_agentcore_api_value(item) for item in value]
+    return value
+
+
+def _agentcore_body(props, skip=()):
+    """The Create/Update request for a resource's properties. Tags are a map in
+    both, and a runtime's ProtocolConfiguration is the protocol name where the
+    API takes a structure."""
+    body = {}
+    for prop, value in props.items():
+        if prop in skip:
+            continue
+        key = prop[:1].lower() + prop[1:]
+        if prop == "Tags":
+            body[key] = _tag_map(value)
+        elif prop == "ProtocolConfiguration":
+            body[key] = {"serverProtocol": value}
+        else:
+            body[key] = _agentcore_api_value(value, prop in _AGENTCORE_VERBATIM_MAPS)
+    return body
+
+
+def _agentcore_call(resource_type, action, resp):
+    if resp[0] >= 400:
+        raise ValueError(f"{resource_type} {action} failed: {resp[2]!r}")
+    return json.loads(resp[2]) if resp[2] else {}
+
+
+def _agentcore_runtime_attrs(rec):
+    import ministack.services.bedrock_agentcore as _agentcore
+    attrs = {
+        "AgentRuntimeArn": rec["agentRuntimeArn"],
+        "AgentRuntimeId": rec["agentRuntimeId"],
+        "AgentRuntimeVersion": rec["agentRuntimeVersion"],
+        "Status": rec["status"],
+        "CreatedAt": _agentcore._iso(rec["createdAt"]),
+        "LastUpdatedAt": _agentcore._iso(rec["lastUpdatedAt"]),
+        "WorkloadIdentityDetails.WorkloadIdentityArn":
+            rec["workloadIdentityDetails"]["workloadIdentityArn"],
+    }
+    if rec.get("failureReason"):
+        attrs["FailureReason"] = rec["failureReason"]
+    return attrs
+
+
+def _agentcore_runtime_create(logical_id, props, stack_name):
+    import ministack.services.bedrock_agentcore as _agentcore
+    created = _agentcore_call("AWS::BedrockAgentCore::Runtime", "create",
+                              _agentcore._create_agent_runtime(json.dumps(_agentcore_body(props))))
+    rec = _agentcore._runtimes[created["agentRuntimeId"]]
+    # Ref is the runtime's ARN.
+    return rec["agentRuntimeArn"], _agentcore_runtime_attrs(rec)
+
+
+def _agentcore_runtime_update(physical_id, old_props, new_props, stack_name, logical_id=None):
+    """Every property but AgentRuntimeName and CpuConfigurations updates in
+    place through UpdateAgentRuntime, which makes a new runtime version; those
+    two replace the runtime (``_update_resource`` performs it before this
+    runs). A Tags-only change makes no new version
+    (https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-bedrockagentcore-runtime.html)."""
+    import ministack.services.bedrock_agentcore as _agentcore
+    runtime_id = physical_id.rsplit("/", 1)[-1]
+    rec = _agentcore._runtimes.get(runtime_id)
+    if rec is None:
+        return _agentcore_runtime_create(logical_id or physical_id, new_props, stack_name)
+    if ({k: v for k, v in old_props.items() if k != "Tags"}
+            != {k: v for k, v in new_props.items() if k != "Tags"}):
+        # UpdateAgentRuntime keeps what a request leaves out; the template
+        # dropping a property removes it.
+        for prop in old_props.keys() - new_props.keys() - {"Tags"}:
+            rec.pop(prop[:1].lower() + prop[1:], None)
+        _agentcore_call("AWS::BedrockAgentCore::Runtime", "update",
+                        _agentcore._update_agent_runtime(
+                            runtime_id,
+                            json.dumps(_agentcore_body(new_props, skip=("AgentRuntimeName", "Tags")))))
+    _reconcile_tag_map(rec.setdefault("_tags", {}), old_props, new_props)
+    return physical_id, _agentcore_runtime_attrs(rec)
+
+
+def _agentcore_runtime_delete(physical_id, props):
+    import ministack.services.bedrock_agentcore as _agentcore
+    _agentcore._delete_agent_runtime(physical_id.rsplit("/", 1)[-1])
+
+
+def _agentcore_code_interpreter_body(props):
+    """CreateCodeInterpreter takes the template's properties in the API's
+    shape; a certificate's location is the one Secrets Manager secret the
+    template names."""
+    body = _agentcore_body(props, skip=("Certificates",))
+    if "Certificates" in props:
+        body["certificates"] = [
+            {"location": {"secretsManager": {"secretArn": cert["CertificateLocation"]["SecretArn"]}}}
+            for cert in props["Certificates"]
+        ]
+    return body
+
+
+def _agentcore_code_interpreter_attrs(rec):
+    import ministack.services.bedrock_agentcore as _agentcore
+    attrs = {
+        "CodeInterpreterArn": rec["codeInterpreterArn"],
+        "CodeInterpreterId": rec["codeInterpreterId"],
+        "Status": rec["status"],
+        "CreatedAt": _agentcore._iso(rec["createdAt"]),
+        "LastUpdatedAt": _agentcore._iso(rec["lastUpdatedAt"]),
+    }
+    if rec.get("failureReason"):
+        attrs["FailureReason"] = rec["failureReason"]
+    return attrs
+
+
+def _agentcore_code_interpreter_create(logical_id, props, stack_name):
+    import ministack.services.bedrock_agentcore as _agentcore
+    created = _agentcore_call(
+        "AWS::BedrockAgentCore::CodeInterpreterCustom", "create",
+        _agentcore._create_code_interpreter(json.dumps(_agentcore_code_interpreter_body(props))))
+    rec = _agentcore._code_interpreters[created["codeInterpreterId"]]
+    return rec["codeInterpreterArn"], _agentcore_code_interpreter_attrs(rec)
+
+
+def _agentcore_code_interpreter_update(physical_id, old_props, new_props, stack_name,
+                                       logical_id=None):
+    """Only Tags update in place; every other property requires replacement,
+    which ``_update_resource`` performs before this runs
+    (https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-bedrockagentcore-codeinterpretercustom.html)."""
+    import ministack.services.bedrock_agentcore as _agentcore
+    rec = _agentcore._code_interpreters.get(physical_id.rsplit("/", 1)[-1])
+    if rec is None:
+        return _agentcore_code_interpreter_create(logical_id or physical_id, new_props, stack_name)
+    _reconcile_tag_map(rec.setdefault("_tags", {}), old_props, new_props)
+    return physical_id, _agentcore_code_interpreter_attrs(rec)
+
+
+def _agentcore_code_interpreter_delete(physical_id, props):
+    import ministack.services.bedrock_agentcore as _agentcore
+    _agentcore._delete_code_interpreter(physical_id.rsplit("/", 1)[-1])
+
+
 # Per type, the create-only properties (Always): a change replaces the resource.
 _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     "AWS::ApplicationAutoScaling::ScalableTarget": ("ResourceId", "ScalableDimension", "ServiceNamespace"),
@@ -15647,6 +15806,10 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     ),
     "AWS::Backup::BackupVault": ("BackupVaultName", "EncryptionKeyArn"),
     "AWS::Location::Tracker": ("TrackerName", "KmsKeyId"),
+    "AWS::BedrockAgentCore::Runtime": ("AgentRuntimeName", "CpuConfigurations"),
+    "AWS::BedrockAgentCore::CodeInterpreterCustom": (
+        "Certificates", "Description", "ExecutionRoleArn", "Name", "NetworkConfiguration",
+    ),
     "AWS::S3::MultiRegionAccessPoint": ("Name", "PublicAccessBlockConfiguration", "Regions"),
     "AWS::S3::AccessPoint": ("Bucket", "BucketAccountId", "Name", "VpcConfiguration"),
     "AWS::S3ObjectLambda::AccessPoint": ("Name",),
@@ -16841,6 +17004,19 @@ _RESOURCE_HANDLERS = {
         "update": _location_tracker_update,
         "update_with_logical_id": True,
         "delete": _location_tracker_delete,
+    },
+    # Bedrock AgentCore
+    "AWS::BedrockAgentCore::Runtime": {
+        "create": _agentcore_runtime_create,
+        "update": _agentcore_runtime_update,
+        "update_with_logical_id": True,
+        "delete": _agentcore_runtime_delete,
+    },
+    "AWS::BedrockAgentCore::CodeInterpreterCustom": {
+        "create": _agentcore_code_interpreter_create,
+        "update": _agentcore_code_interpreter_update,
+        "update_with_logical_id": True,
+        "delete": _agentcore_code_interpreter_delete,
     },
     # EKS
     "AWS::EKS::Cluster": {

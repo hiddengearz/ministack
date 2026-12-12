@@ -1380,3 +1380,359 @@ def test_agentcore_memory_arn_from_another_account_is_denied():
         assert owner.list_actors(memoryId=memory["arn"])["actorSummaries"] == []
     finally:
         control.delete_memory(memoryId=memory["id"])
+
+
+# ---------------------------------------------------------------------------
+# Code Interpreter control plane (custom code interpreters)
+# ---------------------------------------------------------------------------
+
+_CI_NET = {"networkMode": "SANDBOX"}
+
+
+def _create_ci(ctl, name, **extra):
+    return ctl.create_code_interpreter(
+        name=name, networkConfiguration=_CI_NET, **extra)
+
+
+def test_agentcore_code_interpreter_lifecycle():
+    ctl = _client("bedrock-agentcore-control")
+    name = f"ci_{_uuid_mod.uuid4().hex[:8]}"
+    created = _create_ci(
+        ctl, name, description="sandbox", executionRoleArn=_ROLE,
+        tags={"env": "test"})
+    cid = created["codeInterpreterId"]
+    assert re.fullmatch(rf"{name}-[a-zA-Z0-9]{{10}}", cid)
+    assert created["status"] == "CREATING"
+    assert created["codeInterpreterArn"] == (
+        f"arn:aws:bedrock-agentcore:us-east-1:000000000000:code-interpreter-custom/{cid}")
+    try:
+        got = ctl.get_code_interpreter(codeInterpreterId=cid)
+        assert got["status"] == "READY"
+        assert got["name"] == name
+        assert got["description"] == "sandbox"
+        assert got["executionRoleArn"] == _ROLE
+        assert got["networkConfiguration"] == _CI_NET
+        assert got["codeInterpreterArn"] == created["codeInterpreterArn"]
+        assert got["createdAt"] <= got["lastUpdatedAt"]
+
+        listed = ctl.list_code_interpreters()["codeInterpreterSummaries"]
+        summary = next(s for s in listed if s["codeInterpreterId"] == cid)
+        assert summary["name"] == name
+        assert summary["status"] == "READY"
+        assert summary["description"] == "sandbox"
+        assert not ctl.list_code_interpreters(type="SYSTEM")["codeInterpreterSummaries"]
+        custom = ctl.list_code_interpreters(type="CUSTOM")["codeInterpreterSummaries"]
+        assert cid in [s["codeInterpreterId"] for s in custom]
+    finally:
+        deleted = ctl.delete_code_interpreter(codeInterpreterId=cid)
+        assert deleted["status"] == "DELETING"
+        assert deleted["codeInterpreterId"] == cid
+
+    with pytest.raises(ClientError) as exc:
+        ctl.get_code_interpreter(codeInterpreterId=cid)
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+    with pytest.raises(ClientError) as exc:
+        ctl.delete_code_interpreter(codeInterpreterId=cid)
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+
+def test_agentcore_code_interpreter_validation():
+    ctl = _client("bedrock-agentcore-control")
+    with pytest.raises(ClientError) as exc:
+        _create_ci(ctl, "9starts-with-digit")
+    assert exc.value.response["Error"]["Code"] == "ValidationException"
+
+    # A VPC code interpreter needs the VPC configuration the model documents.
+    with pytest.raises(ClientError) as exc:
+        ctl.create_code_interpreter(
+            name=f"ci_{_uuid_mod.uuid4().hex[:8]}",
+            networkConfiguration={"networkMode": "VPC"})
+    assert exc.value.response["Error"]["Code"] == "ValidationException"
+
+    name = f"ci_{_uuid_mod.uuid4().hex[:8]}"
+    cid = _create_ci(ctl, name)["codeInterpreterId"]
+    try:
+        with pytest.raises(ClientError) as exc:
+            _create_ci(ctl, name)
+        assert exc.value.response["Error"]["Code"] == "ConflictException"
+    finally:
+        ctl.delete_code_interpreter(codeInterpreterId=cid)
+
+
+def test_agentcore_code_interpreter_list_paginates():
+    ctl = _client("bedrock-agentcore-control")
+    suffix = _uuid_mod.uuid4().hex[:8]
+    ids = [_create_ci(ctl, f"cip_{suffix}_{i}")["codeInterpreterId"] for i in range(2)]
+    try:
+        first = ctl.list_code_interpreters(maxResults=1)
+        assert len(first["codeInterpreterSummaries"]) == 1
+        assert first.get("nextToken")
+        seen = {s["codeInterpreterId"] for s in _collect_pages(
+            ctl.list_code_interpreters, "codeInterpreterSummaries", maxResults=1)}
+        assert set(ids) <= seen
+    finally:
+        for cid in ids:
+            ctl.delete_code_interpreter(codeInterpreterId=cid)
+
+
+# ---------------------------------------------------------------------------
+# CloudFormation: AWS::BedrockAgentCore::Runtime / CodeInterpreterCustom
+# ---------------------------------------------------------------------------
+
+def _cfn_stack(cfn, name, resources, outputs=None, action="create"):
+    body = json.dumps({
+        "AWSTemplateFormatVersion": "2010-09-09",
+        "Resources": resources,
+        "Outputs": {k: {"Value": v} for k, v in (outputs or {}).items()},
+    })
+    getattr(cfn, f"{action}_stack")(StackName=name, TemplateBody=body)
+    waiter = "stack_create_complete" if action == "create" else "stack_update_complete"
+    try:
+        cfn.get_waiter(waiter).wait(StackName=name, WaiterConfig={"Delay": 1, "MaxAttempts": 30})
+    except Exception:
+        pass
+    stack = cfn.describe_stacks(StackName=name)["Stacks"][0]
+    return stack, {o["OutputKey"]: o["OutputValue"] for o in stack.get("Outputs", [])}
+
+
+def _cfn_delete(cfn, name):
+    cfn.delete_stack(StackName=name)
+    try:
+        cfn.get_waiter("stack_delete_complete").wait(
+            StackName=name, WaiterConfig={"Delay": 1, "MaxAttempts": 30})
+    except Exception:
+        pass
+
+
+def _runtime_resource(**props):
+    base = {
+        "AgentRuntimeName": props.pop("name"),
+        "AgentRuntimeArtifact": {"ContainerConfiguration": {
+            "ContainerUri": "000000000000.dkr.ecr.us-east-1.amazonaws.com/agent:v1"}},
+        "RoleArn": _ROLE,
+        "NetworkConfiguration": {"NetworkMode": "PUBLIC"},
+    }
+    base.update(props)
+    return {"Type": "AWS::BedrockAgentCore::Runtime", "Properties": base}
+
+
+_RUNTIME_OUTPUTS = {
+    "Ref": {"Ref": "Rt"},
+    "Arn": {"Fn::GetAtt": ["Rt", "AgentRuntimeArn"]},
+    "Id": {"Fn::GetAtt": ["Rt", "AgentRuntimeId"]},
+    "Version": {"Fn::GetAtt": ["Rt", "AgentRuntimeVersion"]},
+    "Status": {"Fn::GetAtt": ["Rt", "Status"]},
+    "CreatedAt": {"Fn::GetAtt": ["Rt", "CreatedAt"]},
+    "LastUpdatedAt": {"Fn::GetAtt": ["Rt", "LastUpdatedAt"]},
+    "Workload": {"Fn::GetAtt": ["Rt", "WorkloadIdentityDetails.WorkloadIdentityArn"]},
+}
+
+
+def test_cfn_agentcore_runtime_create_update_delete():
+    cfn = _client("cloudformation")
+    ctl = _client("bedrock-agentcore-control")
+    stack_name = f"cfn-rt-{_uuid_mod.uuid4().hex[:8]}"
+    rt_name = f"rt_{_uuid_mod.uuid4().hex[:8]}"
+    full = dict(
+        name=rt_name,
+        Description="first",
+        ProtocolConfiguration="MCP",
+        EnvironmentVariables={"LOG_level": "debug"},
+        LifecycleConfiguration={"IdleRuntimeSessionTimeout": 900, "MaxLifetime": 3600},
+        RequestHeaderConfiguration={"RequestHeaderAllowlist": ["X-Amzn-Bedrock-AgentCore-Runtime-Custom-A"]},
+        AuthorizerConfiguration={"CustomJWTAuthorizer": {
+            "DiscoveryUrl": "https://idp.example.com/.well-known/openid-configuration",
+            "AllowedAudience": ["aud"], "AllowedClients": ["client"]}},
+        Tags={"env": "test"},
+    )
+    stack, out = _cfn_stack(cfn, stack_name, {"Rt": _runtime_resource(**full)}, _RUNTIME_OUTPUTS)
+    try:
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        rid = out["Id"]
+        assert re.fullmatch(rf"{rt_name}-[a-zA-Z0-9]{{10}}", rid)
+        # Ref and AgentRuntimeArn are the ARN, per the resource reference.
+        assert out["Ref"] == out["Arn"] == (
+            f"arn:aws:bedrock-agentcore:us-east-1:000000000000:runtime/{rid}")
+        assert out["Version"] == "1"
+        assert out["Status"] == "READY"
+        assert out["CreatedAt"] and out["LastUpdatedAt"]
+
+        got = ctl.get_agent_runtime(agentRuntimeId=rid)
+        assert out["Workload"] == got["workloadIdentityDetails"]["workloadIdentityArn"]
+        assert got["agentRuntimeName"] == rt_name
+        assert got["agentRuntimeArtifact"] == {"containerConfiguration": {
+            "containerUri": "000000000000.dkr.ecr.us-east-1.amazonaws.com/agent:v1"}}
+        assert got["roleArn"] == _ROLE
+        assert got["networkConfiguration"] == {"networkMode": "PUBLIC"}
+        assert got["description"] == "first"
+        assert got["protocolConfiguration"] == {"serverProtocol": "MCP"}
+        assert got["environmentVariables"] == {"LOG_level": "debug"}
+        assert got["lifecycleConfiguration"] == {
+            "idleRuntimeSessionTimeout": 900, "maxLifetime": 3600}
+        assert got["requestHeaderConfiguration"] == {
+            "requestHeaderAllowlist": ["X-Amzn-Bedrock-AgentCore-Runtime-Custom-A"]}
+        assert got["authorizerConfiguration"]["customJWTAuthorizer"]["allowedClients"] == ["client"]
+
+        # An in-place property creates a new runtime version under the same id.
+        updated = dict(full, Description="second", EnvironmentVariables={"LOG_level": "info"})
+        updated.pop("ProtocolConfiguration")
+        stack, out = _cfn_stack(cfn, stack_name, {"Rt": _runtime_resource(**updated)},
+                                _RUNTIME_OUTPUTS, action="update")
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert out["Id"] == rid and out["Ref"] == out["Arn"]
+        assert out["Version"] == "2"
+        got = ctl.get_agent_runtime(agentRuntimeId=rid)
+        assert got["agentRuntimeVersion"] == "2"
+        assert got["description"] == "second"
+        assert got["environmentVariables"] == {"LOG_level": "info"}
+        assert "protocolConfiguration" not in got  # dropped from the template
+        assert ctl.get_agent_runtime(agentRuntimeId=rid, agentRuntimeVersion="1")[
+            "description"] == "first"
+
+        # AgentRuntimeName is replacement-only: a rename creates a new runtime
+        # and removes the old one.
+        renamed = dict(updated, name=f"{rt_name}x")
+        stack, out = _cfn_stack(cfn, stack_name, {"Rt": _runtime_resource(**renamed)},
+                                _RUNTIME_OUTPUTS, action="update")
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert out["Id"] != rid
+        assert out["Version"] == "1"
+        assert ctl.get_agent_runtime(agentRuntimeId=out["Id"])["agentRuntimeName"] == f"{rt_name}x"
+        with pytest.raises(ClientError) as exc:
+            ctl.get_agent_runtime(agentRuntimeId=rid)
+        assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+        rid = out["Id"]
+    finally:
+        _cfn_delete(cfn, stack_name)
+    with pytest.raises(ClientError) as exc:
+        ctl.get_agent_runtime(agentRuntimeId=rid)
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+
+def test_cfn_agentcore_runtime_vpc_network_and_code_artifact():
+    cfn = _client("cloudformation")
+    ctl = _client("bedrock-agentcore-control")
+    stack_name = f"cfn-rtv-{_uuid_mod.uuid4().hex[:8]}"
+    rt_name = f"rtv_{_uuid_mod.uuid4().hex[:8]}"
+    resource = _runtime_resource(
+        name=rt_name,
+        AgentRuntimeArtifact={"CodeConfiguration": {
+            "Code": {"S3": {"Bucket": "agent-code", "Prefix": "agent.zip"}},
+            "Runtime": "PYTHON_3_12", "EntryPoint": ["main.py"]}},
+        NetworkConfiguration={"NetworkMode": "VPC", "NetworkModeConfig": {
+            "Subnets": ["subnet-0123456789abcdef0"],
+            "SecurityGroups": ["sg-0123456789abcdef0"]}},
+    )
+    stack, out = _cfn_stack(cfn, stack_name, {"Rt": resource}, _RUNTIME_OUTPUTS)
+    try:
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        got = ctl.get_agent_runtime(agentRuntimeId=out["Id"])
+        assert got["agentRuntimeArtifact"] == _CODE_ARTIFACT
+        assert got["networkConfiguration"] == {
+            "networkMode": "VPC",
+            "networkModeConfig": {"subnets": ["subnet-0123456789abcdef0"],
+                                  "securityGroups": ["sg-0123456789abcdef0"]}}
+    finally:
+        _cfn_delete(cfn, stack_name)
+
+
+def test_cfn_agentcore_code_interpreter_custom():
+    cfn = _client("cloudformation")
+    ctl = _client("bedrock-agentcore-control")
+    stack_name = f"cfn-ci-{_uuid_mod.uuid4().hex[:8]}"
+    ci_name = f"ci_{_uuid_mod.uuid4().hex[:8]}"
+
+    def resource(description, tags):
+        return {"Type": "AWS::BedrockAgentCore::CodeInterpreterCustom", "Properties": {
+            "Name": ci_name, "Description": description,
+            "ExecutionRoleArn": _ROLE,
+            "NetworkConfiguration": {"NetworkMode": "SANDBOX"},
+            "Tags": tags}}
+
+    outputs = {
+        "Ref": {"Ref": "Ci"},
+        "Arn": {"Fn::GetAtt": ["Ci", "CodeInterpreterArn"]},
+        "Id": {"Fn::GetAtt": ["Ci", "CodeInterpreterId"]},
+        "Status": {"Fn::GetAtt": ["Ci", "Status"]},
+        "CreatedAt": {"Fn::GetAtt": ["Ci", "CreatedAt"]},
+        "LastUpdatedAt": {"Fn::GetAtt": ["Ci", "LastUpdatedAt"]},
+    }
+    stack, out = _cfn_stack(cfn, stack_name, {"Ci": resource("one", {"env": "a"})}, outputs)
+    try:
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        cid = out["Id"]
+        assert re.fullmatch(rf"{ci_name}-[a-zA-Z0-9]{{10}}", cid)
+        assert out["Ref"] == out["Arn"] == (
+            f"arn:aws:bedrock-agentcore:us-east-1:000000000000:code-interpreter-custom/{cid}")
+        assert out["Status"] == "READY"
+        assert out["CreatedAt"] and out["LastUpdatedAt"]
+        got = ctl.get_code_interpreter(codeInterpreterId=cid)
+        assert (got["name"], got["description"], got["executionRoleArn"]) == (ci_name, "one", _ROLE)
+        assert got["networkConfiguration"] == {"networkMode": "SANDBOX"}
+
+        # Tags update in place and keep the resource.
+        stack, out = _cfn_stack(cfn, stack_name, {"Ci": resource("one", {"env": "b"})},
+                                outputs, action="update")
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert out["Id"] == cid
+
+        # Description is replacement-only; AWS refuses it for a custom name.
+        stack, _ = _cfn_stack(cfn, stack_name, {"Ci": resource("two", {"env": "b"})},
+                              outputs, action="update")
+        assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE"
+        assert ctl.get_code_interpreter(codeInterpreterId=cid)["description"] == "one"
+    finally:
+        _cfn_delete(cfn, stack_name)
+    with pytest.raises(ClientError) as exc:
+        ctl.get_code_interpreter(codeInterpreterId=cid)
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+
+def test_cfn_agentcore_code_interpreter_vpc_and_certificates():
+    cfn = _client("cloudformation")
+    ctl = _client("bedrock-agentcore-control")
+    stack_name = f"cfn-civ-{_uuid_mod.uuid4().hex[:8]}"
+    secret = "arn:aws:secretsmanager:us-east-1:000000000000:secret:ca-bundle-AbCdEf"
+    resource = {"Type": "AWS::BedrockAgentCore::CodeInterpreterCustom", "Properties": {
+        "Name": f"civ_{_uuid_mod.uuid4().hex[:8]}",
+        "NetworkConfiguration": {"NetworkMode": "VPC", "VpcConfig": {
+            "Subnets": ["subnet-0123456789abcdef0"],
+            "SecurityGroups": ["sg-0123456789abcdef0"]}},
+        "Certificates": [{"CertificateLocation": {"SecretArn": secret}}]}}
+    stack, out = _cfn_stack(cfn, stack_name, {"Ci": resource},
+                            {"Id": {"Fn::GetAtt": ["Ci", "CodeInterpreterId"]}})
+    try:
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        got = ctl.get_code_interpreter(codeInterpreterId=out["Id"])
+        assert got["networkConfiguration"] == {"networkMode": "VPC", "vpcConfig": {
+            "subnets": ["subnet-0123456789abcdef0"],
+            "securityGroups": ["sg-0123456789abcdef0"]}}
+        assert got["certificates"] == [{"location": {"secretsManager": {"secretArn": secret}}}]
+    finally:
+        _cfn_delete(cfn, stack_name)
+
+
+def test_cfn_agentcore_tags_are_kept_on_the_records():
+    """Neither resource's tags can be read back through the API in this service
+    (no TagResource/ListTagsForResource), so check the records directly."""
+    from ministack.services.cloudformation import provisioners as prov
+    runtime_props = _runtime_resource(name="tagrt", Tags={"a": "1", "b": "2"})["Properties"]
+    ci_props = {"Name": "tagci", "NetworkConfiguration": {"NetworkMode": "SANDBOX"},
+                "Tags": {"a": "1"}}
+    agentcore.reset()
+    try:
+        arn, _ = prov._agentcore_runtime_create("Rt", runtime_props, "stack")
+        rid = arn.rsplit("/", 1)[1]
+        assert agentcore._runtimes[rid]["_tags"] == {"a": "1", "b": "2"}
+        prov._agentcore_runtime_update(
+            arn, runtime_props, dict(runtime_props, Tags={"b": "3"}), "stack", "Rt")
+        assert agentcore._runtimes[rid]["_tags"] == {"b": "3"}
+
+        arn, _ = prov._agentcore_code_interpreter_create("Ci", ci_props, "stack")
+        cid = arn.rsplit("/", 1)[1]
+        assert agentcore._code_interpreters[cid]["_tags"] == {"a": "1"}
+        prov._agentcore_code_interpreter_update(
+            arn, ci_props, dict(ci_props, Tags={"c": "4"}), "stack", "Ci")
+        assert agentcore._code_interpreters[cid]["_tags"] == {"c": "4"}
+    finally:
+        agentcore.reset()
