@@ -2430,3 +2430,57 @@ def test_agentcore_identity_explicit_deny_beats_a_same_account_resource_allow(ia
             except ClientError:
                 pass
         ctl.delete_agent_runtime(agentRuntimeId=runtime_id)
+
+
+@pytest.mark.skipif(
+    not _AUTH_ENABLED,
+    reason="authorization requires a MiniStack server with AUTH=true",
+)
+@pytest.mark.parametrize("suffix", sorted(_DIFF_ACTIONS))
+def test_agentcore_deny_check_uses_the_endpoint_the_handler_resolves(iam_user, suffix):
+    """A form-encoded body that names a qualifier does not move the endpoint the Deny is checked on: the
+    handler reads the qualifier from the query string only, so DEFAULT is the endpoint in use."""
+    import http.client
+    from urllib.parse import quote, urlsplit
+
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+    from conftest import second_access_key
+
+    ctl = _client("bedrock-agentcore-control")
+    created = _create(ctl, f"deny_q_{_uuid_mod.uuid4().hex[:8]}", _CODE_ARTIFACT)
+    runtime_arn, runtime_id = created["agentRuntimeArn"], created["agentRuntimeId"]
+    default_arn = f"{runtime_arn}/runtime-endpoint/DEFAULT"
+    prod_arn = ctl.create_agent_runtime_endpoint(agentRuntimeId=runtime_id, name="prod")["agentRuntimeEndpointArn"]
+    user = iam_user(policy={"Version": "2012-10-17", "Statement": [
+        {"Effect": "Deny", "Action": "bedrock-agentcore:*", "Resource": default_arn}]})
+    host = urlsplit(ENDPOINT)
+    try:
+        for resource_arn in (runtime_arn, default_arn, prod_arn):
+            ctl.put_resource_policy(resourceArn=resource_arn, policy=json.dumps({
+                "Version": "2012-10-17",
+                "Statement": [{"Effect": "Allow", "Principal": {"AWS": user.arn},
+                               "Action": "bedrock-agentcore:*", "Resource": resource_arn}]}))
+        with second_access_key(user) as (key, secret):
+            path = f"/runtimes/{quote(runtime_arn, safe='')}/{suffix}"
+            body = b"qualifier=prod"
+            request = AWSRequest(method="POST", url=f"{ENDPOINT}{path}", data=body, headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id": _SESSION_A})
+            SigV4Auth(Credentials(key, secret), "bedrock-agentcore", "us-east-1").add_auth(request)
+            conn = http.client.HTTPConnection(host.hostname, host.port, timeout=10)
+            try:
+                conn.request("POST", path, body, dict(request.headers))
+                response = conn.getresponse()
+                status, text = response.status, response.read().decode()
+            finally:
+                conn.close()
+        assert status == 403 and "AccessDenied" in text, (status, text)
+    finally:
+        for resource_arn in (runtime_arn, default_arn, prod_arn):
+            try:
+                ctl.delete_resource_policy(resourceArn=resource_arn)
+            except ClientError:
+                pass
+        ctl.delete_agent_runtime(agentRuntimeId=runtime_id)
