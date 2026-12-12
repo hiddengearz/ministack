@@ -5461,3 +5461,11 @@ def test_apigw_http_proxy_to_rest_api_invoke_url_reaches_that_api(apigw, apigw_v
     finally:
         apigw.delete_api(ApiId=api_id)
         apigw_v1.delete_rest_api(restApiId=rest_id)
+
+
+@pytest.mark.parametrize("custom_id", ["abc\n6.6.6.6 evil", "abc def", "abc.example.com", "-abc", "a" * 64])
+def test_apigw_ms_custom_id_must_be_one_hostname_label(apigw, custom_id):
+    """The pinned id becomes the first label of the API's invoke hostname, so it must be one DNS label."""
+    with pytest.raises(ClientError) as exc_info:
+        apigw.create_api(Name="v2-bad-custom-id", ProtocolType="HTTP", Tags={"ms-custom-id": custom_id})
+    assert exc_info.value.response["Error"]["Code"] == "BadRequestException"

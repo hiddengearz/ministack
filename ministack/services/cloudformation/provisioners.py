@@ -73,6 +73,7 @@ import ministack.services.sqs as _sqs
 import ministack.services.ssm as _ssm
 import ministack.services.stepfunctions as _sfn
 import ministack.services.waf as _waf
+from ministack.core import emulated_hosts
 from ministack.core.responses import get_account_id, get_region, new_uuid, now_iso
 
 from .helpers import _sdk_error
@@ -11792,6 +11793,8 @@ def _apigw_v2_api_create(logical_id, props, stack_name):
     _apigw_v2._integrations[api_id] = {}
     _apigw_v2._stages[api_id] = {}
     _apigw_v2._deployments[api_id] = {}
+    # As CreateApi does: a container MiniStack started resolves the new API's invoke hostname to it.
+    emulated_hosts.refresh()
     return api_id, {"ApiId": api_id, "ApiEndpoint": api["apiEndpoint"]}
 
 
