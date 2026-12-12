@@ -807,13 +807,19 @@ def agentcore_runtime_call(path: str) -> tuple[str, str] | None:
     return (f"bedrock-agentcore:{_AGENTCORE_RUNTIME_ACTIONS[route[0]]}", route[1]) if route else None
 
 
-def agentcore_endpoint_arn(path: str, query_params: dict) -> str | None:
-    """The runtime-endpoint ARN these runtime calls also authorize: the qualifier, else DEFAULT."""
+def agentcore_qualifier(query_params: dict) -> str | None:
+    """The qualifier of a runtime call: from the query string only, as the handler reads it."""
+    return _query_param(query_params or {}, "qualifier") or None
+
+
+def agentcore_runtime_arns(path: str, query_params: dict) -> tuple[str, str] | None:
+    """(runtime ARN, runtime-endpoint ARN) these runtime calls authorize: the endpoint is the qualifier, else DEFAULT.
+
+    The gate, the resource-policy fallback and the handler all resolve them from the same path and query string."""
     call = agentcore_runtime_call(path)
     if not call:
         return None
-    runtime_arn = call[1]
-    return f"{runtime_arn}/runtime-endpoint/{_query_param(query_params, 'qualifier') or 'DEFAULT'}"
+    return call[1], f"{call[1]}/runtime-endpoint/{agentcore_qualifier(query_params) or 'DEFAULT'}"
 
 
 def extract_iam_action(service: str, method: str, path: str,

@@ -53,7 +53,7 @@ import urllib.request
 from urllib.parse import unquote
 
 from ministack.core import container_reaper
-from ministack.core.iam_actions import agentcore_runtime_route
+from ministack.core.iam_actions import agentcore_qualifier, agentcore_runtime_route
 from ministack.core.responses import (
     AccountRegionScopedDict,
     StreamingResponse,
@@ -1907,9 +1907,7 @@ def resource_policy_allows_without_identity(path, query_params):
     runtime_decision = _resource_policy_decision(runtime_arn, account_id, region, action)
     if runtime_decision is None or runtime_decision.decision != "Allow":
         return False
-    qualifier = query_params.get("qualifier") if query_params else None
-    if isinstance(qualifier, list):
-        qualifier = qualifier[0] if qualifier else None
+    qualifier = agentcore_qualifier(query_params)
     endpoint = _endpoint_for_qualifier(runtime, account_id, region, qualifier)
     if endpoint is None:
         return True
@@ -1924,7 +1922,7 @@ def _invoke_agent_runtime(runtime_arn, headers, body, query_params=None):
     if runtime is None:
         return _not_found(f"Agent runtime {runtime_arn} not found")
 
-    qualifier = _agentcore_query_value(query_params, "qualifier")
+    qualifier = agentcore_qualifier(query_params)
     endpoint = _endpoint_for_qualifier(runtime, owner_account, owner_region, qualifier)
     if qualifier and endpoint is None:
         return _not_found(f"Agent runtime endpoint {qualifier} not found")
@@ -2251,7 +2249,7 @@ def _runtime_for_session_call(runtime_arn, query_params):
     runtime, owner_account, owner_region = _find_runtime(runtime_arn)
     if runtime is None:
         return None, None, None, _not_found(f"Agent runtime {runtime_arn} not found")
-    qualifier = _agentcore_query_value(query_params, "qualifier")
+    qualifier = agentcore_qualifier(query_params)
     endpoint = _endpoint_for_qualifier(runtime, owner_account, owner_region, qualifier)
     if qualifier and endpoint is None:
         return None, None, None, _not_found(f"Agent runtime endpoint {qualifier} not found")
@@ -2268,7 +2266,7 @@ def _deny_unless_authorized(runtime, owner_account, owner_region, runtime_arn, a
     from ministack.app import AUTH
     from ministack.core.iam_evaluator import caller_arn, pin_request_caller
     pin_request_caller(headers, query_params or {})
-    qualifier = _agentcore_query_value(query_params, "qualifier")
+    qualifier = agentcore_qualifier(query_params)
     if AUTH and not _resource_policy_allows_invocation(
         runtime, owner_account, owner_region, qualifier, headers, query_params, action=action
     ):
