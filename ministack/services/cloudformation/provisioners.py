@@ -11166,6 +11166,12 @@ def _cw_metric_data_queries(queries):
     return out
 
 
+def _cw_alarm_handler_error(message):
+    """The status reason AWS's AWS::CloudWatch::Alarm handler gives for a request CloudWatch refuses."""
+    return ValueError(f'Resource handler returned message: "{_sdk_error(message, "CloudWatch", 400)}" '
+                      f"(RequestToken: {new_uuid()}, HandlerErrorCode: GeneralServiceException)")
+
+
 def _cw_metric_alarm_record(name, props):
     """The PutMetricAlarm-shaped record for a template's alarm properties.
     An existing alarm of that name keeps its state: CloudFormation leaves
@@ -11173,11 +11179,15 @@ def _cw_metric_alarm_record(name, props):
     metrics = _cw_metric_data_queries(props.get("Metrics"))
     metric_name = props.get("MetricName")
     namespace = props.get("Namespace")
+    if metrics and metric_name:
+        raise _cw_alarm_handler_error("MetricName should not be set if list of Metrics is set.")
     if not metrics and (not metric_name or not namespace):
         raise ValueError("MetricName and Namespace are required for AWS::CloudWatch::Alarm")
     comparison = props.get("ComparisonOperator")
     if not comparison:
-        raise ValueError("ComparisonOperator is required for AWS::CloudWatch::Alarm")
+        raise _cw_alarm_handler_error(
+            "ComparisonOperator must be one of GreaterThanOrEqualToThreshold, GreaterThanThreshold, "
+            "LessThanThreshold, LessThanOrEqualToThreshold")
     if props.get("Threshold") is None and not (metrics and props.get("ThresholdMetricId")):
         raise ValueError("Threshold is required for AWS::CloudWatch::Alarm")
 
