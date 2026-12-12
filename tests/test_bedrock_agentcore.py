@@ -1609,6 +1609,30 @@ def test_cfn_agentcore_runtime_create_update_delete():
     assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
 
 
+def test_cfn_agentcore_runtime_network_configuration_is_optional():
+    """NetworkConfiguration is "Required: No" for the Runtime resource, and the API's required members are
+    only the name, artifact and role."""
+    cfn = _client("cloudformation")
+    ctl = _client("bedrock-agentcore-control")
+    stack_name = f"cfn-rtn-{_uuid_mod.uuid4().hex[:8]}"
+    name = f"rt_{_uuid_mod.uuid4().hex[:8]}"
+    minimal = _runtime_resource(name=name)
+    minimal["Properties"].pop("NetworkConfiguration")
+    stack, out = _cfn_stack(cfn, stack_name, {"Rt": minimal}, _RUNTIME_OUTPUTS)
+    try:
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        rid = out["Id"]
+        assert "networkConfiguration" not in ctl.get_agent_runtime(agentRuntimeId=rid)
+        updated = _runtime_resource(name=name, Description="second")
+        updated["Properties"].pop("NetworkConfiguration")
+        stack, out = _cfn_stack(cfn, stack_name, {"Rt": updated}, _RUNTIME_OUTPUTS, action="update")
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        got = ctl.get_agent_runtime(agentRuntimeId=rid)
+        assert got["agentRuntimeVersion"] == "2" and got["description"] == "second"
+    finally:
+        _cfn_delete(cfn, stack_name)
+
+
 def test_cfn_agentcore_runtime_vpc_network_and_code_artifact():
     cfn = _client("cloudformation")
     ctl = _client("bedrock-agentcore-control")
