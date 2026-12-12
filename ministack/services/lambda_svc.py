@@ -4821,39 +4821,7 @@ async function load() {
   }
   throw new Error("ministack context shim: handler not found: " + REAL);
 }
-// The runtime reads a response-streaming handler's mark (awslambda.streamifyResponse) off the
-// exported handler when it loads it, and only then hands the handler a response stream. So the
-// shim loads the user's handler now where Node can do so synchronously (CommonJS, and ES modules
-// without top-level await on Node.js 20.19+ and 22.12+), and exports a streaming handler for a
-// streaming one. Anything else is still loaded on first invoke, as before.
-const STREAMING = Symbol.for("aws.lambda.runtime.handler.streaming");
-const HIGH_WATER_MARK = Symbol.for("aws.lambda.runtime.handler.streaming.highWaterMark");
-function loadNow() {
-  const base = path.join(TASK_ROOT, modPart);
-  for (const ext of [".mjs", ".js", ".cjs"]) {
-    const p = base + ext;
-    if (fs.existsSync(p)) {
-      try {
-        const m = require(p);
-        return m[fnName] || (m.default && m.default[fnName]) || null;
-      } catch (e) {
-        return null;
-      }
-    }
-  }
-  return null;
-}
-const eager = loadNow();
-if (eager) cached = eager;
-if (eager && eager[STREAMING]) {
-  const streaming = (event, responseStream, context) => {
-    if (ARN) { try { context.invokedFunctionArn = ARN; } catch (e) {} }
-    return eager(event, responseStream, context);
-  };
-  streaming[STREAMING] = eager[STREAMING];
-  if (eager[HIGH_WATER_MARK] !== undefined) streaming[HIGH_WATER_MARK] = eager[HIGH_WATER_MARK];
-  exports.handler = streaming;
-} else exports.handler = async (event, context) => {
+exports.handler = async (event, context) => {
   if (ARN) { try { context.invokedFunctionArn = ARN; } catch (e) {} }
   const fn = await load();
   // The runtime refuses this itself, but the shim's own signature hides the handler's.
@@ -4872,6 +4840,32 @@ if (eager && eager[STREAMING]) {
   }
   return fn(event, context);
 };
+// The runtime reads a response-streaming handler's mark (awslambda.streamifyResponse) off the
+// handler it loads, and only then hands it a response stream. The user's handler may only load
+// asynchronously (an ES module, where the Node.js 22 runtime turns require(esm) off), so the ES
+// module entry (_msctx_shim.mjs) awaits this before it exports: a streaming handler that
+// carries the same mark for a streaming one, the handler above for anything else, including a
+// handler that fails to load, which then fails on invoke as before.
+const STREAMING = Symbol.for("aws.lambda.runtime.handler.streaming");
+const HIGH_WATER_MARK = Symbol.for("aws.lambda.runtime.handler.streaming.highWaterMark");
+exports.exported = load().then((fn) => {
+  if (!fn[STREAMING]) return exports.handler;
+  const streaming = (event, responseStream, context) => {
+    if (ARN) { try { context.invokedFunctionArn = ARN; } catch (e) {} }
+    return fn(event, responseStream, context);
+  };
+  streaming[STREAMING] = fn[STREAMING];
+  if (fn[HIGH_WATER_MARK] !== undefined) streaming[HIGH_WATER_MARK] = fn[HIGH_WATER_MARK];
+  return streaming;
+}, () => exports.handler);
+'''
+
+# The Node.js shim's entry: the runtime tries .mjs before .cjs, and an ES module may await, so
+# the handler the runtime reads is the one the CommonJS shim settles on once the user's has loaded.
+_JS_CTX_ARN_SHIM_ENTRY = '''\
+// MiniStack shim entry: export the handler the CommonJS shim settles on once the user's has loaded.
+import { createRequire } from "node:module";
+export const handler = await createRequire(import.meta.url)("./_msctx_shim.cjs").exported;
 '''
 
 
@@ -4885,17 +4879,26 @@ def _write_context_arn_shim(code_dir: str, runtime: str, handler: str) -> str | 
     if handler.rpartition(".")[0].replace("/", ".") == "_msctx_shim":
         return None
     if runtime.startswith("python"):
-        name, shim_handler, source = "_msctx_shim.py", "_msctx_shim.handler", _PY_CTX_ARN_SHIM
+        files = [("_msctx_shim.py", _PY_CTX_ARN_SHIM)]
     elif runtime.startswith("nodejs"):
         # .cjs: Node loads it as CommonJS even when the package's package.json
-        # says "type": "module", where a .js shim would fail on `require`.
-        name, shim_handler, source = "_msctx_shim.cjs", "_msctx_shim.handler", _JS_CTX_ARN_SHIM
-        # The runtime tries .js and .mjs before .cjs, so a user's module of
-        # either name would be loaded in place of the shim.
-        if any(os.path.exists(os.path.join(code_dir, "_msctx_shim" + ext)) for ext in (".js", ".mjs")):
+        # says "type": "module", where a .js shim would fail on `require`. The
+        # runtime loads the .mjs entry, which it tries before .cjs.
+        files = [("_msctx_shim.cjs", _JS_CTX_ARN_SHIM), ("_msctx_shim.mjs", _JS_CTX_ARN_SHIM_ENTRY)]
+        # The runtime tries .js before .mjs, so a user's module of that name
+        # would be loaded in place of the shim.
+        if os.path.exists(os.path.join(code_dir, "_msctx_shim.js")):
             return None
     else:
         return None
+    for name, source in files:
+        if not _write_shim_file(code_dir, name, source):
+            return None
+    return "_msctx_shim.handler"
+
+
+def _write_shim_file(code_dir: str, name: str, source: str) -> bool:
+    """Write one shim file into the code dir; False when a same-named file is not ours or cannot be written."""
     shim_path = os.path.join(code_dir, name)
     if os.path.exists(shim_path):
         # On a shared cached code dir an earlier cold start of the same code
@@ -4903,11 +4906,9 @@ def _write_context_arn_shim(code_dir: str, runtime: str, handler: str) -> str | 
         # file that came from the user's own zip is left alone.
         try:
             with open(shim_path) as f:
-                if f.read() == source:
-                    return shim_handler
+                return f.read() == source
         except OSError:
-            pass
-        return None
+            return False
     try:
         # Another container of the same code may already hold the dir as a
         # read-only mount; a rename lands the file whole rather than truncated.
@@ -4918,8 +4919,8 @@ def _write_context_arn_shim(code_dir: str, runtime: str, handler: str) -> str | 
     except OSError as exc:
         logger.warning("Lambda context-ARN shim not written (%s); "
                        "container will report the RIE default ARN", exc)
-        return None
-    return shim_handler
+        return False
+    return True
 
 
 _S3_VHOST_BUCKET_RE = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")

@@ -12763,7 +12763,8 @@ def test_lambda_streamify_response_invoke_returns_buffered_body(lam, executor):
 
 @pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
 def test_lambda_streamify_response_es_module_handler(lam, executor):
-    """An ES module handler (index.mjs, as bundlers emit for ESM output) streams too."""
+    """An ES module handler (index.mjs, as bundlers emit for ESM output) streams too, also on
+    Node.js 22, whose runtime turns require(esm) off."""
     code = (
         "export const handler = awslambda.streamifyResponse(async (event, responseStream) => {\n"
         "  responseStream.write('esm ');\n"
@@ -12772,7 +12773,7 @@ def test_lambda_streamify_response_es_module_handler(lam, executor):
     )
     fname = f"rs-esm-{_uuid_mod.uuid4().hex[:8]}"
     lam.create_function(
-        FunctionName=fname, Runtime="nodejs24.x", Role=_LAMBDA_ROLE, Handler="index.handler",
+        FunctionName=fname, Runtime="nodejs22.x", Role=_LAMBDA_ROLE, Handler="index.handler",
         Code={"ZipFile": _make_zip_js(code, "index.mjs")},
     )
     try:
@@ -14162,7 +14163,7 @@ def test_context_arn_shim_concurrent_cold_starts_all_get_the_shim(tmp_path):
     for t in threads:
         t.join()
     assert results == ["_msctx_shim.handler"] * 8
-    assert sorted(p.name for p in code_dir.iterdir()) == ["_msctx_shim.cjs"]
+    assert sorted(p.name for p in code_dir.iterdir()) == ["_msctx_shim.cjs", "_msctx_shim.mjs"]
 
 
 
@@ -14197,6 +14198,47 @@ def test_node_context_shim_runs_in_a_type_module_package(tmp_path):
         (code_dir / f"_msctx_shim{ext}").write_text("// user's own module")
         assert lsvc._write_context_arn_shim(str(code_dir), "nodejs24.x", "dist/index.handler") is None
         (code_dir / f"_msctx_shim{ext}").unlink()
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
+def test_node_context_shim_exports_a_streaming_es_module_handler_as_streaming(tmp_path):
+    """The runtime reads the streamifyResponse mark off the handler the shim exports. The Node.js 22
+    runtime starts Node with --no-experimental-require-module, so an ES module handler can only be
+    loaded asynchronously: the shim's .mjs entry awaits it before exporting, so the mark is there."""
+    import subprocess
+
+    code_dir = tmp_path / "task"
+    code_dir.mkdir()
+    (code_dir / "index.mjs").write_text(
+        "export const handler = awslambda.streamifyResponse(async (event, responseStream, context) => {\n"
+        "  responseStream.end(context.invokedFunctionArn);\n"
+        "});\n"
+    )
+    assert lsvc._write_context_arn_shim(str(code_dir), "nodejs22.x", "index.handler") == "_msctx_shim.handler"
+    arn = "arn:aws:lambda:us-east-1:000000000000:function:esm-stream"
+    env = {**os.environ, "LAMBDA_TASK_ROOT": str(code_dir), "_MS_REAL_HANDLER": "index.handler",
+           "_LAMBDA_FUNCTION_ARN": arn}
+    # As the runtime does: the awslambda global first, then the shim module (it tries .mjs before .cjs).
+    script = (
+        'const STREAMING = Symbol.for("aws.lambda.runtime.handler.streaming");\n'
+        'globalThis.awslambda = { streamifyResponse: (h) => { h[STREAMING] = "response"; return h; } };\n'
+        'const { Writable } = await import("node:stream");\n'
+        'const { pathToFileURL } = await import("node:url");\n'
+        "const m = await import(pathToFileURL(process.argv[1]).href);\n"
+        "const chunks = [];\n"
+        "const out = new Writable({ write(c, e, cb) { chunks.push(c); cb(); } });\n"
+        "await m.handler({}, out, {});\n"
+        "process.stdout.write(JSON.stringify({ streaming: m.handler[STREAMING] ?? null,"
+        " body: Buffer.concat(chunks).toString() }));\n"
+    )
+    # A Node.js without require(esm) has no flag to turn it off, and is in the same position.
+    no_require_esm = subprocess.run(["node", "--no-experimental-require-module", "-e", "0"],
+                                    capture_output=True, timeout=30).returncode == 0
+    proc = subprocess.run(["node", *(["--no-experimental-require-module"] if no_require_esm else []),
+                           "--input-type=module", "-e", script, str(code_dir / "_msctx_shim.mjs")],
+                          env=env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {"streaming": "response", "body": arn}
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
