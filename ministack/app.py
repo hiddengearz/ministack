@@ -3324,7 +3324,7 @@ async def _dispatch_service_request(
     if AUTH and not appsync_graphql:
         from ministack.core.iam_actions import (
             access_denied_response,
-            agentcore_endpoint_arn,
+            agentcore_runtime_arns,
             dynamodb_leading_keys,
             dynamodb_resource_arns,
             dynamodb_service_context,
@@ -3491,12 +3491,19 @@ async def _dispatch_service_request(
                     if denied:
                         resource_arn = extra_arn
                         break
+            # The endpoint is checked after an implicit deny on the runtime too: an explicit Deny on either
+            # always wins over the resource-policy fallback below. Its qualifier comes from the query string
+            # the handler reads, not routing_params.
+            if (service == "bedrock-agentcore" and method == "POST"
+                    and (not denied or (not isinstance(denied, AuthError) and denied.decision != "Deny"))):
+                arns = agentcore_runtime_arns(path, query_params)
+                if arns:
+                    endpoint_arn = arns[1]
+                    endpoint_denied = enforce(access_key, iam_action, service, region, resource_arn=endpoint_arn)
+                    if not denied or (endpoint_denied and endpoint_denied.decision == "Deny"):
+                        denied = endpoint_denied
             # PutEvents carries one entry per event, and entries may name
             # different buses: AWS authorizes each against its own bus.
-            if service == "bedrock-agentcore" and method == "POST" and not denied:
-                endpoint_arn = agentcore_endpoint_arn(path, routing_params)
-                if endpoint_arn:
-                    denied = enforce(access_key, iam_action, service, region, resource_arn=endpoint_arn)
             if service == "events" and not denied:
                 extra_checks = (eventbridge_entry_checks(body, region, get_account_id())[1:]
                                 if iam_action == "events:PutEvents"
@@ -3543,8 +3550,12 @@ async def _dispatch_service_request(
             if (
                 denied
                 and service == "bedrock-agentcore"
-                and iam_action == "bedrock-agentcore:InvokeAgentRuntime"
+                and iam_action in ("bedrock-agentcore:InvokeAgentRuntime",
+                                   "bedrock-agentcore:InvokeAgentRuntimeCommand",
+                                   "bedrock-agentcore:StopRuntimeSession")
                 and not isinstance(denied, AuthError)
+                # IAM policy evaluation: an explicit Deny always wins, so only silence can be filled in.
+                and denied.decision != "Deny"
             ):
                 from ministack.services import bedrock_agentcore
 

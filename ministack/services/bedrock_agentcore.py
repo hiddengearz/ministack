@@ -53,6 +53,7 @@ import urllib.request
 from urllib.parse import unquote
 
 from ministack.core import container_reaper
+from ministack.core.iam_actions import agentcore_qualifier, agentcore_runtime_route
 from ministack.core.responses import (
     AccountRegionScopedDict,
     StreamingResponse,
@@ -78,7 +79,7 @@ _code_interpreters = AccountRegionScopedDict()  # codeInterpreterId -> code inte
 _memories = AccountRegionScopedDict()    # memoryId -> memory record
 _memory_events = AccountRegionScopedDict()   # memoryId -> {actorId -> {sessionId -> session}}
 _memory_records = AccountRegionScopedDict()  # memoryId -> {memoryRecordId -> record}
-_containers = {}  # (account, region, runtime id, version) -> Docker container
+_containers = {}  # (account, region, runtime id, version, session id or "") -> Docker container
 _container_lock = threading.RLock()
 
 
@@ -1328,6 +1329,34 @@ def _version_summary(runtime, version):
 # Control plane — AgentRuntime
 # ---------------------------------------------------------------------------
 
+_LIFECYCLE_MIN_SECONDS = 60
+_LIFECYCLE_MAX_SECONDS = 28800                   # runtimes on microVMs
+_LIFECYCLE_MAX_SECONDS_INSTANCES = 1209600       # runtimes on a capacity provider (14 days)
+
+
+def _lifecycle_error(data):
+    """Validate lifecycleConfiguration as the model and the lifecycle-settings guide define it."""
+    lifecycle = data.get("lifecycleConfiguration")
+    if lifecycle is None:
+        return None
+    if not isinstance(lifecycle, dict):
+        return "lifecycleConfiguration must be an object"
+    maximum = (_LIFECYCLE_MAX_SECONDS_INSTANCES if data.get("capacityProviderConfiguration")
+               else _LIFECYCLE_MAX_SECONDS)
+    for field in ("idleRuntimeSessionTimeout", "maxLifetime"):
+        value = lifecycle.get(field)
+        if value is None:
+            continue
+        if (isinstance(value, bool) or not isinstance(value, int)
+                or not _LIFECYCLE_MIN_SECONDS <= value <= maximum):
+            return (f"lifecycleConfiguration.{field} must be an integer between "
+                    f"{_LIFECYCLE_MIN_SECONDS} and {maximum}")
+    idle, lifetime = lifecycle.get("idleRuntimeSessionTimeout"), lifecycle.get("maxLifetime")
+    if idle is not None and lifetime is not None and idle > lifetime:
+        return "lifecycleConfiguration.idleRuntimeSessionTimeout must be less than or equal to maxLifetime"
+    return None
+
+
 def _create_agent_runtime(body):
     data = _parse_body(body)
     name = data.get("agentRuntimeName")
@@ -1339,6 +1368,9 @@ def _create_agent_runtime(body):
     # Measured on AWS: required although the resource reference lists it as optional and the model omits it.
     if not data.get("networkConfiguration"):
         return _validation("NetworkConfiguration is required")
+    error = _lifecycle_error(data)
+    if error:
+        return _validation(error)
     if any(r.get("agentRuntimeName") == name for r in _runtimes.values()):
         return _conflict(f"Agent runtime with name {name} already exists")
 
@@ -1455,6 +1487,9 @@ def _update_agent_runtime(runtime_id, body):
     # Measured on AWS: required although the resource reference lists it as optional and the model omits it.
     if not data.get("networkConfiguration"):
         return _validation("NetworkConfiguration is required")
+    error = _lifecycle_error(data)
+    if error:
+        return _validation(error)
 
     versions = record.get("_versions")
     if not versions:
@@ -1816,11 +1851,11 @@ def _resource_policy_decision(resource_arn, account_id, region, action):
 
 
 def _resource_policy_allows_invocation(
-    runtime, account_id, region, qualifier, headers, query_params
+    runtime, account_id, region, qualifier, headers, query_params,
+    action="bedrock-agentcore:InvokeAgentRuntime",
 ):
     from ministack.core.iam_evaluator import resource_policy_allows
 
-    action = "bedrock-agentcore:InvokeAgentRuntime"
     runtime_arn = runtime["agentRuntimeArn"]
     principal = _principal_context(action, runtime_arn, region)
     same_account = principal.principal_account == account_id
@@ -1864,34 +1899,28 @@ def _resource_policy_allows_invocation(
 def resource_policy_allows_without_identity(path, query_params):
     """Return whether a same-account resource policy can replace an identity Allow."""
     from ministack.app import AUTH
+    from ministack.core.iam_actions import agentcore_runtime_call
     if not AUTH:
         return False
-    inner = path.strip("/")
-    if not (inner.startswith("runtimes/") and inner.endswith("/invocations")):
+    call = agentcore_runtime_call(path)
+    if call is None:
         return False
-    runtime_arn = unquote(inner[len("runtimes/"):-len("/invocations")])
+    action, runtime_arn = call
     runtime, account_id, region = _find_runtime(runtime_arn)
     if runtime is None:
         return False
-    principal = _principal_context(
-        "bedrock-agentcore:InvokeAgentRuntime", runtime_arn, region
-    )
+    principal = _principal_context(action, runtime_arn, region)
     if principal.principal_account != account_id:
         return False
-    runtime_decision = _resource_policy_decision(
-        runtime_arn, account_id, region, "bedrock-agentcore:InvokeAgentRuntime"
-    )
+    runtime_decision = _resource_policy_decision(runtime_arn, account_id, region, action)
     if runtime_decision is None or runtime_decision.decision != "Allow":
         return False
-    qualifier = query_params.get("qualifier") if query_params else None
-    if isinstance(qualifier, list):
-        qualifier = qualifier[0] if qualifier else None
+    qualifier = agentcore_qualifier(query_params)
     endpoint = _endpoint_for_qualifier(runtime, account_id, region, qualifier)
     if endpoint is None:
         return True
     endpoint_decision = _resource_policy_decision(
-        endpoint["agentRuntimeEndpointArn"], account_id, region,
-        "bedrock-agentcore:InvokeAgentRuntime",
+        endpoint["agentRuntimeEndpointArn"], account_id, region, action,
     )
     return endpoint_decision is not None and endpoint_decision.decision == "Allow"
 
@@ -1901,7 +1930,7 @@ def _invoke_agent_runtime(runtime_arn, headers, body, query_params=None):
     if runtime is None:
         return _not_found(f"Agent runtime {runtime_arn} not found")
 
-    qualifier = _agentcore_query_value(query_params, "qualifier")
+    qualifier = agentcore_qualifier(query_params)
     endpoint = _endpoint_for_qualifier(runtime, owner_account, owner_region, qualifier)
     if qualifier and endpoint is None:
         return _not_found(f"Agent runtime endpoint {qualifier} not found")
@@ -1929,13 +1958,13 @@ def _invoke_agent_runtime(runtime_arn, headers, body, query_params=None):
 
 def _invoke_agent_runtime_in_owner(runtime, headers, body):
 
-    session_id = (headers.get("x-amzn-bedrock-agentcore-runtime-session-id")
-                  or new_uuid())
+    requested_session = headers.get("x-amzn-bedrock-agentcore-runtime-session-id")
+    session_id = requested_session or new_uuid()
     content_type = headers.get("content-type", "application/json")
     artifact = runtime.get("agentRuntimeArtifact", {}).get("containerConfiguration", {})
     if artifact.get("containerUri") and _docker_client() is not None:
         try:
-            url = _container_invocations_url(runtime)
+            url = _container_invocations_url(runtime, requested_session)
         except (RuntimeError, ValueError) as error:
             logger.warning("AgentCore runtime container failed: %s", error)
             return error_response_json("RuntimeClientError", str(error), 424)
@@ -1992,8 +2021,38 @@ def _docker_client():
     return _docker
 
 
-def _container_key(runtime_id, version):
-    return get_account_id(), get_region(), runtime_id, str(version)
+def _container_key(runtime_id, version, session_id=""):
+    return get_account_id(), get_region(), runtime_id, str(version), session_id or ""
+
+
+# AWS defaults when a runtime sets no LifecycleConfiguration (botocore LifecycleConfiguration shape).
+_DEFAULT_IDLE_SESSION_TIMEOUT = 900
+_DEFAULT_MAX_SESSION_LIFETIME = 28800
+
+
+def _session_clock():
+    return time.monotonic()
+
+
+def _session_seconds(value, default):
+    """A lifecycle limit as seconds; anything that is not a positive integer falls back to the default."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else default
+
+
+def _reap_expired_sessions():
+    """End sessions idle past idleRuntimeSessionTimeout or older than maxLifetime. Runs on each AgentCore call."""
+    now = _session_clock()
+    for key, container in list(_containers.items()):
+        if not key[4]:
+            continue
+        try:
+            expired = (now - container._ministack_last_used > container._ministack_idle_timeout
+                       or now - container._ministack_started > container._ministack_max_lifetime)
+        except Exception:
+            logger.exception("Could not evaluate AgentCore session lifetime")
+            continue
+        if expired:
+            _remove_container(_containers.pop(key))
 
 
 def _remove_container(container):
@@ -2023,14 +2082,23 @@ def _stop_container(runtime_id):
             _remove_container(_containers.pop(key))
 
 
-def _container_invocations_url(runtime):
-    """Start the declared image once per runtime version, then use its port 8080."""
+def _container_invocations_url(runtime, session_id=None):
+    return _runtime_container(runtime, session_id)._ministack_invocations_url
+
+
+def _runtime_container(runtime, session_id=None):
+    """Start the declared image once per runtime version and session, then use its port 8080.
+
+    Each runtimeSessionId gets its own container, as AWS gives each session its own microVM; calls
+    without a session id share one container per version.
+    """
     artifact = runtime.get("agentRuntimeArtifact", {}).get("containerConfiguration", {})
     image = artifact.get("containerUri")
     if not isinstance(image, str) or not image:
         raise ValueError("Agent runtime has no containerConfiguration.containerUri")
-    key = _container_key(runtime["agentRuntimeId"], runtime["agentRuntimeVersion"])
+    key = _container_key(runtime["agentRuntimeId"], runtime["agentRuntimeVersion"], session_id)
     with _container_lock:
+        _reap_expired_sessions()
         container = _containers.get(key)
         if container is not None:
             try:
@@ -2049,7 +2117,8 @@ def _container_invocations_url(runtime):
                 "ministack.agentcore.runtime": runtime["agentRuntimeId"],
                 "ministack.agentcore.runtime-version": runtime["agentRuntimeVersion"],
                 "ministack.agentcore.account": key[0],
-                "ministack.agentcore.region": key[1]})
+                "ministack.agentcore.region": key[1],
+                **({"ministack.agentcore.session": key[4]} if key[4] else {})})
             try:
                 import docker
                 client = _docker_client() or docker.from_env(timeout=60)
@@ -2104,6 +2173,13 @@ def _container_invocations_url(runtime):
                             raise RuntimeError("Container did not become ready on port 8080")
                         time.sleep(0.1)
                 container._ministack_invocations_url = url
+                lifecycle = runtime.get("lifecycleConfiguration")
+                lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
+                max_lifetime = _session_seconds(lifecycle.get("maxLifetime"), _DEFAULT_MAX_SESSION_LIFETIME)
+                container._ministack_max_lifetime = max_lifetime
+                container._ministack_idle_timeout = _session_seconds(
+                    lifecycle.get("idleRuntimeSessionTimeout"), min(_DEFAULT_IDLE_SESSION_TIMEOUT, max_lifetime))
+                container._ministack_started = _session_clock()
                 _containers[key] = container
             except Exception as error:
                 if container is not None:
@@ -2111,7 +2187,8 @@ def _container_invocations_url(runtime):
                 elif client is not None:
                     _remove_orphan_containers(client, labels)
                 raise RuntimeError(f"Could not start runtime image {image}: {error}") from error
-        return container._ministack_invocations_url
+        container._ministack_last_used = _session_clock()
+        return container
 
 
 def _invoke_container(url, body, headers, content_type, session_id):
@@ -2157,6 +2234,187 @@ def _invoke_container(url, body, headers, content_type, session_id):
             response.close()
 
     return response.status, out_headers, StreamingResponse(_stream)
+
+
+_SESSION_ID_LENGTH = (33, 256)  # runtimeSessionId, botocore bedrock-agentcore service model
+_COMMAND_MAX_BYTES = 65536
+_COMMAND_DEFAULT_TIMEOUT = 300
+_COMMAND_TIMEOUT_RANGE = (1, 3600)
+
+
+def _session_id_error(headers):
+    session_id = headers.get("x-amzn-bedrock-agentcore-runtime-session-id")
+    low, high = _SESSION_ID_LENGTH
+    if not session_id or not low <= len(session_id) <= high:
+        return None, _validation(
+            f"Value at 'runtimeSessionId' failed to satisfy constraint: "
+            f"Member must have length between {low} and {high}")
+    return session_id, None
+
+
+def _runtime_for_session_call(runtime_arn, query_params):
+    """The runtime version a session call targets, or a 404 response."""
+    runtime, owner_account, owner_region = _find_runtime(runtime_arn)
+    if runtime is None:
+        return None, None, None, _not_found(f"Agent runtime {runtime_arn} not found")
+    qualifier = agentcore_qualifier(query_params)
+    endpoint = _endpoint_for_qualifier(runtime, owner_account, owner_region, qualifier)
+    if qualifier and endpoint is None:
+        return None, None, None, _not_found(f"Agent runtime endpoint {qualifier} not found")
+    version = (endpoint or {}).get("liveVersion") or runtime["agentRuntimeVersion"]
+    selected = _runtime_versions(runtime).get(str(version))
+    if selected is None:
+        return None, None, None, _not_found(
+            f"Agent runtime version {version} for runtime {runtime['agentRuntimeId']} not found")
+    return selected, owner_account, owner_region, None
+
+
+def _deny_unless_authorized(runtime, owner_account, owner_region, runtime_arn, action, headers, query_params):
+    """The cross-account and resource-policy gate InvokeAgentRuntime applies, for the session operations."""
+    from ministack.app import AUTH
+    from ministack.core.iam_evaluator import caller_arn, pin_request_caller
+    pin_request_caller(headers, query_params or {})
+    qualifier = agentcore_qualifier(query_params)
+    if AUTH and not _resource_policy_allows_invocation(
+        runtime, owner_account, owner_region, qualifier, headers, query_params, action=action
+    ):
+        return error_response_json(
+            "AccessDeniedException",
+            f"User: {caller_arn()} is not authorized to perform: {action} on resource: {runtime_arn}",
+            403,
+        )
+    return None
+
+
+def _invoke_agent_runtime_command(runtime_arn, headers, body, query_params=None):
+    """InvokeAgentRuntimeCommand: run a command in the session's container, streamed as an eventstream.
+
+    A real AWS recording shows no shell: the command is split on whitespace and exec'd, so `;`, `|` and `$VAR` reach
+    the program as plain arguments. Quote handling was not recorded, so there is none here."""
+    session_id, error = _session_id_error(headers)
+    if error:
+        return error
+    try:
+        request = json.loads(body) if body else {}
+    except (ValueError, TypeError):
+        request = None
+    if not isinstance(request, dict):
+        return _validation("Request body must be a JSON object")
+    command = request.get("command")
+    if not isinstance(command, str) or not 1 <= len(command.encode("utf-8")) <= _COMMAND_MAX_BYTES:
+        return _validation(f"Value at 'command' failed to satisfy constraint: "
+                           f"Member must have length between 1 and {_COMMAND_MAX_BYTES}")
+    timeout = request.get("timeout", _COMMAND_DEFAULT_TIMEOUT)
+    low, high = _COMMAND_TIMEOUT_RANGE
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or not low <= timeout <= high:
+        return _validation(f"Value at 'timeout' failed to satisfy constraint: "
+                           f"Member must be between {low} and {high}")
+
+    argv = command.split()
+    if not argv:
+        return _validation("Value at 'command' failed to satisfy constraint: Member must contain a command")
+
+    runtime, owner_account, owner_region, error = _runtime_for_session_call(runtime_arn, query_params)
+    if error:
+        return error
+    denied = _deny_unless_authorized(runtime, owner_account, owner_region, runtime_arn,
+                                     "bedrock-agentcore:InvokeAgentRuntimeCommand", headers, query_params)
+    if denied:
+        return denied
+    artifact = runtime.get("agentRuntimeArtifact", {}).get("containerConfiguration", {})
+    if not artifact.get("containerUri") or _docker_client() is None:
+        return error_response_json(
+            "RuntimeClientError", "Commands run in the runtime's container, which needs Docker access", 424)
+
+    with request_scope(owner_account, owner_region):
+        try:
+            container = _runtime_container(runtime, session_id)
+            token = new_uuid()
+            api = _docker_client().api
+            exec_id = api.exec_create(
+                container.id, argv,
+                environment={_EXEC_TOKEN_VAR: token}, stdout=True, stderr=True)["Id"]
+            output = iter(api.exec_start(exec_id, stream=True, demux=True))
+        except Exception as error:
+            logger.warning("AgentCore command could not start: %s", error)
+            return error_response_json("RuntimeClientError", f"Could not run the command: {error}", 424)
+
+    out_headers = {
+        "Content-Type": "application/vnd.amazon.eventstream",
+        "x-amzn-bedrock-agentcore-runtime-session-id": session_id,
+    }
+    out_headers.update({name: headers[name] for name in _WORKER_RESPONSE_HEADERS if name in headers})
+    return 200, out_headers, StreamingResponse(
+        _command_stream(api, exec_id, output, token, container.id, timeout))
+
+
+_EXEC_TOKEN_VAR = "MINISTACK_EXEC_ID"
+# Every process of the command inherits the token, so the kill reaches children too.
+_KILL_BY_TOKEN = ('for p in /proc/[0-9]*; do grep -qaF "%s=%%s" $p/environ 2>/dev/null '
+                  '&& kill -9 ${p#/proc/}; done') % _EXEC_TOKEN_VAR
+
+
+def _command_stream(api, exec_id, output, token, container_id, timeout):
+    from ministack.services.bedrock_agent_runtime import _es_event
+
+    async def _stream(send, receive):
+        async def emit(event):
+            await send({"type": "http.response.body", "body": _es_event("chunk", event), "more_body": True})
+
+        status = "COMPLETED"
+        deadline = time.monotonic() + timeout
+        try:
+            await emit({"contentStart": {}})
+            while True:
+                try:
+                    item = await asyncio.wait_for(
+                        asyncio.to_thread(next, output, None), max(deadline - time.monotonic(), 0))
+                except asyncio.TimeoutError:
+                    status = "TIMED_OUT"
+                    kill = api.exec_create(
+                        container_id, ["/bin/sh", "-c", _KILL_BY_TOKEN % token])
+                    await asyncio.to_thread(api.exec_start, kill["Id"])
+                    break
+                if item is None:
+                    break
+                stdout, stderr = item
+                if stdout:
+                    await emit({"contentDelta": {"stdout": stdout.decode("utf-8", "replace")}})
+                if stderr:
+                    await emit({"contentDelta": {"stderr": stderr.decode("utf-8", "replace")}})
+            if status == "TIMED_OUT":
+                exit_code = -1  # recorded on AWS
+            else:
+                exit_code = (await asyncio.to_thread(api.exec_inspect, exec_id)).get("ExitCode")
+            await emit({"contentStop": {"exitCode": exit_code, "status": status}})
+        except Exception:
+            logger.exception("AgentCore command stream failed")
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    return _stream
+
+
+def _stop_runtime_session(runtime_arn, headers, body, query_params=None):
+    """StopRuntimeSession: end the session's container and discard its filesystem."""
+    session_id, error = _session_id_error(headers)
+    if error:
+        return error
+    runtime, owner_account, owner_region, error = _runtime_for_session_call(runtime_arn, query_params)
+    if error:
+        return error
+    denied = _deny_unless_authorized(runtime, owner_account, owner_region, runtime_arn,
+                                     "bedrock-agentcore:StopRuntimeSession", headers, query_params)
+    if denied:
+        return denied
+    with request_scope(owner_account, owner_region), _container_lock:
+        prefix = _container_key(runtime["agentRuntimeId"], "")[:3]
+        keys = [key for key in _containers if key[:3] == prefix and key[4] == session_id]
+        if not keys:
+            return _not_found(f"Runtime session {session_id} not found")
+        for key in keys:
+            _remove_container(_containers.pop(key))
+    return 200, {"Content-Type": "application/json",
+                 "x-amzn-bedrock-agentcore-runtime-session-id": session_id}, b""
 
 
 # ---------------------------------------------------------------------------
@@ -2208,15 +2466,13 @@ async def handle_request(method, path, headers, body, query_params):
             "InvalidAction", f"Unsupported AgentCore request: {method} {path}", 400
         )
 
-    # InvokeAgentRuntime: POST /runtimes/{agentRuntimeArn}/invocations. The ARN
-    # is a single path label but carries literal '/' and ':' (agent/{uuid}:{ver}),
-    # so match the suffix before splitting on '/'.
-    if (method == "POST" and inner.startswith("runtimes/")
-            and inner.endswith("/invocations")):
-        arn = inner[len("runtimes/"):-len("/invocations")]
-        return await asyncio.to_thread(
-            _invoke_agent_runtime, unquote(arn), headers, body, query_params
-        )
+    # InvokeAgentRuntime, InvokeAgentRuntimeCommand and StopRuntimeSession: POST /runtimes/{agentRuntimeArn}/
+    # {invocations|commands|stopruntimesession}. The ARN is one path label that carries literal '/' and ':', so
+    # the IAM gate's parser splits it off by the suffix before anything splits on '/'.
+    if method == "POST" and (route := agentcore_runtime_route(path)):
+        operation = {"invocations": _invoke_agent_runtime, "commands": _invoke_agent_runtime_command,
+                     "stopruntimesession": _stop_runtime_session}[route[0]]
+        return await asyncio.to_thread(operation, route[1], headers, body, query_params)
 
     parts = [p for p in inner.split("/") if p]
     # All remaining AgentCore paths are rooted at /runtimes.
@@ -2240,10 +2496,6 @@ async def handle_request(method, path, headers, body, query_params):
             return _delete_agent_runtime(runtime_id)
     elif n == 3:
         seg = parts[2]
-        if seg == "invocations" and method == "POST":
-            return await asyncio.to_thread(
-                _invoke_agent_runtime, unquote(parts[1]), headers, body, query_params
-            )
         runtime_id = unquote(parts[1])
         if seg == "versions" and method == "POST":
             return _list_agent_runtime_versions(runtime_id, query_params)
