@@ -12709,17 +12709,102 @@ def test_lambda_function_url_response_stream_without_prelude_defaults_to_200(lam
         lam.delete_function(FunctionName=fname)
 
 
-@pytest.mark.skipif(
-    os.environ.get("LAMBDA_EXECUTOR", "").lower() != "docker",
-    reason="requires LAMBDA_EXECUTOR=docker and Docker daemon",
-)
-def test_lambda_function_url_response_stream_consumes_prelude(lam):
-    """RESPONSE_STREAM status/headers come from the prelude, and it never reaches the body.
+_ON_DOCKER = os.environ.get("LAMBDA_EXECUTOR", "").lower() == "docker"
 
-    `awslambda.streamifyResponse` is provided by the Lambda runtime interface
-    client, so this end-to-end variant needs the Docker executor.
-    """
-    with _nodejs_lambda(lam, _FUNCTION_URL_STREAM_JS, prefix="fu-stream", runtime="nodejs22.x") as fname:
+# A response-streaming handler runs on both executors that run Node.js: the
+# local worker (lane without data_plane) and the Docker executor's real
+# runtime client (data_plane lane with LAMBDA_EXECUTOR=docker).
+_STREAM_EXECUTORS = [
+    pytest.param("local", marks=pytest.mark.skipif(_ON_DOCKER, reason="local executor variant")),
+    pytest.param("docker", marks=[
+        pytest.mark.data_plane,
+        pytest.mark.skipif(not _ON_DOCKER, reason="requires LAMBDA_EXECUTOR=docker and Docker daemon"),
+    ]),
+]
+
+_STREAM_CHUNKS_JS = """
+exports.handler = awslambda.streamifyResponse(async (event, responseStream, context) => {
+  responseStream.write("data: one\\n\\n");
+  await new Promise((r) => setTimeout(r, 50));
+  responseStream.write("data: two\\n\\n");
+  responseStream.end();
+});
+"""
+
+_STREAM_FAILS_MIDWAY_JS = """
+exports.handler = awslambda.streamifyResponse(async (event, responseStream, context) => {
+  responseStream.write("partial");
+  await new Promise((r) => setTimeout(r, 50));
+  throw new TypeError("boom mid-stream");
+});
+"""
+
+
+def _stream_events(resp):
+    """Split an InvokeWithResponseStream EventStream into (payload, InvokeComplete)."""
+    chunks, complete = [], None
+    for event in resp["EventStream"]:
+        if "PayloadChunk" in event:
+            chunks.append(event["PayloadChunk"]["Payload"])
+        elif "InvokeComplete" in event:
+            complete = event["InvokeComplete"]
+    return b"".join(chunks), chunks, complete
+
+
+@pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
+def test_lambda_streamify_response_invoke_returns_buffered_body(lam, executor):
+    """A plain Invoke of a streaming function returns what it wrote, buffered."""
+    with _nodejs_lambda(lam, _STREAM_CHUNKS_JS, prefix="rs-invoke", runtime="nodejs24.x") as fname:
+        resp = lam.invoke(FunctionName=fname, Payload=b"{}")
+        payload = resp["Payload"].read()
+        assert "FunctionError" not in resp, payload
+        assert payload == b"data: one\n\ndata: two\n\n"
+
+
+@pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
+def test_lambda_streamify_response_invoke_with_response_stream(lam, executor):
+    """InvokeWithResponseStream frames the written bytes as PayloadChunk events, then InvokeComplete."""
+    with _nodejs_lambda(lam, _STREAM_CHUNKS_JS, prefix="rs-iwrs", runtime="nodejs24.x") as fname:
+        resp = lam.invoke_with_response_stream(FunctionName=fname, Payload=b"{}")
+        assert resp["StatusCode"] == 200
+        payload, chunks, complete = _stream_events(resp)
+        assert chunks, "no PayloadChunk event"
+        assert payload == b"data: one\n\ndata: two\n\n"
+        assert complete is not None
+        assert "ErrorCode" not in complete and "ErrorDetails" not in complete
+
+
+@pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
+def test_lambda_streamify_response_error_mid_stream_rides_invoke_complete(lam, executor):
+    """A handler that throws after writing: the bytes already written still arrive, and the
+    error rides InvokeComplete's ErrorCode/ErrorDetails (the runtime's error trailers)."""
+    with _nodejs_lambda(lam, _STREAM_FAILS_MIDWAY_JS, prefix="rs-err", runtime="nodejs24.x") as fname:
+        resp = lam.invoke_with_response_stream(FunctionName=fname, Payload=b"{}")
+        assert resp["StatusCode"] == 200
+        payload, _chunks, complete = _stream_events(resp)
+        assert payload == b"partial"
+        assert complete is not None
+        assert complete["ErrorCode"] == "TypeError"
+        details = json.loads(complete["ErrorDetails"])
+        assert details["errorType"] == "TypeError"
+        assert details["errorMessage"] == "boom mid-stream"
+
+
+@pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
+def test_lambda_streamify_response_error_mid_stream_plain_invoke_is_unhandled(lam, executor):
+    """A plain Invoke reports the streaming handler's failure as an Unhandled function error."""
+    with _nodejs_lambda(lam, _STREAM_FAILS_MIDWAY_JS, prefix="rs-err-inv", runtime="nodejs24.x") as fname:
+        resp = lam.invoke(FunctionName=fname, Payload=b"{}")
+        assert resp.get("FunctionError") == "Unhandled"
+        payload = json.loads(resp["Payload"].read())
+        assert payload["errorType"] == "TypeError"
+        assert payload["errorMessage"] == "boom mid-stream"
+
+
+@pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
+def test_lambda_function_url_response_stream_consumes_prelude(lam, executor):
+    """RESPONSE_STREAM status/headers come from the HttpResponseStream.from prelude, and it never reaches the body."""
+    with _nodejs_lambda(lam, _FUNCTION_URL_STREAM_JS, prefix="fu-stream", runtime="nodejs24.x") as fname:
         created = lam.create_function_url_config(
             FunctionName=fname, AuthType="NONE", InvokeMode="RESPONSE_STREAM"
         )
@@ -12734,6 +12819,64 @@ def test_lambda_function_url_response_stream_consumes_prelude(lam):
             # The eight-NUL separator and the JSON prelude must be consumed.
             assert b"\x00" not in body
             assert b"statusCode" not in body
+        finally:
+            lam.delete_function_url_config(FunctionName=fname)
+
+
+@pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
+def test_lambda_function_url_response_stream_error_after_prelude_keeps_what_was_sent(lam, executor):
+    """A handler that fails after its first write has already sent the prelude's status and headers."""
+    code = """
+exports.handler = awslambda.streamifyResponse(async (event, responseStream, context) => {
+  const stream = awslambda.HttpResponseStream.from(responseStream, {
+    statusCode: 200, headers: { "content-type": "text/plain" },
+  });
+  stream.write("partial");
+  await new Promise((r) => setTimeout(r, 50));
+  throw new Error("boom mid-stream");
+});
+"""
+    with _nodejs_lambda(lam, code, prefix="fu-stream-err", runtime="nodejs24.x") as fname:
+        created = lam.create_function_url_config(
+            FunctionName=fname, AuthType="NONE", InvokeMode="RESPONSE_STREAM"
+        )
+        url_id = _function_url_id(created["FunctionUrl"])
+        try:
+            with _urlreq.urlopen(_function_url_request(url_id)) as resp:
+                assert resp.status == 200
+                assert resp.headers["content-type"] == "text/plain"
+                assert resp.read() == b"partial"
+        finally:
+            lam.delete_function_url_config(FunctionName=fname)
+
+
+@pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
+def test_lambda_function_url_response_stream_handler_gets_event_and_context(lam, executor):
+    """The handler's three arguments are the URL's event, the response stream, and the context."""
+    code = """
+exports.handler = awslambda.streamifyResponse(async (event, responseStream, context) => {
+  const stream = awslambda.HttpResponseStream.from(responseStream, {
+    statusCode: 200, headers: { "content-type": "application/json" },
+  });
+  stream.write(JSON.stringify({
+    path: event.rawPath,
+    hasOnce: typeof responseStream.once === "function",
+    requestId: typeof context.awsRequestId === "string" && context.awsRequestId.length > 0,
+  }));
+  stream.end();
+});
+"""
+    with _nodejs_lambda(lam, code, prefix="fu-stream-args", runtime="nodejs24.x") as fname:
+        created = lam.create_function_url_config(
+            FunctionName=fname, AuthType="NONE", InvokeMode="RESPONSE_STREAM"
+        )
+        url_id = _function_url_id(created["FunctionUrl"])
+        try:
+            with _urlreq.urlopen(_function_url_request(url_id, path="/v1/messages", method="POST",
+                                                       data=b"{}", headers={"Content-Type": "application/json"})) as resp:
+                assert resp.status == 200
+                payload = json.loads(resp.read())
+            assert payload == {"path": "/v1/messages", "hasOnce": True, "requestId": True}
         finally:
             lam.delete_function_url_config(FunctionName=fname)
 
