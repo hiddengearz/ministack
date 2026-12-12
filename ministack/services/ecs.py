@@ -1973,7 +1973,7 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
             # IP on the shared network, route via host.docker.internal.
             kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
     # The AWS names of the APIs and Function URLs MiniStack emulates resolve to it, not to AWS.
-    emulated_hosts.add_to(kwargs, _emulated_hosts_address(host_mode, ministack_net_ip))
+    emulated_hosts.add_to(kwargs, _emulated_hosts_address(host_mode, ministack_net_ip), task_arn.split(":")[4])
 
     # Only when the task definition asked for one. An absent runtimePlatform
     # means no preference was expressed, and the host default is then correct.
@@ -2013,7 +2013,7 @@ def _start_task_holder(task, td, docker_client, ecs_network, ministack_net_ip, t
     if not ministack_net_ip:
         kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
     # The task's containers share this container's hosts file.
-    emulated_hosts.add_to(kwargs, _emulated_hosts_address(False, ministack_net_ip))
+    emulated_hosts.add_to(kwargs, _emulated_hosts_address(False, ministack_net_ip), task_arn.split(":")[4])
     holder = docker_client.containers.run(_PAUSE_IMAGE, **kwargs)
     with resource_lock("ecs-task", task_arn):
         active = _task_is_active(task_arn, task)
@@ -2770,7 +2770,7 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             for key in ("network", "ports", "extra_hosts"):
                 run_kwargs.pop(key, None)
             run_kwargs["network_mode"] = f"container:{holder.id}"
-            hosts_mapped = None
+            hosts_mapped = []
 
         with resource_lock("ecs-task", task_arn):
             active = _task_is_active(task_arn, task)
@@ -2793,7 +2793,8 @@ def _start_task_worker(task, td, container_overrides, docker_client):
                 task, container, i, metadata_token, ecs_network):
             _cleanup_task_resources(task, docker_client, container)
             return
-        emulated_hosts.track(container, _emulated_hosts_address(host_mode, ministack_net_ip), hosts_mapped)
+        emulated_hosts.track(container, _emulated_hosts_address(host_mode, ministack_net_ip),
+                             task_arn.split(":")[4], hosts_mapped)
         _start_awslogs_forwarder(container, effective_cdef, task_id)
 
     if not _mark_task_running(task_arn, task):

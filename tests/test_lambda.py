@@ -17302,6 +17302,8 @@ def test_lambda_docker_resolves_api_invoke_hostname_to_ministack(lam, apigw_v1):
             "from urllib.parse import urlsplit\n"
             "def handler(event, context):\n"
             "    ep = urlsplit(os.environ['AWS_ENDPOINT_URL'])\n"
+            "    if event['host'] not in open('/etc/hosts').read().split():\n"
+            "        return {'listed': False}  # no public DNS lookup of an AWS name\n"
             "    out = {'addr': socket.gethostbyname(event['host']), 'gateway': socket.gethostbyname(ep.hostname)}\n"
             "    if out['addr'] != out['gateway']:\n"
             "        return out  # never dial a name that did not resolve to MiniStack\n"
@@ -17319,9 +17321,15 @@ def test_lambda_docker_resolves_api_invoke_hostname_to_ministack(lam, apigw_v1):
         assert payload["addr"] == payload["gateway"]
         assert json.loads(payload["body"]) == {"api": "before"}
 
-        # The warm container learns an API created after it started.
+        # The warm container learns an API created after it started (written by a background worker).
         after = _mock_rest_api(apigw_v1, '{"api": "after"}')
-        resp, payload = _invoke_lambda_payload(lam, fname, {"host": f"{after}.execute-api.us-east-1.amazonaws.com"})
+        deadline = time.time() + 10
+        while True:
+            resp, payload = _invoke_lambda_payload(
+                lam, fname, {"host": f"{after}.execute-api.us-east-1.amazonaws.com"})
+            if "addr" in payload or time.time() > deadline:
+                break
+            time.sleep(0.2)
         assert not resp.get("FunctionError"), payload
         assert payload["addr"] == payload["gateway"]
         assert json.loads(payload["body"]) == {"api": "after"}

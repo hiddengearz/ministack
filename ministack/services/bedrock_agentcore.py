@@ -1943,7 +1943,7 @@ def _container_invocations_url(runtime):
                 scheme = "https" if tls.use_ssl_enabled() else "http"
                 environment["AWS_ENDPOINT_URL"] = f"{scheme}://{address or 'host.docker.internal'}:{port}"
                 hosts_address = address or emulated_hosts.HOST_GATEWAY
-                hosts_mapped = emulated_hosts.add_to(run_kwargs, hosts_address)
+                hosts_mapped = emulated_hosts.add_to(run_kwargs, hosts_address, key[0])
                 # Under USE_SSL the container trusts the gateway's certificate, as a Lambda container does.
                 trust_copies = []
                 lambda_svc._wire_cognito_issuer_host(run_kwargs, environment, [], copies=trust_copies)
@@ -1985,7 +1985,7 @@ def _container_invocations_url(runtime):
                         time.sleep(0.1)
                 container._ministack_invocations_url = url
                 _containers[key] = container
-                emulated_hosts.track(container, hosts_address, hosts_mapped)
+                emulated_hosts.track(container, hosts_address, key[0], hosts_mapped)
             except Exception as error:
                 if container is not None:
                     _remove_container(container)

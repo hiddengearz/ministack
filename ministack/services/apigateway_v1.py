@@ -120,6 +120,8 @@ from ministack.core.responses import (
     request_scope,
 )
 from ministack.services.apigateway import (
+    _CUSTOM_API_ID_MESSAGE,
+    _CUSTOM_API_ID_RE,
     _b64url_decode,
     _fetch_jwks,
     _resolve_jwks_url,
@@ -3793,6 +3795,8 @@ def _resolve_custom_rest_api_id(tags: dict) -> tuple[str | None, tuple | None]:
     custom = tags.get("ms-custom-id")
     if not custom:
         return None, None
+    if not _CUSTOM_API_ID_RE.fullmatch(str(custom)):
+        return None, _v1_error("BadRequestException", _CUSTOM_API_ID_MESSAGE, 400)
     # Execute-api hosts identify REST APIs by id without a region segment, so
     # caller-pinned ids must stay unique across every region in this account.
     if find_api_scope(custom) is not None:

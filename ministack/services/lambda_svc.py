@@ -5231,7 +5231,9 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     s3_host, s3_buckets = _plumb_s3_regional_endpoint(run_kwargs, container_env, env_vars, endpoint)
     # The AWS names of the APIs and Function URLs MiniStack emulates resolve to it, not to AWS.
     hosts_address = _emulated_hosts_address(run_kwargs, endpoint)
-    emulated_names = emulated_hosts.add_to(run_kwargs, hosts_address) if hosts_address else None
+    function_arn = config.get("FunctionArn") or ""
+    hosts_account = function_arn.split(":")[4] if function_arn.count(":") >= 5 else get_account_id()
+    emulated_names = emulated_hosts.add_to(run_kwargs, hosts_address, hosts_account) if hosts_address else None
 
     from ministack.services import ecr
     if package_type == "Image" and ecr._held_image(image) is not None:
@@ -5306,7 +5308,7 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         if s3_host:
             _register_s3_hosts_container(container, s3_host, s3_buckets)
         if hosts_address:
-            emulated_hosts.track(container, hosts_address, emulated_names)
+            emulated_hosts.track(container, hosts_address, hosts_account, emulated_names)
     except Exception as exc:
         try:
             container.remove(force=True, v=True)
