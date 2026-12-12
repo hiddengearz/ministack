@@ -8862,27 +8862,38 @@ def _ec2_sg_rule_permission(props):
     props = dict(props)
     name = props.get("SourceSecurityGroupName")
     if name and not props.get("SourceSecurityGroupId"):
-        props["SourceSecurityGroupId"] = _ec2_sg_by_name(name)
+        group_id = _ec2_sg_by_name(name)
+        if group_id is None:
+            raise ValueError("InvalidGroup.NotFound: The specified security group does not exist.")
+        # A rule names its source group by id, however the template named it.
+        props["SourceSecurityGroupId"] = group_id
+        del props["SourceSecurityGroupName"]
     return _ec2_sg_permissions([props])[0]
 
 
-def _ec2_sg_rule_create(is_egress, props):
+def _ec2_sg_rule_create(is_egress, logical_id, props):
+    # IpProtocol is required by the registry schema of both rule types.
+    if not props.get("IpProtocol"):
+        raise ValueError(f"Properties validation failed for resource {logical_id} with message: "
+                         "#: required key [IpProtocol] not found")
     group = _ec2_sg_rule_group(props)
     key = "IpPermissionsEgress" if is_egress else "IpPermissions"
     perm = _ec2_sg_rule_permission(props)
+    if any(_ec2._rules_match(perm, existing) for existing in group[key]):
+        raise ValueError("InvalidPermission.Duplicate: The specified inbound or outbound rule "
+                         "already exists for that security group.")
     rule_id = _ec2._sg_rule_id(group["GroupId"], is_egress, perm)
     perm["SecurityGroupRuleId"] = rule_id
-    if not any(_ec2._rules_match(perm, existing) for existing in group[key]):
-        group[key].append(perm)
+    group[key].append(perm)
     return rule_id, {"Id": rule_id}
 
 
 def _ec2_sg_ingress_create(logical_id, props, stack_name):
-    return _ec2_sg_rule_create(False, props)
+    return _ec2_sg_rule_create(False, logical_id, props)
 
 
 def _ec2_sg_egress_create(logical_id, props, stack_name):
-    return _ec2_sg_rule_create(True, props)
+    return _ec2_sg_rule_create(True, logical_id, props)
 
 
 def _ec2_sg_rule_update(is_egress, physical_id, old_props, new_props):
