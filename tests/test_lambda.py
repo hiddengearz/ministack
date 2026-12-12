@@ -17338,3 +17338,78 @@ def test_lambda_docker_resolves_api_invoke_hostname_to_ministack(lam, apigw_v1):
         for rest_id in (before, after):
             if rest_id:
                 apigw_v1.delete_rest_api(restApiId=rest_id)
+
+
+# ---------------------------------------------------------------------------
+# Trust files copied into a container must be readable by a non-root user:
+# images commonly set USER to an unprivileged uid, and the CA bundle is written
+# 0600 by mkstemp.
+# ---------------------------------------------------------------------------
+
+
+def test_docker_cp_file_archives_a_private_file_world_readable(tmp_path):
+    import stat
+    import tarfile
+
+    from ministack.services.lambda_svc import _docker_cp_file
+
+    source = tmp_path / "ca-bundle.pem"
+    source.write_text("-----BEGIN CERTIFICATE-----\n")
+    source.chmod(0o600)
+    members = {}
+
+    class _FakeContainer:
+        def put_archive(self, path, data):
+            with tarfile.open(fileobj=data) as tar:
+                members.update({m.name: m for m in tar.getmembers()})
+
+    _docker_cp_file(_FakeContainer(), str(source), "/var/ministack/ca-bundle.pem")
+    member = members["var/ministack/ca-bundle.pem"]
+    assert stat.S_IMODE(member.mode) == 0o644
+    assert (member.uid, member.gid) == (0, 0)
+
+
+def test_lambda_container_is_handed_a_world_readable_copy_of_the_gateway_certificate(monkeypatch, tmp_path):
+    """A bind mount keeps the host file's mode, so the CA file must not be the 0600 server.crt."""
+    import stat
+    import tempfile
+
+    from ministack.services import lambda_svc as lsvc
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.delenv("MINISTACK_SSL_CERT", raising=False)
+    monkeypatch.delenv("MINISTACK_SSL_KEY", raising=False)
+    _rk, _env, mounts = _wire(monkeypatch, USE_SSL="1", MINISTACK_REGION="us-east-1")
+    source = next(m["Source"] for m in mounts if m["Target"] == lsvc._CONTAINER_CA_PATH)
+    assert stat.S_IMODE(os.stat(source).st_mode) == 0o644
+
+
+@pytest.mark.data_plane
+def test_docker_cp_file_is_readable_by_a_non_root_container_user(tmp_path):
+    docker = pytest.importorskip("docker")
+    try:
+        client = docker.from_env()
+        client.ping()
+    except docker.errors.DockerException as exc:
+        pytest.skip(f"Docker daemon unavailable: {exc}")
+    image = "public.ecr.aws/lambda/python:3.12"
+    try:
+        client.images.get(image)
+    except docker.errors.ImageNotFound:
+        client.images.pull(image)
+    from ministack.services.lambda_svc import _docker_cp_file
+
+    source = tmp_path / "ca-bundle.pem"
+    source.write_text("trust me\n")
+    source.chmod(0o600)
+    container = client.containers.create(
+        image, entrypoint=["python3", "-c", "print(open('/var/ministack/ca-bundle.pem').read().strip())"],
+        user="1000:1000", network_mode="none")
+    try:
+        _docker_cp_file(container, str(source), "/var/ministack/ca-bundle.pem")
+        container.start()
+        assert container.wait(timeout=60)["StatusCode"] == 0, container.logs().decode()
+        assert container.logs().decode().strip() == "trust me"
+    finally:
+        container.remove(force=True)
+        client.close()

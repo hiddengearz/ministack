@@ -630,3 +630,26 @@ def test_tls_directory_owned_by_another_user_is_refused(tmp_path, monkeypatch):
     monkeypatch.setattr(tls.os, "getuid", lambda: os.stat(tmp_path).st_uid + 1)
     with pytest.raises(SystemExit):
         tls.resolve_tls_material()
+
+
+def test_trust_files_for_containers_are_world_readable_and_the_gateway_pair_is_not(tmp_path, monkeypatch):
+    """A container that runs as a non-root user must be able to read the trust files it is
+    handed; the gateway's own certificate and key stay private to MiniStack."""
+    import stat
+    import tempfile
+
+    from ministack.core import tls
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.delenv("MINISTACK_SSL_CERT", raising=False)
+    monkeypatch.delenv("MINISTACK_SSL_KEY", raising=False)
+    cert_path, key_path = tls.resolve_tls_material()
+    public = tls.public_cert_path(cert_path)
+    assert public and public != cert_path
+    assert open(public).read() == open(cert_path).read()
+    for path in (public, tls.ca_bundle_path(cert_path), tls.java_truststore_path(cert_path)):
+        if path:
+            assert stat.S_IMODE(os.stat(path).st_mode) == 0o644, path
+    for path in (cert_path, key_path):
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600, path
+

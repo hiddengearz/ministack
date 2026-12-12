@@ -4241,11 +4241,17 @@ def _docker_cp_dir(container, src_dir: str, dest_dir: str, arcname: str = "."):
 
 
 def _docker_cp_file(container, src_path: str, dest_path: str):
-    """Copy one local file (symlinks followed) into a container at ``dest_path``."""
+    """Copy one local file (symlinks followed) into a container at ``dest_path``, root-owned and
+    world-readable, so an image that runs as a non-root user can read it."""
     import tarfile
+
+    def _readable(info):
+        info.mode, info.uid, info.gid, info.uname, info.gname = 0o644, 0, 0, "root", "root"
+        return info
+
     with io.BytesIO() as buf:
         with tarfile.open(fileobj=buf, mode="w", dereference=True) as tar:
-            tar.add(src_path, arcname=dest_path.lstrip("/"))
+            tar.add(src_path, arcname=dest_path.lstrip("/"), filter=_readable)
         buf.seek(0)
         container.put_archive("/", buf)
 
@@ -4605,7 +4611,7 @@ def _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime="", cop
         else:
             mounts.append(docker_lib.types.Mount(target, source, type="bind", read_only=True))
 
-    trust(_CONTAINER_CA_PATH, cert_path)
+    trust(_CONTAINER_CA_PATH, _tls.public_cert_path(cert_path) or cert_path)
     container_env.setdefault("NODE_EXTRA_CA_CERTS", _CONTAINER_CA_PATH)
     if bundle:
         trust(_CONTAINER_BUNDLE_PATH, bundle)

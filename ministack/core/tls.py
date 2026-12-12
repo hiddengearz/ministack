@@ -15,11 +15,13 @@ import tempfile
 
 
 def _write_atomic(path: str, data: bytes) -> "str | None":
-    """Write `data` to `path` via an atomic rename; None on failure."""
+    """Write `data` to `path` via an atomic rename, world-readable (only public certificates are
+    written here, and a container's non-root user must read them); None on failure."""
     try:
         handle, staging = tempfile.mkstemp(dir=os.path.dirname(path))
         with os.fdopen(handle, "wb") as out:
             out.write(data)
+        os.chmod(staging, 0o644)
         os.replace(staging, path)
     except OSError:
         return None
@@ -116,6 +118,15 @@ def _generated_cert_names() -> "list[str]":
 def _generated_cert_ips() -> "list[str]":
     host = _advertised_host()
     return [host] if host and _is_ip(host) and host not in ("127.0.0.1", "::1") else []
+
+
+def public_cert_path(cert_path: str) -> "str | None":
+    """A world-readable copy of the gateway certificate to hand containers; ``cert_path`` stays 0600."""
+    try:
+        blob = open(cert_path, "rb").read()
+    except OSError:
+        return None
+    return _write_atomic(os.path.join(os.path.dirname(cert_path), "ministack-ca.pem"), blob)
 
 
 def ca_bundle_path(cert_path: str) -> "str | None":
