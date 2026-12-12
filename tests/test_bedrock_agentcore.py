@@ -509,6 +509,95 @@ def test_agentcore_resource_policy_cross_account_requires_runtime_and_endpoint()
         ctl.delete_agent_runtime(agentRuntimeId=runtime_id)
 
 
+_SESSION_OPS = {
+    # operation -> (IAM action, call, error code once the authorization gate has been passed). The test
+    # runtime has a code artifact, so a command that clears the gate fails for want of a container (424)
+    # and a stop for want of a session (404).
+    "command": ("bedrock-agentcore:InvokeAgentRuntimeCommand",
+                lambda rt, arn, qualifier: rt.invoke_agent_runtime_command(
+                    agentRuntimeArn=arn, qualifier=qualifier, runtimeSessionId=_SESSION_A,
+                    contentType="application/json", accept="application/vnd.amazon.eventstream",
+                    body={"command": "ls"}),
+                "RuntimeClientError"),
+    "stop": ("bedrock-agentcore:StopRuntimeSession",
+             lambda rt, arn, qualifier: rt.stop_runtime_session(
+                 agentRuntimeArn=arn, qualifier=qualifier, runtimeSessionId=_SESSION_A),
+             "ResourceNotFoundException"),
+}
+
+
+@pytest.mark.skipif(
+    not _AUTH_ENABLED,
+    reason="resource-policy authorization requires a MiniStack server with AUTH=true",
+)
+@pytest.mark.parametrize("operation", sorted(_SESSION_OPS))
+def test_agentcore_session_calls_enforce_resource_policies_across_accounts(operation):
+    action, call, reached = _SESSION_OPS[operation]
+    owner, caller = "111111111111", "222222222222"
+    ctl = _client("bedrock-agentcore-control", access_key=owner)
+    caller_iam = _client("iam", access_key=caller)
+    caller_sts = _client("sts", access_key=caller)
+    created = _create(ctl, f"sess_{_uuid_mod.uuid4().hex[:8]}", _CODE_ARTIFACT)
+    runtime_arn, runtime_id = created["agentRuntimeArn"], created["agentRuntimeId"]
+    endpoint_arn = ctl.create_agent_runtime_endpoint(
+        agentRuntimeId=runtime_id, name="prod")["agentRuntimeEndpointArn"]
+    role_name = f"worker_{_uuid_mod.uuid4().hex[:8]}"
+    role_arn = f"arn:aws:iam::{caller}:role/{role_name}"
+
+    def code(rt):
+        with pytest.raises(ClientError) as exc:
+            call(rt, runtime_arn, "prod")
+        return exc.value.response["Error"]["Code"]
+
+    def allow_actions(actions):
+        caller_iam.put_role_policy(RoleName=role_name, PolicyName="p", PolicyDocument=json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Action": actions, "Resource": [runtime_arn, endpoint_arn]}]}))
+
+    def resource_policy(resource, effect="Allow"):
+        ctl.put_resource_policy(resourceArn=resource, policy=json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": effect, "Principal": {"AWS": role_arn}, "Action": action,
+                           "Resource": resource}]}))
+
+    try:
+        caller_iam.create_role(RoleName=role_name, AssumeRolePolicyDocument=json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Principal": {"AWS": f"arn:aws:iam::{caller}:root"},
+                           "Action": "sts:AssumeRole"}]}))
+        credentials = caller_sts.assume_role(RoleArn=role_arn, RoleSessionName="session1")["Credentials"]
+        rt = boto3.client("bedrock-agentcore", endpoint_url=ENDPOINT, region_name="us-east-1",
+                          aws_access_key_id=credentials["AccessKeyId"],
+                          aws_secret_access_key=credentials["SecretAccessKey"],
+                          aws_session_token=credentials["SessionToken"],
+                          config=Config(region_name="us-east-1", retries={"mode": "standard"}))
+
+        allow_actions([action])
+        assert code(rt) == "AccessDeniedException"          # no resource policy on the runtime
+        resource_policy(runtime_arn)
+        assert code(rt) == "AccessDeniedException"          # the endpoint's policy is required too
+        resource_policy(endpoint_arn)
+        assert code(rt) == reached                          # both allow: past the gate
+        allow_actions(["bedrock-agentcore:InvokeAgentRuntime"])
+        assert code(rt) == "AccessDeniedException"          # identity policy lacks this action
+        allow_actions([action])
+        assert code(rt) == reached
+        resource_policy(endpoint_arn, effect="Deny")
+        assert code(rt) == "AccessDeniedException"          # explicit deny on the endpoint
+    finally:
+        for resource_arn in (endpoint_arn, runtime_arn):
+            try:
+                ctl.delete_resource_policy(resourceArn=resource_arn)
+            except ClientError:
+                pass
+        try:
+            caller_iam.delete_role_policy(RoleName=role_name, PolicyName="p")
+            caller_iam.delete_role(RoleName=role_name)
+        except ClientError:
+            pass
+        ctl.delete_agent_runtime(agentRuntimeId=runtime_id)
+
+
 @pytest.mark.skipif(
     not _AUTH_ENABLED,
     reason="resource-policy authorization requires a MiniStack server with AUTH=true",
@@ -2060,3 +2149,75 @@ def test_idle_timeout_defaults_to_max_lifetime_when_that_is_shorter(monkeypatch)
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@pytest.mark.parametrize("lifecycle", [
+    {"idleRuntimeSessionTimeout": "900"},
+    {"maxLifetime": 59},
+    {"idleRuntimeSessionTimeout": 59},
+    {"maxLifetime": 28801},
+    {"idleRuntimeSessionTimeout": True},
+    {"maxLifetime": 1.5},
+    {"idleRuntimeSessionTimeout": 3600, "maxLifetime": 1800},
+])
+def test_invalid_lifecycle_configuration_is_rejected(lifecycle):
+    # The lifecycleConfiguration model and runtime-lifecycle-settings guide: integers 60-28800 for microVM
+    # runtimes, and idleRuntimeSessionTimeout no greater than maxLifetime.
+    runtime = _runtime("lifecycle_valid")
+    try:
+        status, headers, body = agentcore._update_agent_runtime(runtime["agentRuntimeId"], json.dumps({
+            "agentRuntimeArtifact": _ARTIFACT, "roleArn": _ROLE, "networkConfiguration": _NET,
+            "lifecycleConfiguration": lifecycle}).encode())
+        assert status == 400 and headers["x-amzn-errortype"] == "ValidationException"
+        assert "lifecycleConfiguration" in json.loads(body)["message"]
+        status, headers, _ = agentcore._create_agent_runtime(json.dumps({
+            "agentRuntimeName": "lifecycle_invalid", "agentRuntimeArtifact": _ARTIFACT, "roleArn": _ROLE,
+            "networkConfiguration": _NET, "lifecycleConfiguration": lifecycle}).encode())
+        assert status == 400 and headers["x-amzn-errortype"] == "ValidationException"
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+
+
+def test_lifecycle_limits_of_a_capacity_provider_runtime_may_reach_fourteen_days():
+    status, _, body = agentcore._create_agent_runtime(json.dumps({
+        "agentRuntimeName": "lifecycle_instances", "agentRuntimeArtifact": _ARTIFACT, "roleArn": _ROLE,
+        "networkConfiguration": _NET, "capacityProviderConfiguration": {"capacityProviderArn": "arn:x"},
+        "lifecycleConfiguration": {"idleRuntimeSessionTimeout": 60, "maxLifetime": 1209600}}).encode())
+    try:
+        assert status == 200, body
+    finally:
+        agentcore._delete_agent_runtime(json.loads(body)["agentRuntimeId"])
+
+
+def test_a_malformed_stored_lifecycle_cannot_break_session_reaping(monkeypatch):
+    server, thread, _ = _worker()
+    started, removed = _fake_docker(monkeypatch, server.server_port)
+    now = [1000.0]
+    monkeypatch.setattr(agentcore, "_session_clock", lambda: now[0])
+    runtime = _runtime("lifecycle_corrupt")
+    record = agentcore._runtimes[runtime["agentRuntimeId"]]
+    record["lifecycleConfiguration"] = {"idleRuntimeSessionTimeout": "soon", "maxLifetime": None}
+    try:
+        # Records written before validation existed fall back to the AWS defaults.
+        agentcore._runtime_container(record, _SESSION_A)
+        agentcore._runtime_container(record, _SESSION_B)
+        container_a = next(c for k, c in agentcore._containers.items() if k[4] == _SESSION_A)
+        assert (container_a._ministack_idle_timeout, container_a._ministack_max_lifetime) == (900, 28800)
+        # One entry that cannot be evaluated must not stop the others from being reaped.
+        container_a._ministack_last_used = None
+        now[0] += 901
+        agentcore._runtime_container(record, "session-c-" + "0" * 30)
+        assert [k[4] for k in agentcore._containers] == [_SESSION_A, "session-c-" + "0" * 30]
+        assert removed == [True]
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_cfn_runtime_with_invalid_lifecycle_fails_the_resource():
+    from ministack.services.cloudformation import provisioners
+    props = _runtime_resource(name="cfn_lifecycle", LifecycleConfiguration={"MaxLifetime": 10})["Properties"]
+    with pytest.raises(ValueError, match="lifecycleConfiguration.maxLifetime"):
+        provisioners._agentcore_runtime_create("Rt", props, "stack")

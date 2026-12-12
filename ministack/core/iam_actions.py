@@ -778,11 +778,21 @@ def _agentcore_session_call(path: str) -> tuple[str, str] | None:
     return (_AGENTCORE_SESSION_ACTIONS[match.group(2)], match.group(1)) if match else None
 
 
+def agentcore_runtime_call(path: str) -> tuple[str, str] | None:
+    """(IAM action, runtime ARN) for InvokeAgentRuntime, InvokeAgentRuntimeCommand and StopRuntimeSession URIs."""
+    if invoke_arn := _agentcore_runtime_arn(path):
+        return "bedrock-agentcore:InvokeAgentRuntime", invoke_arn
+    if session_call := _agentcore_session_call(path):
+        return f"bedrock-agentcore:{session_call[0]}", session_call[1]
+    return None
+
+
 def agentcore_endpoint_arn(path: str, query_params: dict) -> str | None:
-    """The runtime-endpoint ARN InvokeAgentRuntime also authorizes: the qualifier, else DEFAULT."""
-    runtime_arn = _agentcore_runtime_arn(path)
-    if not runtime_arn:
+    """The runtime-endpoint ARN these runtime calls also authorize: the qualifier, else DEFAULT."""
+    call = agentcore_runtime_call(path)
+    if not call:
         return None
+    runtime_arn = call[1]
     return f"{runtime_arn}/runtime-endpoint/{_query_param(query_params, 'qualifier') or 'DEFAULT'}"
 
 
