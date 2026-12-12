@@ -4585,29 +4585,27 @@ _CONTAINER_TRUSTSTORE_PATH = "/var/ministack/truststore.p12"
 _CONTAINER_CA_VARS = ("NODE_EXTRA_CA_CERTS", "AWS_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE")
 
 
-def _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime="", copies=None):
+def _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime="", copies=None, own_ca=None):
     """Under USE_SSL=1, resolve the Cognito issuer hosts to the gateway and trust its cert.
 
     With ``copies`` (MiniStack in a container) the trust files are listed for docker cp, not bind-mounted.
-    Returns ``(container path, certificate file)`` for each CA file the container's own environment
-    already names, so the caller can append the certificate to it.
+    With ``own_ca``, a CA variable the container's own environment already sets is pointed at a MiniStack
+    path instead, and ``(that path, the file it named, certificate file)`` is listed so the caller can
+    write a copy of the named file with the certificate appended once the container exists.
     """
     from ministack.core import tls as _tls
 
     if not _tls.use_ssl_enabled():
-        return []
+        return
     try:
         cert_path, _key_path = _tls.resolve_tls_material()
     except SystemExit:
-        return []
+        return
     extra_hosts = run_kwargs.setdefault("extra_hosts", {})
     for host in _tls.cognito_idp_hosts():
         extra_hosts.setdefault(host, "host-gateway")
     if not os.path.exists(cert_path):
-        return []
-    # A CA file the function names itself keeps its name (CDK's BucketDeployment pins AWS_CA_BUNDLE to
-    # the image's system bundle); it is extended instead, as AWS's endpoints chain to the roots in it.
-    own_ca_files = sorted({container_env[var] for var in _CONTAINER_CA_VARS if container_env.get(var)})
+        return
     # NODE_EXTRA_CA_CERTS adds to node's roots; the others replace the store.
     bundle = _tls.ca_bundle_path(cert_path)
 
@@ -4619,6 +4617,15 @@ def _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime="", cop
 
     # Only a certificate-only copy goes in, never the gateway's own file, which may carry its key.
     public_cert = _tls.public_cert_path(cert_path)
+    # A CA file the function names itself (CDK's BucketDeployment pins AWS_CA_BUNDLE to the image's
+    # system bundle) is never written: the variable names a MiniStack copy with the certificate added.
+    if public_cert and own_ca is not None:
+        for var in _CONTAINER_CA_VARS:
+            named = container_env.get(var)
+            if named and not named.startswith("/var/ministack/"):
+                target = f"/var/ministack/function-{var.lower().replace('_', '-')}.pem"
+                own_ca.append((target, named, public_cert))
+                container_env[var] = target
     if public_cert:
         trust(_CONTAINER_CA_PATH, public_cert)
         container_env.setdefault("NODE_EXTRA_CA_CERTS", _CONTAINER_CA_PATH)
@@ -4638,14 +4645,15 @@ def _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime="", cop
                 "-Djavax.net.ssl.trustStoreType=pkcs12",
                 f"-Djavax.net.ssl.trustStorePassword={_tls.JAVA_TRUSTSTORE_PASSWORD}",
             )))
-    return [(path, public_cert) for path in own_ca_files] if public_cert else []
 
 
-def _append_cert_to_container_file(container, path: str, cert_source: str):
-    """Append the PEM in ``cert_source`` to the file at ``path`` in a created container, following
-    symlinks and keeping the file's mode. A file that already holds it is left alone."""
+def _copy_ca_file_with_cert(container, source: str, target: str, cert_source: str):
+    """Write ``target`` in a created container: the file at ``source`` there (read through any symlinks)
+    with the PEM in ``cert_source`` appended, root-owned 0644. ``source`` itself is only read."""
     import posixpath
     import tarfile
+
+    path = posixpath.normpath(source)
 
     for _ in range(8):
         chunks, stat = container.get_archive(path)
@@ -4654,19 +4662,18 @@ def _append_cert_to_container_file(container, path: str, cert_source: str):
             break
         path = posixpath.normpath(posixpath.join(posixpath.dirname(path), link))
     else:
-        raise RuntimeError(f"{path}: too many levels of symbolic links")
+        raise RuntimeError(f"{source}: too many levels of symbolic links")
     with tarfile.open(fileobj=io.BytesIO(b"".join(chunks))) as tar:
         member = tar.next()
         if member is None or not member.isfile():
-            raise RuntimeError(f"{path} is not a regular file")
-        content, mode = tar.extractfile(member).read(), member.mode
+            raise RuntimeError(f"{source} is not a regular file")
+        content = tar.extractfile(member).read()
     with open(cert_source, "rb") as f:
         cert = f.read()
-    if cert.strip() in content:
-        return
-    content = (content.rstrip(b"\n") + b"\n" if content.strip() else b"") + cert
-    info = tarfile.TarInfo(path.lstrip("/"))
-    info.size, info.mode, info.mtime = len(content), mode, int(time.time())
+    if cert.strip() not in content:
+        content = (content.rstrip(b"\n") + b"\n" if content.strip() else b"") + cert
+    info = tarfile.TarInfo(target.lstrip("/"))
+    info.size, info.mode, info.mtime = len(content), 0o644, int(time.time())
     with io.BytesIO() as buf:
         with tarfile.open(fileobj=buf, mode="w") as tar:
             tar.addfile(info, io.BytesIO(content))
@@ -5209,7 +5216,8 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
             run_kwargs["command"] = [shim_cmd]
 
     trust_copies = [] if _running_in_container() else None
-    own_ca_files = _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime, trust_copies)
+    own_ca: list = []
+    _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime, trust_copies, own_ca)
 
     if mounts:
         run_kwargs["mounts"] = mounts
@@ -5355,18 +5363,12 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
                 _docker_cp_dir(container, ld, "/opt", arcname=".")
             for target, source in trust_copies or ():
                 _docker_cp_file(container, source, target)
-        mount_targets = [m["Target"] for m in run_kwargs.get("mounts") or ()]
-        for path, cert in own_ca_files:
-            # A host file mounted in is the caller's own: never written.
-            if any(path == t or path.startswith(t.rstrip("/") + "/") for t in mount_targets):
-                logger.warning("Lambda %s: %s is mounted from the host; the gateway certificate is not added to it",
-                               config.get("FunctionName"), path)
-                continue
+        for target, source, cert in own_ca:
             try:
-                _append_cert_to_container_file(container, path, cert)
+                _copy_ca_file_with_cert(container, source, target, cert)
             except Exception as exc:
-                logger.warning("Lambda %s: could not add the gateway certificate to %s: %s",
-                               config.get("FunctionName"), path, exc)
+                logger.warning("Lambda %s: could not read %s to trust the gateway alongside it: %s",
+                               config.get("FunctionName"), source, exc)
         container.start()
         if s3_host:
             _register_s3_hosts_container(container, s3_host, s3_buckets)
