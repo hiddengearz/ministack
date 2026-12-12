@@ -12709,17 +12709,126 @@ def test_lambda_function_url_response_stream_without_prelude_defaults_to_200(lam
         lam.delete_function(FunctionName=fname)
 
 
-@pytest.mark.skipif(
-    os.environ.get("LAMBDA_EXECUTOR", "").lower() != "docker",
-    reason="requires LAMBDA_EXECUTOR=docker and Docker daemon",
-)
-def test_lambda_function_url_response_stream_consumes_prelude(lam):
-    """RESPONSE_STREAM status/headers come from the prelude, and it never reaches the body.
+_ON_DOCKER = os.environ.get("LAMBDA_EXECUTOR", "").lower() == "docker"
 
-    `awslambda.streamifyResponse` is provided by the Lambda runtime interface
-    client, so this end-to-end variant needs the Docker executor.
-    """
-    with _nodejs_lambda(lam, _FUNCTION_URL_STREAM_JS, prefix="fu-stream", runtime="nodejs22.x") as fname:
+# A response-streaming handler runs on both executors that run Node.js: the
+# local worker (lane without data_plane) and the Docker executor's real
+# runtime client (data_plane lane with LAMBDA_EXECUTOR=docker).
+_STREAM_EXECUTORS = [
+    pytest.param("local", marks=pytest.mark.skipif(_ON_DOCKER, reason="local executor variant")),
+    pytest.param("docker", marks=[
+        pytest.mark.data_plane,
+        pytest.mark.skipif(not _ON_DOCKER, reason="requires LAMBDA_EXECUTOR=docker and Docker daemon"),
+    ]),
+]
+
+_STREAM_CHUNKS_JS = """
+exports.handler = awslambda.streamifyResponse(async (event, responseStream, context) => {
+  responseStream.write("data: one\\n\\n");
+  await new Promise((r) => setTimeout(r, 50));
+  responseStream.write("data: two\\n\\n");
+  responseStream.end();
+});
+"""
+
+_STREAM_FAILS_MIDWAY_JS = """
+exports.handler = awslambda.streamifyResponse(async (event, responseStream, context) => {
+  responseStream.write("partial");
+  await new Promise((r) => setTimeout(r, 50));
+  throw new TypeError("boom mid-stream");
+});
+"""
+
+
+def _stream_events(resp):
+    """Split an InvokeWithResponseStream EventStream into (payload, InvokeComplete)."""
+    chunks, complete = [], None
+    for event in resp["EventStream"]:
+        if "PayloadChunk" in event:
+            chunks.append(event["PayloadChunk"]["Payload"])
+        elif "InvokeComplete" in event:
+            complete = event["InvokeComplete"]
+    return b"".join(chunks), chunks, complete
+
+
+@pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
+def test_lambda_streamify_response_invoke_returns_buffered_body(lam, executor):
+    """A plain Invoke of a streaming function returns what it wrote, buffered."""
+    with _nodejs_lambda(lam, _STREAM_CHUNKS_JS, prefix="rs-invoke", runtime="nodejs24.x") as fname:
+        resp = lam.invoke(FunctionName=fname, Payload=b"{}")
+        payload = resp["Payload"].read()
+        assert "FunctionError" not in resp, payload
+        assert payload == b"data: one\n\ndata: two\n\n"
+
+
+@pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
+def test_lambda_streamify_response_es_module_handler(lam, executor):
+    """An ES module handler (index.mjs, as bundlers emit for ESM output) streams too, also on
+    Node.js 22, whose runtime turns require(esm) off."""
+    code = (
+        "export const handler = awslambda.streamifyResponse(async (event, responseStream) => {\n"
+        "  responseStream.write('esm ');\n"
+        "  responseStream.end('stream');\n"
+        "});\n"
+    )
+    fname = f"rs-esm-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname, Runtime="nodejs22.x", Role=_LAMBDA_ROLE, Handler="index.handler",
+        Code={"ZipFile": _make_zip_js(code, "index.mjs")},
+    )
+    try:
+        resp = lam.invoke(FunctionName=fname, Payload=b"{}")
+        payload = resp["Payload"].read()
+        assert "FunctionError" not in resp, payload
+        assert payload == b"esm stream"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+@pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
+def test_lambda_streamify_response_invoke_with_response_stream(lam, executor):
+    """InvokeWithResponseStream frames the written bytes as PayloadChunk events, then InvokeComplete."""
+    with _nodejs_lambda(lam, _STREAM_CHUNKS_JS, prefix="rs-iwrs", runtime="nodejs24.x") as fname:
+        resp = lam.invoke_with_response_stream(FunctionName=fname, Payload=b"{}")
+        assert resp["StatusCode"] == 200
+        payload, chunks, complete = _stream_events(resp)
+        assert chunks, "no PayloadChunk event"
+        assert payload == b"data: one\n\ndata: two\n\n"
+        assert complete is not None
+        assert "ErrorCode" not in complete and "ErrorDetails" not in complete
+
+
+@pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
+def test_lambda_streamify_response_error_mid_stream_rides_invoke_complete(lam, executor):
+    """A handler that throws after writing: the bytes already written still arrive, and the
+    error rides InvokeComplete's ErrorCode/ErrorDetails (the runtime's error trailers)."""
+    with _nodejs_lambda(lam, _STREAM_FAILS_MIDWAY_JS, prefix="rs-err", runtime="nodejs24.x") as fname:
+        resp = lam.invoke_with_response_stream(FunctionName=fname, Payload=b"{}")
+        assert resp["StatusCode"] == 200
+        payload, _chunks, complete = _stream_events(resp)
+        assert payload == b"partial"
+        assert complete is not None
+        assert complete["ErrorCode"] == "TypeError"
+        details = json.loads(complete["ErrorDetails"])
+        assert details["errorType"] == "TypeError"
+        assert details["errorMessage"] == "boom mid-stream"
+
+
+@pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
+def test_lambda_streamify_response_error_mid_stream_plain_invoke_is_unhandled(lam, executor):
+    """A plain Invoke reports the streaming handler's failure as an Unhandled function error."""
+    with _nodejs_lambda(lam, _STREAM_FAILS_MIDWAY_JS, prefix="rs-err-inv", runtime="nodejs24.x") as fname:
+        resp = lam.invoke(FunctionName=fname, Payload=b"{}")
+        assert resp.get("FunctionError") == "Unhandled"
+        payload = json.loads(resp["Payload"].read())
+        assert payload["errorType"] == "TypeError"
+        assert payload["errorMessage"] == "boom mid-stream"
+
+
+@pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
+def test_lambda_function_url_response_stream_consumes_prelude(lam, executor):
+    """RESPONSE_STREAM status/headers come from the HttpResponseStream.from prelude, and it never reaches the body."""
+    with _nodejs_lambda(lam, _FUNCTION_URL_STREAM_JS, prefix="fu-stream", runtime="nodejs24.x") as fname:
         created = lam.create_function_url_config(
             FunctionName=fname, AuthType="NONE", InvokeMode="RESPONSE_STREAM"
         )
@@ -12734,6 +12843,64 @@ def test_lambda_function_url_response_stream_consumes_prelude(lam):
             # The eight-NUL separator and the JSON prelude must be consumed.
             assert b"\x00" not in body
             assert b"statusCode" not in body
+        finally:
+            lam.delete_function_url_config(FunctionName=fname)
+
+
+@pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
+def test_lambda_function_url_response_stream_error_after_prelude_keeps_what_was_sent(lam, executor):
+    """A handler that fails after its first write has already sent the prelude's status and headers."""
+    code = """
+exports.handler = awslambda.streamifyResponse(async (event, responseStream, context) => {
+  const stream = awslambda.HttpResponseStream.from(responseStream, {
+    statusCode: 200, headers: { "content-type": "text/plain" },
+  });
+  stream.write("partial");
+  await new Promise((r) => setTimeout(r, 50));
+  throw new Error("boom mid-stream");
+});
+"""
+    with _nodejs_lambda(lam, code, prefix="fu-stream-err", runtime="nodejs24.x") as fname:
+        created = lam.create_function_url_config(
+            FunctionName=fname, AuthType="NONE", InvokeMode="RESPONSE_STREAM"
+        )
+        url_id = _function_url_id(created["FunctionUrl"])
+        try:
+            with _urlreq.urlopen(_function_url_request(url_id)) as resp:
+                assert resp.status == 200
+                assert resp.headers["content-type"] == "text/plain"
+                assert resp.read() == b"partial"
+        finally:
+            lam.delete_function_url_config(FunctionName=fname)
+
+
+@pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
+def test_lambda_function_url_response_stream_handler_gets_event_and_context(lam, executor):
+    """The handler's three arguments are the URL's event, the response stream, and the context."""
+    code = """
+exports.handler = awslambda.streamifyResponse(async (event, responseStream, context) => {
+  const stream = awslambda.HttpResponseStream.from(responseStream, {
+    statusCode: 200, headers: { "content-type": "application/json" },
+  });
+  stream.write(JSON.stringify({
+    path: event.rawPath,
+    hasOnce: typeof responseStream.once === "function",
+    requestId: typeof context.awsRequestId === "string" && context.awsRequestId.length > 0,
+  }));
+  stream.end();
+});
+"""
+    with _nodejs_lambda(lam, code, prefix="fu-stream-args", runtime="nodejs24.x") as fname:
+        created = lam.create_function_url_config(
+            FunctionName=fname, AuthType="NONE", InvokeMode="RESPONSE_STREAM"
+        )
+        url_id = _function_url_id(created["FunctionUrl"])
+        try:
+            with _urlreq.urlopen(_function_url_request(url_id, path="/v1/messages", method="POST",
+                                                       data=b"{}", headers={"Content-Type": "application/json"})) as resp:
+                assert resp.status == 200
+                payload = json.loads(resp.read())
+            assert payload == {"path": "/v1/messages", "hasOnce": True, "requestId": True}
         finally:
             lam.delete_function_url_config(FunctionName=fname)
 
@@ -13996,7 +14163,7 @@ def test_context_arn_shim_concurrent_cold_starts_all_get_the_shim(tmp_path):
     for t in threads:
         t.join()
     assert results == ["_msctx_shim.handler"] * 8
-    assert sorted(p.name for p in code_dir.iterdir()) == ["_msctx_shim.cjs"]
+    assert sorted(p.name for p in code_dir.iterdir()) == ["_msctx_shim.cjs", "_msctx_shim.mjs"]
 
 
 
@@ -14031,6 +14198,47 @@ def test_node_context_shim_runs_in_a_type_module_package(tmp_path):
         (code_dir / f"_msctx_shim{ext}").write_text("// user's own module")
         assert lsvc._write_context_arn_shim(str(code_dir), "nodejs24.x", "dist/index.handler") is None
         (code_dir / f"_msctx_shim{ext}").unlink()
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
+def test_node_context_shim_exports_a_streaming_es_module_handler_as_streaming(tmp_path):
+    """The runtime reads the streamifyResponse mark off the handler the shim exports. The Node.js 22
+    runtime starts Node with --no-experimental-require-module, so an ES module handler can only be
+    loaded asynchronously: the shim's .mjs entry awaits it before exporting, so the mark is there."""
+    import subprocess
+
+    code_dir = tmp_path / "task"
+    code_dir.mkdir()
+    (code_dir / "index.mjs").write_text(
+        "export const handler = awslambda.streamifyResponse(async (event, responseStream, context) => {\n"
+        "  responseStream.end(context.invokedFunctionArn);\n"
+        "});\n"
+    )
+    assert lsvc._write_context_arn_shim(str(code_dir), "nodejs22.x", "index.handler") == "_msctx_shim.handler"
+    arn = "arn:aws:lambda:us-east-1:000000000000:function:esm-stream"
+    env = {**os.environ, "LAMBDA_TASK_ROOT": str(code_dir), "_MS_REAL_HANDLER": "index.handler",
+           "_LAMBDA_FUNCTION_ARN": arn}
+    # As the runtime does: the awslambda global first, then the shim module (it tries .mjs before .cjs).
+    script = (
+        'const STREAMING = Symbol.for("aws.lambda.runtime.handler.streaming");\n'
+        'globalThis.awslambda = { streamifyResponse: (h) => { h[STREAMING] = "response"; return h; } };\n'
+        'const { Writable } = await import("node:stream");\n'
+        'const { pathToFileURL } = await import("node:url");\n'
+        "const m = await import(pathToFileURL(process.argv[1]).href);\n"
+        "const chunks = [];\n"
+        "const out = new Writable({ write(c, e, cb) { chunks.push(c); cb(); } });\n"
+        "await m.handler({}, out, {});\n"
+        "process.stdout.write(JSON.stringify({ streaming: m.handler[STREAMING] ?? null,"
+        " body: Buffer.concat(chunks).toString() }));\n"
+    )
+    # A Node.js without require(esm) has no flag to turn it off, and is in the same position.
+    no_require_esm = subprocess.run(["node", "--no-experimental-require-module", "-e", "0"],
+                                    capture_output=True, timeout=30).returncode == 0
+    proc = subprocess.run(["node", *(["--no-experimental-require-module"] if no_require_esm else []),
+                           "--input-type=module", "-e", script, str(code_dir / "_msctx_shim.mjs")],
+                          env=env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {"streaming": "response", "body": arn}
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="node not installed")

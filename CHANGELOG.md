@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Lambda — Node.js response streaming (`awslambda.streamifyResponse`)** — a streaming handler never got a response stream. Without Docker the `awslambda` global did not exist, so loading the handler failed with `ReferenceError: awslambda is not defined`; with `LAMBDA_EXECUTOR=docker` MiniStack's context shim wrapped every Node.js handler as `(event, context)`, so a streaming handler got the context object where its stream should be and failed on its first stream call (`out.once is not a function`). Both executors now give a streaming handler `(event, responseStream, context)` and keep the `highWaterMark` option. Without Docker the `awslambda` global provides `streamifyResponse` and `HttpResponseStream.from` (the JSON prelude and eight NUL bytes before the first write), unless `AWS_LAMBDA_NODEJS_NO_GLOBAL_AWSLAMBDA` is set. `Invoke` returns the bytes the handler wrote; a Function URL in `RESPONSE_STREAM` mode takes its status and headers from the prelude; `InvokeWithResponseStream` sends them as `PayloadChunk` events. A handler that fails after writing keeps what it wrote: `InvokeWithResponseStream` ends with `InvokeComplete` whose `ErrorCode` is the error type and `ErrorDetails` the runtime's error document, `Invoke` reports `X-Amz-Function-Error: Unhandled`, and a Function URL keeps the prelude's status. `InvokeComplete` now uses the modeled member names `ErrorCode` and `ErrorDetails`; it sent `errorCode` and `errorDetails`, which the SDKs drop. The bytes are sent when the invocation ends, not as they are written.
+
 ## [1.6.1] — 2026-12-10
 
 ### Added
