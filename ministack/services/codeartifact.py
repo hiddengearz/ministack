@@ -14,7 +14,6 @@ import json
 import re
 import secrets
 import time
-from urllib.parse import unquote
 
 from ministack.core.responses import (
     AccountRegionScopedDict,
@@ -480,8 +479,8 @@ async def handle_request(method, path, headers, body, query_params):
                                    content_type=_REST_JSON)
 
     def q(name):
-        value = _q(query_params or {}, name)
-        return unquote(value) if isinstance(value, str) else value
+        # The router has decoded the query string once; the IAM gate reads the same value.
+        return _q(query_params or {}, name)
 
     try:
         return route(data, q)

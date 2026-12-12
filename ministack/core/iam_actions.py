@@ -1365,6 +1365,10 @@ def extract_resource_arn(service: str, method: str, path: str,
         return "*"
 
     if service == "codeartifact":
+        # Tagging names its target by ARN, not by domain and repository.
+        arn = _query_param(query_params, "resourceArn")
+        if arn:
+            return arn
         domain = _query_param(query_params, "domain")
         repository = _query_param(query_params, "repository")
         if domain and repository:

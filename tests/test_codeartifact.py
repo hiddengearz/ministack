@@ -329,6 +329,69 @@ def test_state_of_every_tenant_survives_a_persistence_round_trip():
         set_request_region(None)
 
 
+@pytest.mark.auth_contract
+def test_tag_resource_is_scoped_to_the_repository_arn(iam_user, auth_enabled, codeartifact, domain):
+    for name in ("repo-a", "repo-b"):
+        codeartifact.create_repository(domain=domain, repository=name)
+    arn_a = codeartifact.describe_repository(domain=domain, repository="repo-a")["repository"]["arn"]
+    arn_b = codeartifact.describe_repository(domain=domain, repository="repo-b")["repository"]["arn"]
+    user = iam_user(policy={"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": "codeartifact:TagResource", "Resource": arn_a}]})
+    client = user.client("codeartifact")
+    client.tag_resource(resourceArn=arn_a, tags=[{"key": "k", "value": "v"}])
+    if auth_enabled:
+        with pytest.raises(ClientError) as exc:
+            client.tag_resource(resourceArn=arn_b, tags=[{"key": "k", "value": "v"}])
+        assert _code(exc) in ("AccessDeniedException", "AccessDenied")
+        assert codeartifact.list_tags_for_resource(resourceArn=arn_b)["tags"] == []
+    else:
+        client.tag_resource(resourceArn=arn_b, tags=[{"key": "k", "value": "v"}])
+
+
+def _get_repository_raw(client, domain, repository_param):
+    """A signed DescribeRepository with the repository query value given as sent, so a name can carry its own
+    percent escape; returns the status and error code."""
+    import urllib.error
+    import urllib.request
+
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+
+    url = f"{ENDPOINT}/v1/repository?domain={domain}&repository={repository_param}"
+    signed = AWSRequest(method="GET", url=url)
+    SigV4Auth(client._request_signer._credentials, "codeartifact", "us-east-1").add_auth(signed)
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=dict(signed.headers.items()))) as r:
+            return r.status, None
+    except urllib.error.HTTPError as err:
+        return err.code, json.loads(err.read() or b"{}").get("__type")
+
+
+@pytest.mark.auth_contract
+def test_an_encoded_name_cannot_reach_another_repository(iam_user, auth_enabled, codeartifact, domain):
+    """The gate and the handler read the query value the same way, so a policy scoped to repo-a cannot be
+    stretched to repo-b by encoding: "repo%252Db" is "repo%2Db" once decoded, and decoding it again is not
+    the gate's or the handler's business."""
+    for name in ("repo-a", "repo-b"):
+        codeartifact.create_repository(domain=domain, repository=name)
+    arn_a = codeartifact.describe_repository(domain=domain, repository="repo-a")["repository"]["arn"]
+    user = iam_user(policy={"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": "codeartifact:DescribeRepository", "Resource": arn_a}]})
+    client = user.client("codeartifact")
+    assert client.describe_repository(domain=domain, repository="repo-a")["repository"]["name"] == "repo-a"
+    status, code = _get_repository_raw(client, domain, "repo%252Db")
+    assert status in (400, 403) and code in ("ValidationException", "AccessDeniedException", "AccessDenied")
+    status, _code_ = _get_repository_raw(client, domain, "repo-b")
+    assert status == (403 if auth_enabled else 200)
+
+
+def test_a_percent_escape_in_a_name_is_decoded_once(codeartifact, domain):
+    codeartifact.create_repository(domain=domain, repository="repo-b")
+    # Decoded twice "repo%252Db" would find repo-b; decoded once it is "repo%2Db", not a repository name.
+    assert _get_repository_raw(codeartifact, domain, "repo%252Db") == (400, "ValidationException")
+    assert _get_repository_raw(codeartifact, domain, "repo-b")[0] == 200
+
+
 # ---------------------------------------------------------------------------
 # CloudFormation
 # ---------------------------------------------------------------------------
