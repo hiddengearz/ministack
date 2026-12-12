@@ -815,6 +815,7 @@ fs.write = function(fd, ...args) {
     "@aws-sdk/client-kms":                         "TrentService",
     "@aws-sdk/client-codebuild":                   "CodeBuild_20161006",
     "@aws-sdk/client-codedeploy":                  "CodeDeploy_20141006",
+    "@aws-sdk/client-route53resolver":             "Route53Resolver",
     "@aws-sdk/client-transfer":                    "TransferService",
     "@aws-sdk/client-servicediscovery":            "Route53AutoNaming_v20170314",
     "@aws-sdk/client-resource-groups-tagging-api": "ResourceGroupsTaggingAPI_20170126",

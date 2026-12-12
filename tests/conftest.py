@@ -991,6 +991,11 @@ def codedeploy():
 
 
 @pytest.fixture(scope="session")
+def route53resolver():
+    return make_client("route53resolver")
+
+
+@pytest.fixture(scope="session")
 def autoscaling():
     return make_client("autoscaling")
 

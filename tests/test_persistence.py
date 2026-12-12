@@ -3086,6 +3086,25 @@ def test_ecs_load_persisted_state_restores_attributes():
     mod.reset()
 
 
+# ── Route 53 Resolver firewall config round trip ─────────────────────
+
+def test_route53resolver_firewall_config_survives_persistence_round_trip():
+    mod = _get_module("route53resolver")
+    mod.reset()
+    mod._firewall_configs["vpc-canary"] = {"Id": "rslvr-fc-canary", "ResourceId": "vpc-canary",
+                                           "OwnerId": "000000000000", "FirewallFailOpen": "ENABLED"}
+
+    persistence.save_state("route53resolver", mod.get_state())
+    mod.reset()
+    assert "vpc-canary" not in mod._firewall_configs
+    mod.load_persisted_state(persistence.load_state("route53resolver"))
+
+    assert mod._firewall_configs["vpc-canary"]["FirewallFailOpen"] == "ENABLED", (
+        "Firewall configs lost through the route53resolver get_state/load_persisted_state contract."
+    )
+    mod.reset()
+
+
 # ── Generic NameError-at-import regression for ALL persisted services ─
 
 def _persisted_services():

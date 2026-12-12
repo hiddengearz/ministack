@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Route 53 Resolver DNS Firewall and the CloudFormation types** — `AWS::Route53Resolver::FirewallDomainList`, `FirewallRuleGroup` and `FirewallRuleGroupAssociation` failed a stack with "Unrecognized resource types", and the `route53resolver` API was not routed. Both now work: domain lists (`UpdateFirewallDomains`, `ListFirewallDomains`), rule groups with their rules, and associations with a VPC, with tags. `Ref` is the resource `Id` for all three; `GetAtt` returns `Arn`, `Id`, `CreationTime`, `ModificationTime`, `CreatorRequestId`, `Status`, `StatusMessage` plus `DomainCount`, `RuleCount`, `OwnerId`, `ShareStatus` or `ManagedOwnerName` as the type has them. The config is stored and returned only: no DNS query is blocked, allowed or logged. `DomainFileUrl` import is not supported. The per-VPC firewall config is included: `GetFirewallConfig`, `UpdateFirewallConfig` (`FirewallFailOpen` `ENABLED`, `DISABLED` or `USE_LOCAL_RESOURCE_SETTING`) and `ListFirewallConfigs`, and `AWS::Route53Resolver::FirewallConfig` (`Ref` and `GetAtt Id` are the config id; `GetAtt` also has `OwnerId` and `Arn`). A VPC starts fail closed (`DISABLED`).
+
 ## [1.6.1] — 2026-12-10
 
 ### Added
