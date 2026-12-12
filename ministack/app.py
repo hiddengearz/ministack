@@ -3547,11 +3547,13 @@ async def _dispatch_service_request(
                                    "bedrock-agentcore:InvokeAgentRuntimeCommand",
                                    "bedrock-agentcore:StopRuntimeSession")
                 and not isinstance(denied, AuthError)
+                # IAM policy evaluation: an explicit Deny always wins, so only silence can be filled in.
+                and denied.decision != "Deny"
             ):
                 from ministack.services import bedrock_agentcore
 
                 if bedrock_agentcore.resource_policy_allows_without_identity(
-                    path, query_params
+                    path, query_params, headers
                 ):
                     denied = None
             if denied:

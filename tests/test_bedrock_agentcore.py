@@ -2384,3 +2384,49 @@ def test_agentcore_odd_path_forms_never_skip_the_identity_policy(iam_user, suffi
         for created in (allowed, target):
             ctl.delete_agent_runtime(agentRuntimeId=created["agentRuntimeId"])
 
+
+# ---------------------------------------------------------------------------
+# An explicit Deny in the identity policy is never overridden by a resource policy
+# ---------------------------------------------------------------------------
+
+_DENY_OPS = {
+    "invoke": lambda rt, arn: rt.invoke_agent_runtime(agentRuntimeArn=arn, payload=b"{}"),
+    "command": lambda rt, arn: rt.invoke_agent_runtime_command(
+        agentRuntimeArn=arn, runtimeSessionId=_SESSION_A, contentType="application/json",
+        accept="application/vnd.amazon.eventstream", body={"command": "ls"}),
+    "stop": lambda rt, arn: rt.stop_runtime_session(agentRuntimeArn=arn, runtimeSessionId=_SESSION_A),
+}
+
+
+@pytest.mark.skipif(
+    not _AUTH_ENABLED,
+    reason="authorization requires a MiniStack server with AUTH=true",
+)
+@pytest.mark.parametrize("denied_resource", ["runtime", "default-endpoint"])
+@pytest.mark.parametrize("operation", sorted(_DENY_OPS))
+def test_agentcore_identity_explicit_deny_beats_a_same_account_resource_allow(iam_user, operation, denied_resource):
+    """IAM policy evaluation logic: an explicit Deny in any applicable policy always wins, so the
+    same-account resource-policy Allow only stands in for an identity policy that is silent."""
+    ctl = _client("bedrock-agentcore-control")
+    created = _create(ctl, f"deny_id_{_uuid_mod.uuid4().hex[:8]}", _CODE_ARTIFACT)
+    runtime_arn, runtime_id = created["agentRuntimeArn"], created["agentRuntimeId"]
+    default_arn = f"{runtime_arn}/runtime-endpoint/DEFAULT"
+    denied_arn = runtime_arn if denied_resource == "runtime" else default_arn
+    user = iam_user(policy={"Version": "2012-10-17", "Statement": [
+        {"Effect": "Deny", "Action": "bedrock-agentcore:*", "Resource": denied_arn}]})
+    try:
+        for resource_arn in (runtime_arn, default_arn):
+            ctl.put_resource_policy(resourceArn=resource_arn, policy=json.dumps({
+                "Version": "2012-10-17",
+                "Statement": [{"Effect": "Allow", "Principal": {"AWS": user.arn},
+                               "Action": "bedrock-agentcore:*", "Resource": resource_arn}]}))
+        with pytest.raises(ClientError) as exc:
+            _DENY_OPS[operation](user.client("bedrock-agentcore"), runtime_arn)
+        assert exc.value.response["Error"]["Code"] == "AccessDeniedException"
+    finally:
+        for resource_arn in (runtime_arn, default_arn):
+            try:
+                ctl.delete_resource_policy(resourceArn=resource_arn)
+            except ClientError:
+                pass
+        ctl.delete_agent_runtime(agentRuntimeId=runtime_id)
