@@ -120,28 +120,69 @@ def _generated_cert_ips() -> "list[str]":
     return [host] if host and _is_ip(host) and host not in ("127.0.0.1", "::1") else []
 
 
-def public_cert_path(cert_path: str) -> "str | None":
-    """A world-readable copy of the gateway certificate to hand containers; ``cert_path`` stays 0600."""
+def _certificates_pem(path: str) -> "bytes | None":
+    """Only the CERTIFICATE blocks of the PEM file at ``path``, re-encoded; None if it has none.
+
+    A user's MINISTACK_SSL_CERT may carry its private key too, and what is derived from it is handed to
+    containers world-readable, so nothing but certificates is ever copied out of it.
+    """
     try:
-        blob = open(cert_path, "rb").read()
+        data = open(path, "rb").read()
     except OSError:
         return None
-    return _write_atomic(os.path.join(os.path.dirname(cert_path), "ministack-ca.pem"), blob)
+    try:
+        import warnings
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives.serialization import Encoding
+
+        with warnings.catch_warnings():
+            # Non-positive serials in the shipped roots: warns now, raises later.
+            warnings.simplefilter("ignore")
+            certs = x509.load_pem_x509_certificates(data)
+        return b"".join(cert.public_bytes(Encoding.PEM) for cert in certs)
+    except ImportError:
+        pass
+    except ValueError:
+        return None
+    import re
+    import ssl
+
+    blocks = re.findall(rb"-----BEGIN CERTIFICATE-----\r?\n.+?-----END CERTIFICATE-----", data, re.S)
+    try:
+        pems = [ssl.DER_cert_to_PEM_cert(ssl.PEM_cert_to_DER_cert(block.decode("ascii"))) for block in blocks]
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return "".join(pems).encode() or None
+
+
+def _derived_path(name: str) -> "str | None":
+    """Where a file derived from the gateway certificate goes: MiniStack's own TLS directory, never
+    beside a user-supplied certificate."""
+    try:
+        return os.path.join(private_tls_dir(), name)
+    except SystemExit:
+        return None
+
+
+def public_cert_path(cert_path: str) -> "str | None":
+    """A world-readable copy of the gateway certificate's certificates to hand containers, or None."""
+    blob, target = _certificates_pem(cert_path), _derived_path("ministack-ca.pem")
+    return _write_atomic(target, blob) if blob and target else None
 
 
 def ca_bundle_path(cert_path: str) -> "str | None":
-    """System roots plus `cert_path` (the *_CA_BUNDLE vars replace the store), or None."""
+    """System roots plus `cert_path`'s certificates (the *_CA_BUNDLE vars replace the store), or None."""
     import ssl
 
     paths = ssl.get_default_verify_paths()
     system = paths.cafile or paths.openssl_cafile
     if not system or not os.path.exists(system):
         return None
-    try:
-        blob = b"\n".join(open(source, "rb").read() for source in (system, cert_path))
-    except OSError:
+    roots, ours, target = _certificates_pem(system), _certificates_pem(cert_path), _derived_path("ca-bundle.pem")
+    if not (roots and ours and target):
         return None
-    return _write_atomic(os.path.join(os.path.dirname(cert_path), "ca-bundle.pem"), blob)
+    return _write_atomic(target, roots + ours)
 
 
 JAVA_TRUSTSTORE_PASSWORD = "changeit"
@@ -169,7 +210,10 @@ def java_truststore_path(cert_path: str) -> "str | None":
             # Non-positive serials in the shipped roots: warns now, raises later.
             warnings.simplefilter("ignore")
             roots = x509.load_pem_x509_certificates(open(system, "rb").read())
-            roots.extend(x509.load_pem_x509_certificates(open(cert_path, "rb").read()))
+            ours = _certificates_pem(cert_path)
+            if not ours:
+                return None
+            roots.extend(x509.load_pem_x509_certificates(ours))
             blob = pkcs12.serialize_key_and_certificates(
                 name=b"ministack", key=None, cert=None, cas=roots,
                 encryption_algorithm=BestAvailableEncryption(
@@ -177,7 +221,8 @@ def java_truststore_path(cert_path: str) -> "str | None":
             )
     except Exception:
         return None
-    return _write_atomic(os.path.join(os.path.dirname(cert_path), "truststore.p12"), blob)
+    target = _derived_path("truststore.p12")
+    return _write_atomic(target, blob) if target else None
 
 
 def _cert_names(cert_path: str, names: "list[str]", ips: "list[str]" = ()) -> bool:

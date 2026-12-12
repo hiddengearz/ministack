@@ -653,3 +653,53 @@ def test_trust_files_for_containers_are_world_readable_and_the_gateway_pair_is_n
     for path in (cert_path, key_path):
         assert stat.S_IMODE(os.stat(path).st_mode) == 0o600, path
 
+
+
+def _combined_pem(tmp_path):
+    """A user-supplied MINISTACK_SSL_CERT that carries its private key too, as some tools write it."""
+    cert, key = _byo_cert(tmp_path)
+    combined = tmp_path / "byo" / "combined.pem"
+    combined.parent.mkdir()
+    combined.write_bytes(open(cert, "rb").read() + open(key, "rb").read())
+    return str(combined), open(cert).read()
+
+
+def test_files_derived_from_a_combined_pem_carry_only_its_certificate(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    combined, cert_text = _combined_pem(tmp_path)
+    paths = [tls.public_cert_path(combined), tls.ca_bundle_path(combined), tls.java_truststore_path(combined)]
+    for path in paths[:2]:
+        assert path, "nothing written"
+        text = open(path).read()
+        assert "PRIVATE KEY" not in text, path
+        assert cert_text.strip() in text, path
+    for path in paths:
+        if path:
+            assert os.path.dirname(path) == tls.private_tls_dir(), path
+    assert sorted(os.listdir(tmp_path / "byo")) == ["combined.pem"]
+
+
+def test_nothing_is_derived_from_a_pem_without_a_certificate(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    _cert, key = _byo_cert(tmp_path)
+    assert tls.public_cert_path(key) is None
+    assert tls.ca_bundle_path(key) is None
+    assert tls.java_truststore_path(key) is None
+
+
+def test_certificates_are_extracted_without_cryptography_too(tmp_path, monkeypatch):
+    """cryptography is an optional dependency; the stdlib path must also drop the key."""
+    import sys
+
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    combined, cert_text = _combined_pem(tmp_path)
+    monkeypatch.setitem(sys.modules, "cryptography", None)
+    path = tls.public_cert_path(combined)
+    text = open(path).read()
+    assert "PRIVATE KEY" not in text and cert_text.strip() in text
