@@ -2550,3 +2550,209 @@ class ProvidedWorker(Worker):
             self._stopping = True
         self._shutdown_server()
         self._join_log_thread()
+
+
+# ---------------------------------------------------------------------------
+# Runtime API for container-image execution environments
+# ---------------------------------------------------------------------------
+
+_CONTAINER_RESULT_RE = re.compile(r"/2018-06-01/runtime/invocation/([^/]+)/(response|error)")
+
+
+class ContainerRuntimeAPI:
+    """The Lambda Runtime API that one container-image execution environment polls.
+
+    Lambda serves the Runtime API to every execution environment and names its
+    address in ``AWS_LAMBDA_RUNTIME_API`` ("The host and port of the runtime
+    API", configuration-envvars.html). A container image's runtime interface
+    client reads that variable and long-polls ``/runtime/invocation/next``
+    (runtimes-api.html): an image on a non-AWS base gets its client from the
+    image itself (images-create.html), and the AWS base images run their
+    runtime directly when the variable is set, starting their Runtime Interface
+    Emulator only when it is not. The variable is a bare host:port (the
+    Node.js client refuses anything else), so each environment gets its own
+    server and port. The warm pool leases an environment to one invocation at a
+    time, so at most one event is in flight.
+
+    On Lambda the API is reachable only from inside the environment, so the
+    server listens on one interface, never all of them, and answers only the
+    environment's own addresses (``allow``); until those are known a request
+    waits for them. A Docker engine that forwards a container's connections to
+    the host's loopback hides the container's address, so there the caller
+    check can only be loopback, which no other machine can reach.
+    """
+
+    def __init__(self, bind_host: str):
+        import http.server
+
+        self._cond = threading.Condition()
+        self._event = None          # (request_id, body, headers) not yet taken by /next
+        self._request_id = None     # the invocation whose result is awaited
+        self._outcome = None        # (kind, payload, error_type); kind is response, error or init_error
+        self._closed = False
+        self.taken_at = None        # when the runtime took the in-flight event
+        self.logs_since = None      # where the next invocation's share of the container log starts
+        self.bind_host = bind_host
+        self._allowed: set | None = None
+        self._allowed_known = threading.Event()
+        self._polled = False        # the runtime has called /next: Init is over
+        api = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def _read_body(self):
+                if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+                    chunks = []
+                    while True:
+                        size = int(self.rfile.readline().strip(), 16)
+                        if size == 0:
+                            self.rfile.readline()
+                            break
+                        chunks.append(self.rfile.read(size))
+                        self.rfile.readline()
+                    return b"".join(chunks)
+                length = int(self.headers.get("Content-Length", 0))
+                return self.rfile.read(length) if length else b""
+
+            def _respond(self, code: int, body: bytes = b"", headers: dict | None = None):
+                self.send_response(code)
+                for name, value in (headers or {}).items():
+                    self.send_header(name, value)
+                if body:
+                    self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def _caller_allowed(self) -> bool:
+                if api._caller_allowed(self.client_address[0]):
+                    return True
+                self._respond(403, json.dumps({"errorMessage": "Forbidden", "errorType": "AccessDenied"}).encode())
+                return False
+
+            def do_GET(self):
+                if not self._caller_allowed():
+                    return
+                if self.path.rstrip("/") != "/2018-06-01/runtime/invocation/next":
+                    self._respond(404)
+                    return
+                taken = api._take()
+                if taken is None:
+                    self._respond(500, b'{"errorMessage":"execution environment stopped"}')
+                    return
+                _request_id, body, headers = taken
+                self._respond(200, body or b"{}", headers)
+
+            def do_POST(self):
+                if not self._caller_allowed():
+                    return
+                body = self._read_body()
+                try:
+                    payload = json.loads(body)
+                except json.JSONDecodeError:
+                    payload = body.decode("utf-8", errors="replace")
+                error_type = self.headers.get("Lambda-Runtime-Function-Error-Type")
+                if self.path.rstrip("/") == "/2018-06-01/runtime/init/error":
+                    state = api._finish(None, "init_error", payload, error_type)
+                    if state:
+                        # The rendering of AWS's Runtime Interface Emulator once Init is over
+                        # (internal/lambda/rapi/handler/initerror.go, core/states.go).
+                        self._respond(403, json.dumps({
+                            "errorMessage": f"State transition from {state} to InitError failed for runtime. "
+                                            "Error: State transition is not allowed",
+                            "errorType": "InvalidStateTransition"}).encode())
+                        return
+                    self._respond(202, b'{"status":"OK"}')
+                    return
+                match = _CONTAINER_RESULT_RE.fullmatch(self.path.rstrip("/"))
+                if not match:
+                    self._respond(404)
+                    return
+                if not api._finish(match.group(1), match.group(2), payload, error_type):
+                    # The rendering AWS's Runtime Interface Emulator gives an unknown request ID.
+                    self._respond(400, json.dumps({"errorMessage": "Invalid request ID",
+                                                   "errorType": "InvalidRequestID"}).encode())
+                    return
+                self._respond(202, b'{"status":"OK"}')
+
+        self._server = http.server.ThreadingHTTPServer((bind_host, 0), Handler)
+        self._server.daemon_threads = True
+        self.port = self._server.server_address[1]
+        threading.Thread(target=self._server.serve_forever, daemon=True,
+                         name="ministack-lambda-runtime-api").start()
+
+    def allow(self, addresses) -> None:
+        """The environment's own addresses: the only callers the API answers."""
+        self._allowed = set(addresses)
+        self._allowed_known.set()
+
+    def _caller_allowed(self, address: str) -> bool:
+        self._allowed_known.wait(_PROVIDED_INIT_TIMEOUT)
+        return address in (self._allowed or ())
+
+    def submit(self, request_id: str, body: bytes, *, deadline_ms: int, function_arn: str,
+               trace_id: str | None = None) -> None:
+        headers = {
+            "Lambda-Runtime-Aws-Request-Id": request_id,
+            "Lambda-Runtime-Deadline-Ms": str(deadline_ms),
+            "Lambda-Runtime-Invoked-Function-Arn": function_arn,
+        }
+        if trace_id:
+            headers["Lambda-Runtime-Trace-Id"] = trace_id
+        with self._cond:
+            self._event = (request_id, body, headers)
+            self._request_id = request_id
+            self.taken_at = None
+            if self._outcome is None or self._outcome[0] != "init_error":
+                self._outcome = None
+            self._cond.notify_all()
+
+    def wait(self, seconds: float):
+        """The in-flight invocation's outcome, or None if it has not arrived within ``seconds``."""
+        with self._cond:
+            if self._outcome is None:
+                self._cond.wait(seconds)
+            return self._outcome
+
+    def abandon(self) -> None:
+        """Forget the in-flight invocation (it timed out); a late result for it is refused."""
+        with self._cond:
+            self._event = self._request_id = None
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        self._server.shutdown()
+        self._server.server_close()
+
+    def _take(self):
+        with self._cond:
+            while self._event is None and not self._closed:
+                self._cond.wait(0.5)
+            if self._closed:
+                return None
+            taken, self._event = self._event, None
+            self.taken_at = time.time()
+            self._polled = True
+            return taken
+
+    def _finish(self, request_id, kind: str, payload, error_type):
+        """Record a result. An init/error once Init is over is refused: the runtime's state name is returned.
+        A result for any request but the one the runtime was handed is refused: False is returned."""
+        with self._cond:
+            if kind == "init_error":
+                if self._polled:
+                    return "Running" if self._request_id and self._event is None else "Ready"
+            else:
+                if request_id is None or request_id != self._request_id or self._event is not None:
+                    return False
+                self._request_id = None
+            self._outcome = (kind, payload, error_type)
+            self._cond.notify_all()
+            return None if kind == "init_error" else True

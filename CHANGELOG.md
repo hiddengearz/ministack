@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Lambda (Docker) — container images that bring their own runtime interface client** — an Image function started without `AWS_LAMBDA_RUNTIME_API`, and MiniStack invoked it by posting to the Runtime Interface Emulator inside the image. An image built on a non-AWS base with a runtime interface client, as the Lambda guide describes, has no emulator in its entrypoint, so its client failed at start (`KeyError: 'AWS_LAMBDA_RUNTIME_API'` from the Python client) and every invocation returned `Runtime.ExitError`. MiniStack now serves each Image environment the Lambda Runtime API and sets `AWS_LAMBDA_RUNTIME_API` to it, as Lambda does: the runtime takes each event from `/runtime/invocation/next` with the request ID, deadline and invoked function ARN headers, and its `/response`, `/error` or `/init/error` is the invocation's result. The AWS base images, whose entrypoint starts the emulator only when the variable is unset, now run their runtime against the same API. A runtime that exits mid-invocation fails it with `Runtime.ExitError` ("Runtime exited with error: exit status N") and its environment is replaced. Zip functions still run through the emulator in MiniStack's runtime images.
+
 ## [1.6.1] — 2026-12-10
 
 ### Added
