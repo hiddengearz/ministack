@@ -12762,6 +12762,29 @@ def test_lambda_streamify_response_invoke_returns_buffered_body(lam, executor):
 
 
 @pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
+def test_lambda_streamify_response_es_module_handler(lam, executor):
+    """An ES module handler (index.mjs, as bundlers emit for ESM output) streams too."""
+    code = (
+        "export const handler = awslambda.streamifyResponse(async (event, responseStream) => {\n"
+        "  responseStream.write('esm ');\n"
+        "  responseStream.end('stream');\n"
+        "});\n"
+    )
+    fname = f"rs-esm-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname, Runtime="nodejs24.x", Role=_LAMBDA_ROLE, Handler="index.handler",
+        Code={"ZipFile": _make_zip_js(code, "index.mjs")},
+    )
+    try:
+        resp = lam.invoke(FunctionName=fname, Payload=b"{}")
+        payload = resp["Payload"].read()
+        assert "FunctionError" not in resp, payload
+        assert payload == b"esm stream"
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+@pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
 def test_lambda_streamify_response_invoke_with_response_stream(lam, executor):
     """InvokeWithResponseStream frames the written bytes as PayloadChunk events, then InvokeComplete."""
     with _nodejs_lambda(lam, _STREAM_CHUNKS_JS, prefix="rs-iwrs", runtime="nodejs24.x") as fname:
