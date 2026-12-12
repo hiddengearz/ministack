@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **CloudFormation — `Fn::GetAtt` on `AWS::EC2::VPC`** — only `VpcId`, `DefaultSecurityGroup` and `DefaultNetworkAcl` could be read, so `vpc.vpcCidrBlock` in CDK failed the stack with "Requested attribute CidrBlock does not exist in schema for AWS::EC2::VPC". `CidrBlock`, `CidrBlockAssociations` (the association ids of the IPv4 CIDR blocks, primary first) and `Ipv6CidrBlocks` (an empty list: no IPv6 CIDR block is modelled on a VPC) are now returned too, from the same record `DescribeVpcs` renders. The `VpcEncryptionControl.*` attributes are not provided. Per the AWS documentation and registry schema.
+
 ## [1.6.1] — 2026-12-10
 
 ### Added
