@@ -11245,8 +11245,9 @@ def _cw_metric_alarm_record(name, props):
         alarm["DatapointsToAlarm"] = int(dta)
     if metrics:
         # A metric math alarm has no single metric: DescribeAlarms omits the
-        # fields PutMetricAlarm leaves out when Metrics is used.
-        for key in ("MetricName", "Namespace", "Statistic", "Dimensions", "Unit"):
+        # fields PutMetricAlarm leaves out when Metrics is used. Dimensions
+        # stays, an empty list, as it does for an alarm put through the API.
+        for key in ("MetricName", "Namespace", "Statistic", "Unit"):
             alarm.pop(key, None)
         if props.get("Period") is None:
             del alarm["Period"]

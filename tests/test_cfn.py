@@ -7870,6 +7870,35 @@ def test_cfn_cloudwatch_alarm_metric_math(cfn, cw):
     assert cw.describe_alarms(AlarmNames=[alarm_name])["MetricAlarms"] == []
 
 
+def test_cfn_cloudwatch_alarm_metric_math_describes_as_put_metric_alarm_does(cfn, cw):
+    """A stack's metric math alarm and one created with PutMetricAlarm carry the same fields."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-cwmath-same-{uid}"
+    stack_alarm, api_alarm = f"cfn-cw-math-{uid}", f"api-cw-math-{uid}"
+    queries = [
+        {"Id": "errors", "MetricStat": {"Metric": {"Namespace": f"CfnCwMath/{uid}", "MetricName": "Errors"},
+                                        "Period": 300, "Stat": "Sum"}, "ReturnData": False},
+        {"Id": "rate", "Expression": "errors * 100", "ReturnData": True},
+    ]
+    common = {"ComparisonOperator": "GreaterThanOrEqualToThreshold", "EvaluationPeriods": 1, "Threshold": 5}
+    cw.put_metric_alarm(AlarmName=api_alarm, Metrics=queries, **common)
+    template = {"Resources": {"MathAlarm": {"Type": "AWS::CloudWatch::Alarm", "Properties": {
+        "AlarmName": stack_alarm, "Metrics": queries, **common}}}}
+    cfn.create_stack(StackName=stack_name, TemplateBody=json.dumps(template))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        from_stack = cw.describe_alarms(AlarmNames=[stack_alarm])["MetricAlarms"][0]
+        from_api = cw.describe_alarms(AlarmNames=[api_alarm])["MetricAlarms"][0]
+        assert from_api["Dimensions"] == []
+        # AlarmDescription is "" for every stack alarm, metric math or not; not in scope here.
+        assert sorted(set(from_stack) - {"AlarmDescription"}) == sorted(from_api)
+        assert from_stack["Dimensions"] == from_api["Dimensions"]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+        cw.delete_alarms(AlarmNames=[api_alarm])
+
+
 def test_cfn_cloudwatch_alarm_metric_math_requires_comparison_operator(cfn):
     """ComparisonOperator stays required when Metrics replaces MetricName."""
     uid = _uuid_mod.uuid4().hex[:8]
