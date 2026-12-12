@@ -12187,13 +12187,14 @@ def _waf_ip_set_error(logical_id, exc):
     """The failure a real account reported for a refused IP set: CloudFormation
     checks the Description pattern itself before calling the service; an
     address the service refuses comes back as the resource handler's
-    InvalidRequest (recorded 2026-12-11)."""
+    InvalidRequest, and a duplicate name as AlreadyExists (recorded 2026-12-11)."""
     if exc.code == "ValidationException":
         return ValueError(f"Properties validation failed for resource {logical_id} with message: "
                           "#/Description: failed validation constraint for keyword [pattern]")
+    handler_code = "AlreadyExists" if exc.code == "WAFDuplicateItemException" else "InvalidRequest"
     return ValueError(f'Resource handler returned message: "{exc.message} (Service: Wafv2, Status Code: 400, '
                       f'Request ID: {new_uuid()}) (SDK Attempt Count: 1)" '
-                      f"(RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)")
+                      f"(RequestToken: {new_uuid()}, HandlerErrorCode: {handler_code})")
 
 
 def _waf_ip_set_create(logical_id, props, stack_name):
@@ -12201,7 +12202,8 @@ def _waf_ip_set_create(logical_id, props, stack_name):
     try:
         uid, arn, record = _waf.create_ip_set_record(name, props.get("Scope", "REGIONAL"), props)
     except _waf.DuplicateItemError as exc:
-        raise ValueError(f"WAFDuplicateItemException: IPSet {exc} already exists") from exc
+        raise _waf_ip_set_error(logical_id, _waf.InvalidIPSetError(
+            "WAFDuplicateItemException", _waf._DUPLICATE_ITEM_MESSAGE)) from exc
     except _waf.InvalidIPSetError as exc:
         raise _waf_ip_set_error(logical_id, exc) from exc
     # Ref is "name|id|scope" (aws-resource-wafv2-ipset).

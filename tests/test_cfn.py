@@ -9463,6 +9463,14 @@ def test_cfn_wafv2_ip_set_refuses_a_name_already_used_in_the_scope(cfn, wafv2):
     try:
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "ROLLBACK_COMPLETE", stack.get("StackStatusReason")
+        reasons = [e.get("ResourceStatusReason", "")
+                   for e in cfn.describe_stack_events(StackName=stack_name)["StackEvents"]
+                   if e["LogicalResourceId"] == "Blocked" and e["ResourceStatus"] == "CREATE_FAILED"]
+        assert len(reasons) == 1
+        assert ('Resource handler returned message: "AWS WAF couldn\u2019t perform the operation because '
+                'some resource in your request is a duplicate of an existing one. (Service: Wafv2, '
+                'Status Code: 400') in reasons[0]
+        assert "HandlerErrorCode: AlreadyExists" in reasons[0]
         assert [s["Id"] for s in wafv2.list_ip_sets(Scope="REGIONAL")["IPSets"]
                 if s["Name"] == name] == [made["Id"]]
     finally:
