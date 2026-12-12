@@ -1073,6 +1073,91 @@ function patchAwsSdk() {
 
 let handlerFn = null;
 
+// Response streaming as AWS's Node.js runtime client provides it: the `awslambda` global
+// (src/utils/globals.ts) marks a handler with streamifyResponse, HttpResponseStream.from
+// (src/stream/http-response-stream.ts) frames status and headers as a JSON prelude and eight NUL
+// bytes ahead of the first write, and the stream itself (src/stream/response-stream.ts) refuses a
+// content type once written to and JSON-encodes a write that is not a string or bytes.
+const _MS_HANDLER_STREAMING = Symbol.for("aws.lambda.runtime.handler.streaming");
+const _MS_HANDLER_HIGHWATERMARK = Symbol.for("aws.lambda.runtime.handler.streaming.highWaterMark");
+
+function _msInstallAwsLambdaGlobal() {
+  const off = process.env.AWS_LAMBDA_NODEJS_NO_GLOBAL_AWSLAMBDA;
+  if (off === "1" || off === "true") return;
+  globalThis.awslambda = Object.assign({}, globalThis.awslambda, {
+    streamifyResponse: (handler, options) => {
+      handler[_MS_HANDLER_STREAMING] = "response";
+      if (typeof options?.highWaterMark === "number") {
+        handler[_MS_HANDLER_HIGHWATERMARK] = parseInt(String(options.highWaterMark));
+      }
+      return handler;
+    },
+    HttpResponseStream: class HttpResponseStream {
+      static from(underlyingStream, prelude) {
+        underlyingStream.setContentType("application/vnd.awslambda.http-integration-response");
+        const metadataPrelude = JSON.stringify(prelude);
+        underlyingStream._onBeforeFirstWrite = (write) => {
+          write(metadataPrelude);
+          write(new Uint8Array(8));
+        };
+        return underlyingStream;
+      }
+    },
+  });
+}
+
+// The writable a streaming handler gets: what it writes is collected for MiniStack's reply.
+function _msResponseStream(highWaterMark) {
+  const { Writable } = require("stream");
+  const chunks = [];
+  let written = false;
+  const stream = new Writable({
+    highWaterMark,
+    write(chunk, encoding, cb) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding));
+      cb();
+    },
+  });
+  const origWrite = stream.write.bind(stream);
+  stream.write = (chunk, encoding, callback) => {
+    let data = chunk;
+    if (typeof chunk !== "string" && !Buffer.isBuffer(chunk) && !(chunk instanceof Uint8Array)) {
+      data = JSON.stringify(chunk);
+    }
+    if (!written && typeof stream._onBeforeFirstWrite === "function") {
+      stream._onBeforeFirstWrite((ch) => origWrite(ch));
+    }
+    written = true;
+    return origWrite(data, encoding, callback);
+  };
+  stream.setContentType = (contentType) => {
+    if (written) {
+      throw _msRuntimeError("Runtime.InvalidStreamingOperation", "Cannot set content-type, too late.");
+    }
+  };
+  return { stream, body: () => Buffer.concat(chunks).toString("base64") };
+}
+
+// One streaming invocation, as the runtime's StreamingInvokeProcessor runs it: the handler must
+// return a promise, and the invocation ends when that settles and the stream has finished. A
+// failure after the first write keeps what was written; the runtime sends it with error trailers.
+async function _msInvokeStreaming(event, context) {
+  const rs = _msResponseStream(handlerFn[_MS_HANDLER_HIGHWATERMARK]);
+  try {
+    const result = handlerFn(event, rs.stream, context);
+    if (typeof result !== "object" || result === null || typeof result.then !== "function") {
+      throw new Error("Streaming does not support non-async handlers.");
+    }
+    if (typeof (await result) !== "undefined") console.warn("Streaming handlers ignore return values.");
+    await require("stream").promises.finished(rs.stream);
+  } catch (e) {
+    console.error("Invoke Error", JSON.stringify(_msFormatError(e)));
+    _msFail(e, { trace: (e && e.stack) || "", stream: rs.body() });
+    return;
+  }
+  _realStdoutWrite(JSON.stringify({ status: "ok", result: null, stream: rs.body() }) + "\n");
+}
+
 // The error document AWS's Node.js runtime client posts (formatError in src/utils/error.ts).
 function _msFormatError(error) {
   try {
@@ -1123,6 +1208,7 @@ rl.on("line", async (line) => {
       process.env.AWS_LAMBDA_FUNCTION_MEMORY_SIZE = String(msg.memory || process.env.AWS_LAMBDA_FUNCTION_MEMORY_SIZE || "128");
       process.env._LAMBDA_FUNCTION_ARN = msg.arn || process.env._LAMBDA_FUNCTION_ARN || "";
       patchAwsSdk();
+      _msInstallAwsLambdaGlobal();
       try {
         const fullPath = path.resolve(code_dir, modPath);
         let mod;
@@ -1261,6 +1347,10 @@ rl.on("line", async (line) => {
       context.succeed = (res) => settle(null, res);
       context.fail = (err) => settle(err || new Error("fail"));
 
+      if (handlerFn[_MS_HANDLER_STREAMING]) {
+        await _msInvokeStreaming(event, context);
+        return;
+      }
       const result = handlerFn(event, context, callback);
       if (result && typeof result.then === "function") {
         // Async/Promise handler

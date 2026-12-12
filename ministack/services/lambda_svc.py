@@ -2879,14 +2879,13 @@ def _es_encode_message(headers: dict[str, str], payload: bytes) -> bytes:
     return msg_head + message_crc
 
 
-def _build_response_stream(payload: bytes, is_error: bool, function_error: str | None) -> bytes:
+def _build_response_stream(payload: bytes, error: dict | None) -> bytes:
     """Build the full vnd.amazon.eventstream body for InvokeWithResponseStream.
 
-    Real AWS emits one or more PayloadChunk events followed by an InvokeComplete
-    (success) or InvokeError (handler failure) event. We always emit:
-      PayloadChunk(payload) + InvokeComplete({})
-    (or InvokeError if the handler raised), because our execution model is
-    atomic — we don't see chunks mid-flight.
+    Real AWS emits the response as PayloadChunk events followed by one
+    InvokeComplete. A failed invocation is reported on InvokeComplete, whose
+    members (botocore model: ErrorCode, ErrorDetails, LogResult) are the
+    event's JSON body; absent when the invocation succeeded.
     """
     stream = b""
     if payload:
@@ -2895,23 +2894,11 @@ def _build_response_stream(payload: bytes, is_error: bool, function_error: str |
             ":event-type": "PayloadChunk",
             ":content-type": "application/octet-stream",
         }, payload)
-    if is_error:
-        err_payload = json.dumps({
-            "errorCode": 500,
-            "errorDetails": function_error or "Unhandled",
-        }).encode()
-        stream += _es_encode_message({
-            ":message-type": "event",
-            ":event-type": "InvokeComplete",
-            ":content-type": "application/json",
-        }, err_payload)
-    else:
-        # InvokeComplete payload is an empty JSON object per AWS wire traces.
-        stream += _es_encode_message({
-            ":message-type": "event",
-            ":event-type": "InvokeComplete",
-            ":content-type": "application/json",
-        }, b"{}")
+    stream += _es_encode_message({
+        ":message-type": "event",
+        ":event-type": "InvokeComplete",
+        ":content-type": "application/json",
+    }, json.dumps(error or {}).encode())
     return stream
 
 
@@ -2924,31 +2911,42 @@ async def _invoke_with_response_stream(name: str, event: dict, headers: dict,
     binary messages (`PayloadChunk`, then `InvokeComplete`), each with a
     prelude CRC and a message CRC. SDK clients (boto3's EventStream parser,
     AWS SDK for Java v2, etc.) validate both CRCs and will raise on a single
-    flipped bit. We emit a single PayloadChunk containing the handler's
-    response payload followed by an InvokeComplete — wire-valid framing,
-    functionally equivalent to atomic-response handlers.
+    flipped bit.
 
-    Handlers that genuinely stream chunks mid-execution would need a
-    streaming RIE, which AWS's public Runtime Interface Emulator does not
-    provide — so we cannot do any better without a custom RIE fork.
+    A response-streaming handler's bytes are what it wrote to its response
+    stream. If it fails after writing, the runtime reports the failure in the
+    Lambda-Runtime-Function-Error-Type / -Body trailers, and Lambda forwards
+    that metadata to the client: the bytes already written still arrive, and
+    InvokeComplete carries the error type as ErrorCode and the runtime's error
+    document as ErrorDetails. The bytes are sent once the invocation ends,
+    not as the handler writes them.
     """
-    status, resp_headers, resp_body = await _invoke(name, event, headers, path_qualifier, query_params)
+    sink: list = []
+    status, resp_headers, resp_body = await _invoke(name, event, headers, path_qualifier, query_params,
+                                                    result_sink=sink)
     # An HTTP-level failure (ResourceNotFoundException 404, throttles, ...)
     # never streams on AWS: the error is a plain JSON response, and wrapping
     # it in an eventstream envelope crashes SDK parsers. Only a 200 —
     # including a handler error, which rides InvokeComplete — is framed.
     if status != 200:
         return status, resp_headers, resp_body
-    # Detect handler-level errors from the standard invoke path so we can flip
-    # to the InvokeError event type in the stream.
-    is_error = bool(resp_headers and resp_headers.get("X-Amz-Function-Error"))
+    result = sink[0] if sink else {}
     function_error = (resp_headers or {}).get("X-Amz-Function-Error")
-    stream_bytes = _build_response_stream(resp_body or b"", is_error, function_error)
+    payload = result["stream"] if "stream" in result else (resp_body or b"")
+    error = None
+    if function_error:
+        body = result.get("body")
+        error_type = body.get("errorType") if isinstance(body, dict) else None
+        error = {
+            "ErrorCode": error_type or function_error,
+            "ErrorDetails": json.dumps(body) if isinstance(body, dict) else (resp_body or b"").decode("utf-8", "replace"),
+        }
+    stream_bytes = _build_response_stream(payload, error)
     out_headers = {
         "Content-Type": "application/vnd.amazon.eventstream",
         "X-Amzn-Lambda-Response-Streamed": "true",
     }
-    if is_error and function_error:
+    if function_error:
         out_headers["X-Amz-Function-Error"] = function_error
     return status, out_headers, stream_bytes
 
@@ -3278,7 +3276,7 @@ def _update_config(name: str, data: dict):
 
 
 async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | None = None,
-                  query_params: dict | None = None):
+                  query_params: dict | None = None, result_sink: list | None = None):
     if name not in _functions:
         return error_response_json(
             "ResourceNotFoundException",
@@ -3419,6 +3417,8 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
     _t_start = time.time()
     result = await run_reentrant(_execute_function_with_config_scope, exec_record, event, invocation_id,
                                  thread_name="ministack-lambda-invoke")
+    if result_sink is not None:
+        result_sink.append(result)
     _duration_ms = (time.time() - _t_start) * 1000.0
     _emit_lambda_metrics(
         name,
@@ -4302,6 +4302,29 @@ _RIE_FAILED_RE = re.compile(r"\b(Invoke|Init) failed\b.*?\berror=(.+?)(?= Invoke
 _RIE_FATAL_TYPE_RE = re.compile(r"First fatal error stored in appctx: ([\w.]+)")
 
 
+def _rie_streamed_invoke_error(logs: str, request_id: str) -> dict | None:
+    """The error of a response-streaming invocation that failed, from the runtime's own log line.
+
+    A streaming handler's failure travels in the Lambda-Runtime-Function-Error-Type / -Body
+    trailers of its response, which RIE drops: it answers 200 with the bytes written. The Node.js
+    runtime client also logs the failure as ``<time>\t<request id>\tERROR\tInvoke Error \t<json>``
+    (plain-text log format), and that line names the request, so it is read from there.
+    """
+    m = re.search(r"^\S+\t" + re.escape(request_id) + r"\tERROR\tInvoke Error \t(\{.*\})$", logs, re.M)
+    if not m:
+        return None
+    try:
+        logged = json.loads(m.group(1))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(logged, dict) or "errorType" not in logged:
+        return None
+    # The trailer carries the runtime's error document (formatError): type, message, trace.
+    trace = logged.get("stack")
+    return {"errorType": logged["errorType"], "errorMessage": logged.get("errorMessage", ""),
+            "trace": trace if isinstance(trace, list) else []}
+
+
 def _rie_failure_is_retryable(exc: BaseException) -> bool:
     """Is a failed RIE request worth retrying while the container comes up?
 
@@ -4422,7 +4445,8 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
                 headers={"Content-Type": "application/json", "X-Amzn-RequestId": request_id},
             )
             resp = urllib.request.urlopen(req, timeout=timeout)
-            body = resp.read().decode("utf-8", errors="replace")
+            raw = resp.read()
+            body = raw.decode("utf-8", errors="replace")
             raw_payload = False
             try:
                 parsed = json.loads(body)
@@ -4442,6 +4466,11 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
             if raw_payload:
                 result["raw_payload"] = True
             function_error = _classify_function_error(parsed, err_header)
+            streamed_error = _rie_streamed_invoke_error(logs, request_id) if function_error is None else None
+            if streamed_error is not None:
+                # What the handler wrote before it failed is the stream's body.
+                result.update(body=streamed_error, error=True, function_error="Unhandled", stream=raw)
+                result.pop("raw_payload", None)
             if function_error is not None:
                 result["error"] = True
                 result["function_error"] = function_error
@@ -4792,7 +4821,39 @@ async function load() {
   }
   throw new Error("ministack context shim: handler not found: " + REAL);
 }
-exports.handler = async (event, context) => {
+// The runtime reads a response-streaming handler's mark (awslambda.streamifyResponse) off the
+// exported handler when it loads it, and only then hands the handler a response stream. So the
+// shim loads the user's handler now where Node can do so synchronously (CommonJS, and ES modules
+// without top-level await on Node.js 20.19+ and 22.12+), and exports a streaming handler for a
+// streaming one. Anything else is still loaded on first invoke, as before.
+const STREAMING = Symbol.for("aws.lambda.runtime.handler.streaming");
+const HIGH_WATER_MARK = Symbol.for("aws.lambda.runtime.handler.streaming.highWaterMark");
+function loadNow() {
+  const base = path.join(TASK_ROOT, modPart);
+  for (const ext of [".mjs", ".js", ".cjs"]) {
+    const p = base + ext;
+    if (fs.existsSync(p)) {
+      try {
+        const m = require(p);
+        return m[fnName] || (m.default && m.default[fnName]) || null;
+      } catch (e) {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+const eager = loadNow();
+if (eager) cached = eager;
+if (eager && eager[STREAMING]) {
+  const streaming = (event, responseStream, context) => {
+    if (ARN) { try { context.invokedFunctionArn = ARN; } catch (e) {} }
+    return eager(event, responseStream, context);
+  };
+  streaming[STREAMING] = eager[STREAMING];
+  if (eager[HIGH_WATER_MARK] !== undefined) streaming[HIGH_WATER_MARK] = eager[HIGH_WATER_MARK];
+  exports.handler = streaming;
+} else exports.handler = async (event, context) => {
   if (ARN) { try { context.invokedFunctionArn = ARN; } catch (e) {} }
   const fn = await load();
   // The runtime refuses this itself, but the shim's own signature hides the handler's.
@@ -5922,14 +5983,18 @@ def _execute_function_warm(func: dict, event: dict, request_id: str) -> dict:
             depth=_invoke_depth.get(),
             durable=_durable_env_overlay(),
         )
+        # A response-streaming handler's bytes, whether it finished or failed part way.
+        streamed = {"stream": base64.b64decode(result["stream"])} if "stream" in result else {}
         if result.get("status") == "ok":
+            if streamed:
+                return {"body": streamed["stream"], "log": result.get("log", ""), **streamed}
             return {"body": result.get("result"), "log": result.get("log", "")}
         if result.get("service_error"):
             return _service_error_response(f"MiniStack's worker for the function failed: {result.get('error')}")
         if isinstance(result.get("payload"), dict):
             # The runtime's own error document, as AWS's runtime client posts it.
             return {"body": result["payload"], "error": True,
-                    "log": "\n".join(filter(None, [result.get("log", ""), result.get("trace", "")]))}
+                    "log": "\n".join(filter(None, [result.get("log", ""), result.get("trace", "")])), **streamed}
         else:
             error_msg = result.get("error", "Unknown error")
             error_type = result.get("error_type") or "Runtime.HandlerError"
@@ -9261,7 +9326,9 @@ async def handle_function_url_request(
     lineage = "%08x" % zlib.crc32(func_config.get("FunctionArn", func_name).encode())
     invoke_headers = {"x-amzn-RequestId": request_id,
                       "X-Amzn-Trace-Id": f"{trace_root};Parent={secrets.token_hex(8)};Sampled=0;Lineage=1:{lineage}:0"}
-    if cfg.get("InvokeMode") == "RESPONSE_STREAM" and not result.get("error") and not result.get("throttle"):
+    # A stream that failed after it was written to has already sent its prelude, so what was written stands.
+    if (cfg.get("InvokeMode") == "RESPONSE_STREAM" and not result.get("throttle")
+            and (not result.get("error") or result.get("stream"))):
         status, resp_headers, data = _function_url_stream_response(result, cors_headers)
     else:
         proxy_response, _ = lambda_execute_result_to_api_proxy_response(result)
@@ -9287,7 +9354,7 @@ def _apply_headers_case_insensitively(base: dict, overrides: dict) -> None:
 
 def _function_url_stream_response(result: dict, cors_headers: dict) -> tuple:
     """Shape a RESPONSE_STREAM result by consuming its prelude framing."""
-    payload = result.get("body")
+    payload = result["stream"] if "stream" in result else result.get("body")
     if payload is None:
         payload = b""
     elif isinstance(payload, str):
