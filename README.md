@@ -627,8 +627,8 @@ subnet = ec2.create_subnet(
 | `AWS::Scheduler::Schedule` | Schedule name | Arn |
 | `AWS::Scheduler::ScheduleGroup` | Group name | Arn |
 | `AWS::Location::Tracker` | Tracker name | Arn, TrackerArn, CreateTime, UpdateTime |
-| `AWS::BedrockAgentCore::Runtime` | Runtime ARN | AgentRuntimeArn, AgentRuntimeId, AgentRuntimeVersion, Status, CreatedAt, LastUpdatedAt, FailureReason, WorkloadIdentityDetails.WorkloadIdentityArn |
-| `AWS::BedrockAgentCore::CodeInterpreterCustom` | Code interpreter ARN | CodeInterpreterArn, CodeInterpreterId, Status, CreatedAt, LastUpdatedAt, FailureReason |
+| `AWS::BedrockAgentCore::Runtime` | Runtime id | AgentRuntimeArn, AgentRuntimeId, AgentRuntimeVersion, Status, CreatedAt, LastUpdatedAt, FailureReason, WorkloadIdentityDetails (an object) |
+| `AWS::BedrockAgentCore::CodeInterpreterCustom` | Code interpreter id | CodeInterpreterArn, CodeInterpreterId, Status, CreatedAt, LastUpdatedAt, FailureReason |
 | `AWS::CloudFormation::WaitCondition` | Condition ID | Data, Id |
 | `AWS::CloudFormation::WaitConditionHandle` | Signal URL | Id |
 | `AWS::CloudFormation::Stack` (nested) | Child stack ARN | `Outputs.<Name>` — each child stack Output |
