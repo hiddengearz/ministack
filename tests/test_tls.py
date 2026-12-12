@@ -476,3 +476,102 @@ def test_generated_cert_names_the_execute_api_and_function_url_hosts(tmp_path, m
     assert _checkhost(cert_path, "a1b2c3d4e5.execute-api.eu-central-1.amazonaws.com")
     assert _checkhost(cert_path, "abcdefghijklmnopqrstuvwxyz012345.lambda-url.ap-southeast-2.on.aws")
     assert not _checkhost(cert_path, "a.b.execute-api.us-east-1.amazonaws.com")
+
+
+# ---------------------------------------------------------------------------
+# The advertised MINISTACK_HOST and the S3 endpoint and bucket hosts a
+# container gets under it and under host.docker.internal. A wildcard covers
+# one label only. The default certificate is the one users are told to trust
+# host-wide, so it carries no blanket wildcard for real AWS names.
+# ---------------------------------------------------------------------------
+
+
+def test_generated_cert_names_s3_hosts_under_host_docker_internal(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    cert_path, _key = tls.resolve_tls_material()
+    for host in ("s3.us-east-1.host.docker.internal", "my-bucket.s3.us-east-1.host.docker.internal",
+                 "my-bucket.s3.eu-central-1.host.docker.internal"):
+        assert _checkhost(cert_path, host), host
+    assert not _checkhost(cert_path, "a.b.s3.us-east-1.host.docker.internal")
+
+
+def test_generated_cert_names_the_advertised_ministack_host(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    monkeypatch.setenv("MINISTACK_HOST", "ministack-spike:4566")
+    cert_path, _key = tls.resolve_tls_material()
+    for host in ("ministack-spike", "s3.us-east-1.ministack-spike", "my-bucket.s3.eu-west-1.ministack-spike"):
+        assert _checkhost(cert_path, host), host
+
+
+def test_cached_cert_is_regenerated_when_ministack_host_changes(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    monkeypatch.setenv("MINISTACK_HOST", "first-name")
+    tls.resolve_tls_material()
+    monkeypatch.setenv("MINISTACK_HOST", "second-name")
+    cert_path, _key = tls.resolve_tls_material()
+    assert _checkhost(cert_path, "second-name")
+
+
+def test_ip_ministack_host_is_named_as_an_ip_address(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    monkeypatch.setenv("MINISTACK_HOST", "192.0.2.10")
+    cert_path, _key = tls.resolve_tls_material()
+    assert "IP Address:192.0.2.10" in _san_of(cert_path)
+
+
+def test_default_cert_has_no_blanket_aws_wildcards(tmp_path, monkeypatch):
+    """Users trust this certificate host-wide; it must not verify for arbitrary AWS endpoints."""
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    cert_path, _key = tls.resolve_tls_material()
+    san = _san_of(cert_path)
+    for name in ("DNS:*.amazonaws.com", "DNS:*.us-east-1.amazonaws.com", "DNS:*.s3.us-east-1.amazonaws.com",
+                 "DNS:*.us-east-1.api.aws", "DNS:*.s3.amazonaws.com"):
+        assert name + "," not in san + ",", name
+    for host in ("sts.us-east-1.amazonaws.com", "my-bucket.s3.us-east-1.amazonaws.com", "lambda.us-west-2.api.aws",
+                 "sts.amazonaws.com"):
+        assert not _checkhost(cert_path, host), host
+
+
+def test_tls_directory_is_private_to_its_owner(tmp_path, monkeypatch):
+    import stat
+
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    cert_path, key_path = tls.resolve_tls_material()
+    assert stat.S_IMODE(os.stat(os.path.dirname(cert_path)).st_mode) == 0o700
+    assert os.stat(os.path.dirname(cert_path)).st_uid == os.getuid()
+    assert stat.S_IMODE(os.stat(key_path).st_mode) == 0o600
+
+
+def test_tls_directory_left_open_is_made_private(tmp_path, monkeypatch):
+    import stat
+
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    (tmp_path / "ministack-tls").mkdir(mode=0o777)
+    os.chmod(tmp_path / "ministack-tls", 0o777)
+    cert_path, _key = tls.resolve_tls_material()
+    assert stat.S_IMODE(os.stat(os.path.dirname(cert_path)).st_mode) == 0o700
+
+
+def test_tls_directory_owned_by_another_user_is_refused(tmp_path, monkeypatch):
+    """A shared temp directory another user created first could hold a key that user knows."""
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    (tmp_path / "ministack-tls").mkdir()
+    monkeypatch.setattr(tls.os, "getuid", lambda: os.stat(tmp_path).st_uid + 1)
+    with pytest.raises(SystemExit):
+        tls.resolve_tls_material()

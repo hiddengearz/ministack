@@ -72,9 +72,50 @@ def emulated_endpoint_hosts() -> "list[str]":
     return list(dict.fromkeys(hosts))
 
 
+def _advertised_host() -> str:
+    """MINISTACK_HOST without a port, lower-cased; empty when unset."""
+    host = os.environ.get("MINISTACK_HOST", "").strip().lower()
+    if host.startswith("["):
+        return host[1:host.find("]")] if "]" in host else ""
+    return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+
+
+def _is_ip(host: str) -> bool:
+    import ipaddress
+
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def advertised_hosts() -> "list[str]":
+    """The host MiniStack advertises for itself, and the S3 endpoint and bucket hosts a container
+    gets under it and under host.docker.internal (``s3.<region>.<host>``, ``<bucket>.s3.<region>.<host>``)."""
+    from ministack.services.account import _REGIONS_LIST
+
+    regions = [os.environ.get("MINISTACK_REGION", "us-east-1")] + _REGIONS_LIST
+    bases = ["host.docker.internal"]
+    host = _advertised_host()
+    if host and not _is_ip(host):
+        bases.append(host)
+    hosts = list(bases)
+    for base in bases:
+        for r in regions:
+            hosts += [f"s3.{r}.{base}", f"*.s3.{r}.{base}"]
+    return list(dict.fromkeys(hosts))
+
+
 def _generated_cert_names() -> "list[str]":
     # Docker Lambda containers reach the gateway as host.docker.internal.
-    return ["host.docker.internal"] + cognito_idp_hosts() + iot_endpoint_hosts() + emulated_endpoint_hosts()
+    return list(dict.fromkeys(advertised_hosts() + cognito_idp_hosts() + iot_endpoint_hosts()
+                              + emulated_endpoint_hosts()))
+
+
+def _generated_cert_ips() -> "list[str]":
+    host = _advertised_host()
+    return [host] if host and _is_ip(host) and host not in ("127.0.0.1", "::1") else []
 
 
 def ca_bundle_path(cert_path: str) -> "str | None":
@@ -128,8 +169,9 @@ def java_truststore_path(cert_path: str) -> "str | None":
     return _write_atomic(os.path.join(os.path.dirname(cert_path), "truststore.p12"), blob)
 
 
-def _cert_names(cert_path: str, names: "list[str]") -> bool:
-    """Whether the certificate at `cert_path` carries every name in `names` as a SAN and is no CA.
+def _cert_names(cert_path: str, names: "list[str]", ips: "list[str]" = ()) -> bool:
+    """Whether the certificate at `cert_path` carries every name in `names` (and address in `ips`) as a SAN
+    and is no CA.
 
     webpki (rustls) refuses a CA certificate served as the leaf (CaUsedAsEndEntity).
     """
@@ -141,7 +183,13 @@ def _cert_names(cert_path: str, names: "list[str]") -> bool:
     except OSError:
         return True  # No openssl to check with; leave the cached cert alone.
     text = out.stdout or ""
-    return all(f"DNS:{name}" in text for name in names) and "CA:TRUE" not in text
+    import ipaddress
+
+    listed = {item.strip() for item in text.replace("\n", ",").split(",")}
+    return (all(f"DNS:{name}" in listed for name in names)
+            and all(f"IP Address:{ipaddress.ip_address(ip).compressed}" in listed
+                    or f"IP Address:{ipaddress.ip_address(ip).exploded}" in listed for ip in ips)
+            and "CA:TRUE" not in text)
 
 
 def trust_gateway_cert(env: dict) -> None:
@@ -157,6 +205,22 @@ def trust_gateway_cert(env: dict) -> None:
     if bundle:
         for var in ("AWS_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"):
             env.setdefault(var, bundle)
+
+
+def private_tls_dir() -> str:
+    """``${TMPDIR}/ministack-tls``, created 0700. It holds the gateway's private key, so a directory
+    another user created first in a shared temp directory is refused rather than used."""
+    tls_dir = os.path.join(tempfile.gettempdir(), "ministack-tls")
+    os.makedirs(tls_dir, mode=0o700, exist_ok=True)
+    info = os.lstat(tls_dir)
+    owner = os.getuid() if hasattr(os, "getuid") else info.st_uid
+    if not os.path.isdir(tls_dir) or os.path.islink(tls_dir) or info.st_uid != owner:
+        print(f"ERROR: {tls_dir} is not a directory owned by this user; remove it or set "
+              "MINISTACK_SSL_CERT and MINISTACK_SSL_KEY.", file=sys.stderr)
+        raise SystemExit(1)
+    if info.st_mode & 0o077:
+        os.chmod(tls_dir, 0o700)
+    return tls_dir
 
 
 def resolve_tls_material() -> "tuple[str, str]":
@@ -179,12 +243,11 @@ def resolve_tls_material() -> "tuple[str, str]":
                 raise SystemExit(1)
         return cert, key
 
-    tls_dir = os.path.join(tempfile.gettempdir(), "ministack-tls")
-    os.makedirs(tls_dir, exist_ok=True)
+    tls_dir = private_tls_dir()
     cert_path = os.path.join(tls_dir, "server.crt")
     key_path = os.path.join(tls_dir, "server.key")
     if (os.path.exists(cert_path) and os.path.exists(key_path)
-            and not _cert_names(cert_path, _generated_cert_names())):
+            and not _cert_names(cert_path, _generated_cert_names(), _generated_cert_ips())):
         # Cached by an older build or another MINISTACK_HOST: regenerate so every name is covered.
         os.remove(cert_path)
         os.remove(key_path)
@@ -198,8 +261,9 @@ def resolve_tls_material() -> "tuple[str, str]":
             "-addext", "keyUsage=critical,digitalSignature,keyEncipherment",
             "-addext", "extendedKeyUsage=serverAuth",
             "-addext",
-            "subjectAltName=DNS:localhost,DNS:ministack,"
-            + "".join(f"DNS:{host}," for host in _generated_cert_names())
+            "subjectAltName="
+            + "".join(f"DNS:{host}," for host in dict.fromkeys(["localhost", "ministack"] + _generated_cert_names()))
+            + "".join(f"IP:{ip}," for ip in _generated_cert_ips())
             + "IP:127.0.0.1,IP:0:0:0:0:0:0:0:1",
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         os.chmod(cert_path, 0o600)
