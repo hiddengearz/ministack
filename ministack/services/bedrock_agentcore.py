@@ -1888,15 +1888,10 @@ def _resource_policy_allows_invocation(
     return True
 
 
-def resource_policy_allows_without_identity(path, query_params, headers):
-    """Return whether a same-account resource policy can replace an identity Allow.
-
-    Only for an identity policy that is silent: an explicit Deny on the runtime or the endpoint the call
-    also authorizes always wins (IAM policy evaluation logic)."""
+def resource_policy_allows_without_identity(path, query_params):
+    """Return whether a same-account resource policy can replace an identity Allow."""
     from ministack.app import AUTH
-    from ministack.core.iam_actions import agentcore_endpoint_arn, agentcore_runtime_call
-    from ministack.core.iam_evaluator import enforce
-    from ministack.core.router import extract_access_key_id
+    from ministack.core.iam_actions import agentcore_runtime_call
     if not AUTH:
         return False
     call = agentcore_runtime_call(path)
@@ -1909,11 +1904,6 @@ def resource_policy_allows_without_identity(path, query_params, headers):
     principal = _principal_context(action, runtime_arn, region)
     if principal.principal_account != account_id:
         return False
-    access_key = extract_access_key_id(headers, query_params or {})
-    for arn in (runtime_arn, agentcore_endpoint_arn(path, query_params or {})):
-        identity = enforce(access_key, action, "bedrock-agentcore", region, resource_arn=arn)
-        if getattr(identity, "decision", None) == "Deny":
-            return False
     runtime_decision = _resource_policy_decision(runtime_arn, account_id, region, action)
     if runtime_decision is None or runtime_decision.decision != "Allow":
         return False
