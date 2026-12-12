@@ -383,6 +383,24 @@ def test_association_validation(route53resolver, ec2):
         "Try again with another priority number.")
 
 
+def test_rule_group_cannot_be_associated_to_the_same_vpc_twice(route53resolver, ec2):
+    r53r = route53resolver
+    rg = _rule_group(r53r)
+    vpc = _vpc(ec2)
+    base = dict(CreatorRequestId=_name("req"), FirewallRuleGroupId=rg["Id"], VpcId=vpc, Priority=101, Name="a")
+    r53r.associate_firewall_rule_group(**base)
+    for priority in (101, 102):
+        with pytest.raises(ClientError) as exc:
+            r53r.associate_firewall_rule_group(**{**base, "Priority": priority})
+        assert _code(exc) == "ValidationException"
+        assert exc.value.response["Error"]["Message"] == (
+            f'[RSLVR-02302] This DNS Firewall rule group can\u2019t be associated to a VPC: "{vpc}". '
+            f'It is already associated to VPC "{rg["Id"]}". '
+            "Try again with another VPC or DNS Firewall rule group.")
+    assert len(r53r.list_firewall_rule_group_associations(FirewallRuleGroupId=rg["Id"])
+               ["FirewallRuleGroupAssociations"]) == 1
+
+
 def test_delete_rule_group_while_associated(route53resolver, ec2):
     r53r = route53resolver
     rg = _rule_group(r53r)

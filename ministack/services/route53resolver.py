@@ -414,6 +414,11 @@ def create_association(group_id, vpc_id, creator_request_id, priority, name, mut
         raise _not_found("VPC", vpc_id)
     _validate_name(name)
     _enum(mutation_protection, ("ENABLED", "DISABLED"), "MutationProtection")
+    for other in _associations.values():
+        if other["VpcId"] == vpc_id and other["FirewallRuleGroupId"] == group_id:
+            raise ResolverError("ValidationException", f"[RSLVR-02302] This DNS Firewall rule group can\u2019t be "
+                                f'associated to a VPC: "{vpc_id}". It is already associated to VPC "{group_id}". '
+                                "Try again with another VPC or DNS Firewall rule group.")
     _validate_association_priority(priority, vpc_id)
     assoc_id = _new_id("rslvr-frgassoc")
     now = now_iso()
