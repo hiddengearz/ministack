@@ -769,6 +769,15 @@ def _agentcore_runtime_arn(path: str) -> str | None:
     return match.group(1) if match else None
 
 
+_AGENTCORE_SESSION_ACTIONS = {"commands": "InvokeAgentRuntimeCommand", "stopruntimesession": "StopRuntimeSession"}
+
+
+def _agentcore_session_call(path: str) -> tuple[str, str] | None:
+    """(action, runtime ARN) for InvokeAgentRuntimeCommand and StopRuntimeSession URIs."""
+    match = re.fullmatch(r"/runtimes/(.+?)/(commands|stopruntimesession)/?", unquote(path))
+    return (_AGENTCORE_SESSION_ACTIONS[match.group(2)], match.group(1)) if match else None
+
+
 def agentcore_endpoint_arn(path: str, query_params: dict) -> str | None:
     """The runtime-endpoint ARN InvokeAgentRuntime also authorizes: the qualifier, else DEFAULT."""
     runtime_arn = _agentcore_runtime_arn(path)
@@ -817,6 +826,8 @@ def extract_iam_action(service: str, method: str, path: str,
     if service == "bedrock-agentcore" and method == "POST":
         if _agentcore_runtime_arn(path):
             return "bedrock-agentcore:InvokeAgentRuntime"
+        if session_call := _agentcore_session_call(path):
+            return f"bedrock-agentcore:{session_call[0]}"
 
     if service == "bedrock-agentcore" and path.startswith("/resourcepolicy/"):
         policy_action = {
@@ -1141,7 +1152,8 @@ def extract_resource_arn(service: str, method: str, path: str,
         return unquote(path[len("/resourcepolicy/"):]) or "*"
 
     if service == "bedrock-agentcore" and method == "POST":
-        return _agentcore_runtime_arn(path) or "*"
+        session_call = _agentcore_session_call(path)
+        return _agentcore_runtime_arn(path) or (session_call[1] if session_call else "*")
 
     if service == "lambda":
         # Path: /2015-03-31/functions/{name}/...

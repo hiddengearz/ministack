@@ -3132,6 +3132,15 @@ class TestActionExtraction:
         assert extract_iam_action(service, "POST", path, headers, b"{}", {}) == (
             "bedrock-agentcore:InvokeAgentRuntime"
         )
+        for suffix, action in (("commands", "InvokeAgentRuntimeCommand"),
+                               ("stopruntimesession", "StopRuntimeSession")):
+            session_path = path.replace("invocations", suffix)
+            assert extract_iam_action(service, "POST", session_path, headers, b"{}", {}) == (
+                f"bedrock-agentcore:{action}"
+            )
+            assert extract_resource_arn(
+                service, "POST", session_path, headers, b"{}", {}, "us-east-1", "000000000000"
+            ) == "arn:aws:bedrock-agentcore:us-east-1:000000000000:runtime/rt-example"
         decoded_path = (
             "/runtimes/arn:aws:bedrock-agentcore:us-east-1:000000000000:"
             "runtime/rt-example/invocations"

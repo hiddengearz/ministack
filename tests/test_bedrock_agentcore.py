@@ -8,8 +8,10 @@ import datetime
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
+import time
 import types
 import urllib.request
 import uuid as _uuid_mod
@@ -650,8 +652,9 @@ def test_agentcore_timestamps_are_iso8601_strings_on_the_wire():
 
 # --- InvokeAgentRuntime against the runtime container (in-process) ---
 
-def _runtime(name="container_test", image="example.local/worker:1"):
+def _runtime(name="container_test", image="example.local/worker:1", **extra):
     status, _, body = agentcore._create_agent_runtime(json.dumps({
+        **extra,
         "agentRuntimeName": name,
         "agentRuntimeArtifact": {"containerConfiguration": {"containerUri": image}},
         "roleArn": "arn:aws:iam::000000000000:role/agentcore",
@@ -681,6 +684,10 @@ def _fake_docker(monkeypatch, port, *, fail=False, network=None,
 
     class Container:
         status = "running"
+
+        def __init__(self):
+            self.id = _uuid_mod.uuid4().hex
+
         attrs = {"NetworkSettings": {
             "Ports": {"8080/tcp": [{"HostPort": str(port)}]},
             "Networks": {network: {"IPAddress": "127.0.0.1"}} if network else {},
@@ -791,7 +798,8 @@ def test_container_image_invoked_and_removed(monkeypatch):
         path, forwarded, payload = requests[0]
         assert path == "/invocations" and payload == b'{"prompt":"why?"}'
         assert "authorization" not in {key.lower() for key in forwarded}
-        _, _, second_body = _invoke(runtime["agentRuntimeArn"])
+        # The same session reuses its container.
+        _, _, second_body = _invoke(runtime["agentRuntimeArn"], headers)
         asyncio.run(second_body.runner(_discard, None))
         assert len(started) == 1
         version_two = dict(agentcore._runtimes[runtime["agentRuntimeId"]])
@@ -800,6 +808,7 @@ def test_container_image_invoked_and_removed(monkeypatch):
         assert len(started) == 2
         assert [item[1]["labels"]["ministack.agentcore.runtime-version"]
                 for item in started] == ["1", "2"]
+        assert started[0][1]["labels"]["ministack.agentcore.session"] == "session-1"
     finally:
         agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
         server.shutdown()
@@ -878,6 +887,238 @@ def test_missing_image_is_pulled_then_started(monkeypatch):
         assert [image for image, _ in started] == ["example.local/worker:1"]
     finally:
         agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+
+
+# --- Per-session containers, InvokeAgentRuntimeCommand, StopRuntimeSession ---
+
+_SESSION_A = "session-a-" + "0" * 30   # runtimeSessionId is 33-256 characters
+_SESSION_B = "session-b-" + "0" * 30
+
+
+def _session_headers(session_id):
+    return {"content-type": "application/json",
+            "x-amzn-bedrock-agentcore-runtime-session-id": session_id}
+
+
+def _run_stream(body):
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+
+    asyncio.run(body.runner(send, None))
+    return b"".join(m["body"] for m in messages)
+
+
+def _events(raw):
+    from botocore.eventstream import EventStreamBuffer
+    buffer = EventStreamBuffer()
+    buffer.add_data(raw)
+    return [(event.headers[":event-type"], json.loads(event.payload)) for event in buffer]
+
+
+def _command(arn, command, session_id=_SESSION_A, **extra):
+    body = json.dumps({"command": command, **extra}).encode()
+    return asyncio.run(agentcore.handle_request(
+        "POST", f"/runtimes/{arn}/commands", _session_headers(session_id), body, {}))
+
+
+def _stop(arn, session_id=_SESSION_A):
+    return asyncio.run(agentcore.handle_request(
+        "POST", f"/runtimes/{arn}/stopruntimesession", _session_headers(session_id), b"{}", {}))
+
+
+def _fake_exec(script, exit_code=0):
+    """Give the fake Docker client the low-level exec API; `script` yields (stdout, stderr) chunks."""
+    calls = []
+    release = threading.Event()
+
+    class Api:
+        def exec_create(self, container, cmd, **kwargs):
+            calls.append((container, cmd, kwargs))
+            return {"Id": f"exec-{len(calls)}"}
+
+        def exec_start(self, exec_id, stream=False, demux=False, **_kwargs):
+            if exec_id != "exec-1":  # the kill that follows a timeout
+                release.set()
+                return iter(())
+            assert stream and demux
+            return script(release)
+
+        def exec_inspect(self, exec_id):
+            return {"ExitCode": exit_code, "Running": False}
+
+    agentcore._docker_client().api = Api()
+    return calls
+
+
+def test_each_runtime_session_gets_its_own_container(monkeypatch):
+    server, thread, _ = _worker()
+    started, removed = _fake_docker(monkeypatch, server.server_port)
+    runtime = _runtime("session_containers")
+    arn = runtime["agentRuntimeArn"]
+    try:
+        for session in (_SESSION_A, _SESSION_B, _SESSION_A):
+            _, _, body = _invoke(arn, _session_headers(session))
+            asyncio.run(body.runner(_discard, None))
+        assert [item[1]["labels"]["ministack.agentcore.session"] for item in started] == [
+            _SESSION_A, _SESSION_B]
+        # No session id keeps the earlier behaviour: one shared container per version.
+        for _ in range(2):
+            _, _, body = _invoke(arn, {"content-type": "application/json"})
+            asyncio.run(body.runner(_discard, None))
+        assert len(started) == 3
+        assert "ministack.agentcore.session" not in started[2][1]["labels"]
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    assert removed == [True, True, True]
+
+
+def test_command_streams_stdout_stderr_and_exit_code(monkeypatch):
+    server, thread, _ = _worker()
+    started, _ = _fake_docker(monkeypatch, server.server_port)
+    runtime = _runtime("command_stream")
+    arn = runtime["agentRuntimeArn"]
+    try:
+        _invoke(arn, _session_headers(_SESSION_A))
+        calls = _fake_exec(lambda _release: iter([(b"hello ", None), (None, b"oops"), (b"world\n", None)]),
+                           exit_code=3)
+        status, headers, body = _command(arn, "echo hello; exit 3", timeout=5)
+        assert status == 200
+        assert headers["Content-Type"] == "application/vnd.amazon.eventstream"
+        assert headers["x-amzn-bedrock-agentcore-runtime-session-id"] == _SESSION_A
+        events = _events(_run_stream(body))
+        assert {name for name, _ in events} == {"chunk"}
+        chunks = [payload for _, payload in events]
+        assert chunks[0] == {"contentStart": {}}
+        assert [c["contentDelta"] for c in chunks[1:-1]] == [
+            {"stdout": "hello "}, {"stderr": "oops"}, {"stdout": "world\n"}]
+        assert chunks[-1] == {"contentStop": {"exitCode": 3, "status": "COMPLETED"}}
+        # The command runs in the session's own container, through a shell.
+        assert calls[0][1] == ["/bin/sh", "-c", "echo hello; exit 3"]
+        assert len(started) == 1
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_command_over_its_timeout_is_killed_and_reported(monkeypatch):
+    server, thread, _ = _worker()
+    _fake_docker(monkeypatch, server.server_port)
+    runtime = _runtime("command_timeout")
+    arn = runtime["agentRuntimeArn"]
+    try:
+        def hang(release):
+            release.wait(10)
+            return
+            yield
+
+        calls = _fake_exec(hang, exit_code=137)
+        _, _, body = _command(arn, "sleep 600", timeout=1)
+        chunks = [payload for _, payload in _events(_run_stream(body))]
+        assert chunks[0] == {"contentStart": {}}
+        assert chunks[-1]["contentStop"]["status"] == "TIMED_OUT"
+        assert len(calls) == 2 and "kill" in calls[1][1][-1]
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize("session_id,body,message", [
+    ("short", {"command": "ls"}, "runtimeSessionId"),
+    (_SESSION_A, {}, "command"),
+    (_SESSION_A, {"command": ""}, "command"),
+    (_SESSION_A, {"command": "ls", "timeout": 0}, "timeout"),
+    (_SESSION_A, {"command": "ls", "timeout": 3601}, "timeout"),
+])
+def test_command_validates_input(session_id, body, message):
+    runtime = _runtime("command_validation")
+    try:
+        status, headers, response = asyncio.run(agentcore.handle_request(
+            "POST", f"/runtimes/{runtime['agentRuntimeArn']}/commands",
+            _session_headers(session_id), json.dumps(body).encode(), {}))
+        assert status == 400
+        assert headers["x-amzn-errortype"] == "ValidationException"
+        assert message in json.loads(response)["message"]
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+
+
+def test_command_and_stop_on_unknown_runtime_are_not_found():
+    arn = "arn:aws:bedrock-agentcore:us-east-1:000000000000:runtime/nope-0000000000"
+    for call in (lambda: _command(arn, "ls"), lambda: _stop(arn)):
+        status, headers, _ = call()
+        assert status == 404
+        assert headers["x-amzn-errortype"] == "ResourceNotFoundException"
+
+
+def test_stop_runtime_session_discards_only_that_session(monkeypatch):
+    server, thread, _ = _worker()
+    started, removed = _fake_docker(monkeypatch, server.server_port)
+    runtime = _runtime("stop_session")
+    arn = runtime["agentRuntimeArn"]
+    try:
+        for session in (_SESSION_A, _SESSION_B):
+            _, _, body = _invoke(arn, _session_headers(session))
+            asyncio.run(body.runner(_discard, None))
+        status, headers, _ = _stop(arn, _SESSION_A)
+        assert status == 200
+        assert headers["x-amzn-bedrock-agentcore-runtime-session-id"] == _SESSION_A
+        assert removed == [True]
+        # The stopped session starts from a fresh container; the other keeps its own.
+        for session in (_SESSION_A, _SESSION_B):
+            _, _, body = _invoke(arn, _session_headers(session))
+            asyncio.run(body.runner(_discard, None))
+        assert [item[1]["labels"]["ministack.agentcore.session"] for item in started] == [
+            _SESSION_A, _SESSION_B, _SESSION_A]
+        # A session that is not running is not found, as AWS reports it.
+        assert _stop(arn, _SESSION_A[:-1] + "1")[0] == 404
+        assert _stop(arn, "short")[0] == 400
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_idle_and_max_lifetime_end_a_session(monkeypatch):
+    server, thread, _ = _worker()
+    started, removed = _fake_docker(monkeypatch, server.server_port)
+    now = [1000.0]
+    monkeypatch.setattr(agentcore, "_session_clock", lambda: now[0])
+    runtime = _runtime("session_lifecycle", lifecycleConfiguration={
+        "idleRuntimeSessionTimeout": 60, "maxLifetime": 300})
+    runtime_id = runtime["agentRuntimeId"]
+    arn = runtime["agentRuntimeArn"]
+
+    def invoke():
+        _, _, body = _invoke(arn, _session_headers(_SESSION_A))
+        asyncio.run(body.runner(_discard, None))
+
+    try:
+        invoke()
+        now[0] += 50
+        invoke()                      # used within the idle window: same container
+        assert len(started) == 1
+        now[0] += 61
+        invoke()                      # idle for 61s > 60s: replaced
+        assert len(started) == 2 and removed == [True]
+        for _ in range(6):            # kept busy, but past maxLifetime (300s)
+            now[0] += 55
+            invoke()
+        assert len(started) == 3
+    finally:
+        agentcore._delete_agent_runtime(runtime_id)
+        server.shutdown()
+        server.server_close()
+        thread.join()
         server.shutdown()
         server.server_close()
         thread.join()
@@ -1736,3 +1977,70 @@ def test_cfn_agentcore_tags_are_kept_on_the_records():
         assert agentcore._code_interpreters[cid]["_tags"] == {"c": "4"}
     finally:
         agentcore.reset()
+
+
+def _docker_reachable():
+    try:
+        import docker
+        return docker.from_env().ping()
+    except Exception:
+        return False
+
+
+_FIXTURE_SERVER = (
+    "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+    "class H(BaseHTTPRequestHandler):\n"
+    "    def do_GET(self):\n        self.send_response(200); self.end_headers()\n"
+    "    def do_POST(self):\n        self.send_response(200); self.end_headers(); self.wfile.write(b'ok')\n"
+    "HTTPServer(('', 8080), H).serve_forever()\n")
+
+
+@pytest.mark.skipif(not _docker_reachable(), reason="needs Docker to run the runtime image")
+def test_sessions_and_commands_against_a_real_container():
+    """A user-supplied image: each session has its own filesystem, and StopRuntimeSession discards it."""
+    import io
+    import tarfile
+    import docker
+
+    client = docker.from_env()
+    image = "ministack-agentcore-session-test:1"
+    dockerfile = ("FROM python:3-slim\nCOPY server.py /server.py\nCMD [\"python\", \"/server.py\"]\n").encode()
+    context = io.BytesIO()
+    with tarfile.open(fileobj=context, mode="w") as tar:
+        for name, data in (("Dockerfile", dockerfile), ("server.py", _FIXTURE_SERVER.encode())):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    context.seek(0)
+    subprocess.run(["docker", "build", "-q", "-t", image, "-"], input=context.getvalue(), check=True,
+                   capture_output=True, timeout=300)
+    runtime = _runtime("real_sessions", image)
+    arn = runtime["agentRuntimeArn"]
+
+    def run(command, session):
+        status, _, body = _command(arn, command, session)
+        assert status == 200, body
+        chunks = [payload for _, payload in _events(_run_stream(body))]
+        out = "".join(c["contentDelta"].get("stdout", "") for c in chunks if "contentDelta" in c)
+        err = "".join(c["contentDelta"].get("stderr", "") for c in chunks if "contentDelta" in c)
+        return out, err, chunks[-1]["contentStop"]
+
+    try:
+        assert run("echo hi; echo oops >&2; exit 4", _SESSION_A) == (
+            "hi\n", "oops\n", {"exitCode": 4, "status": "COMPLETED"})
+        run("echo from-a > /tmp/marker", _SESSION_A)
+        assert run("cat /tmp/marker", _SESSION_A)[0] == "from-a\n"
+        assert run("cat /tmp/marker", _SESSION_B)[2]["exitCode"] != 0   # B does not see A's file
+        started = time.monotonic()
+        status, _, body = _command(arn, "sleep 30", _SESSION_B, timeout=1)
+        stop = [payload for _, payload in _events(_run_stream(body))][-1]["contentStop"]
+        assert stop["status"] == "TIMED_OUT" and time.monotonic() - started < 15
+        # The timeout kills the process, not just the stream.
+        assert run("for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline; echo; done | grep -c '^sleep 30'",
+                   _SESSION_B)[0] == "0\n"
+        assert run("echo still-up", _SESSION_B)[0] == "still-up\n"
+        assert _stop(arn, _SESSION_A)[0] == 200
+        assert run("cat /tmp/marker", _SESSION_A)[2]["exitCode"] != 0   # A starts fresh
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        client.images.remove(image, force=True)
