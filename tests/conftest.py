@@ -986,6 +986,11 @@ def codebuild():
 
 
 @pytest.fixture(scope="session")
+def codeartifact():
+    return make_client("codeartifact")
+
+
+@pytest.fixture(scope="session")
 def codedeploy():
     return make_client("codedeploy")
 

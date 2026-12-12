@@ -57,6 +57,7 @@ SERVICE_TO_IAM_NAMESPACE: dict[str, str] = {
     "cloudfront-keyvaluestore": "cloudfront-keyvaluestore",
     "cloudtrail": "cloudtrail",
     "codebuild": "codebuild",
+    "codeartifact": "codeartifact",
     "codedeploy": "codedeploy",
     "route53resolver": "route53resolver",
     "cognito-identity": "cognito-identity",
@@ -562,6 +563,7 @@ _BOTOCORE_SERVICE_MAP: dict[str, list[str]] = {
     "bedrock-agentcore": [],  # InvokeAgentRuntime is mapped in extract_iam_action
     "cloudfront": ["cloudfront"],
     "cloudfront-keyvaluestore": ["cloudfront-keyvaluestore"],
+    "codeartifact": ["codeartifact"],
     "dsql": ["dsql"],
     "eks": ["eks"],
     "elasticfilesystem": ["efs"],
@@ -1383,6 +1385,20 @@ def extract_resource_arn(service: str, method: str, path: str,
         name = _safe_json_field(body, "projectName") or _safe_json_field(body, "name")
         if name:
             return f"arn:aws:codebuild:{region}:{account_id}:project/{name}"
+        return "*"
+
+    if service == "codeartifact":
+        # Tagging names its target by ARN, not by domain and repository.
+        # Only there: on any other path a resourceArn is a stray parameter, not the target.
+        arn = _query_param(query_params, "resourceArn")
+        if arn and path.rstrip("/") in ("/v1/tag", "/v1/untag", "/v1/tags"):
+            return arn
+        domain = _query_param(query_params, "domain")
+        repository = _query_param(query_params, "repository")
+        if domain and repository:
+            return f"arn:aws:codeartifact:{region}:{account_id}:repository/{domain}/{repository}"
+        if domain:
+            return f"arn:aws:codeartifact:{region}:{account_id}:domain/{domain}"
         return "*"
 
     if service == "codedeploy":

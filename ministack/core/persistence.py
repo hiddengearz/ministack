@@ -62,6 +62,7 @@ SERVICE_STATE_FORMAT_VERSIONS = {
     "ecs": 3,
     "resource_groups": 3,
     "codebuild": 3,
+    "codeartifact": 3,
     "codedeploy": 3,
     "route53resolver": 3,
     "cloudwatch_logs": 3,

@@ -37,6 +37,7 @@ import ministack.services.budgets as _budgets_svc
 import ministack.services.cloudfront as _cf
 import ministack.services.cloudwatch as _cw
 import ministack.services.cloudwatch_logs as _cw_logs
+import ministack.services.codeartifact as _codeartifact
 import ministack.services.codebuild as _codebuild
 import ministack.services.codedeploy as _codedeploy
 import ministack.services.cognito as _cognito
@@ -1173,6 +1174,8 @@ _STACK_TAG_PROPERTY: dict[str, tuple[str, str]] = {
     "AWS::CloudFormation::Stack": ("Tags", "list"),
     "AWS::CloudFront::Distribution": ("Tags", "list"),
     "AWS::CloudWatch::Alarm": ("Tags", "list"),
+    "AWS::CodeArtifact::Domain": ("Tags", "list"),
+    "AWS::CodeArtifact::Repository": ("Tags", "list"),
     "AWS::CodeBuild::Project": ("Tags", "list"),
     "AWS::Route53Resolver::FirewallDomainList": ("Tags", "list"),
     "AWS::Route53Resolver::FirewallRuleGroup": ("Tags", "list"),
@@ -8201,6 +8204,74 @@ def _codebuild_project_create(logical_id, props, stack_name):
     _codebuild._create_project(data)
     arn = _codebuild._project_arn(name)
     return name, {"Arn": arn}
+
+
+def _codeartifact_tags(props):
+    return [{"key": t["Key"], "value": t["Value"]} for t in props.get("Tags") or []]
+
+
+def _codeartifact_no_policy(props):
+    if props.get("PermissionsPolicyDocument"):
+        raise ValueError("PermissionsPolicyDocument is not supported: CodeArtifact resource policies "
+                         "(PutDomainPermissionsPolicy, PutRepositoryPermissionsPolicy) are not implemented")
+
+
+def _codeartifact_domain_attrs(domain):
+    return {"Arn": domain["arn"], "Name": domain["name"], "Owner": domain["owner"],
+            "EncryptionKey": domain["encryptionKey"]}
+
+
+def _codeartifact_domain_create(logical_id, props, stack_name):
+    _codeartifact_no_policy(props)
+    domain = _codeartifact.create_domain(props.get("DomainName"), props.get("EncryptionKey"),
+                                         _codeartifact_tags(props))
+    return domain["arn"], _codeartifact_domain_attrs(domain)
+
+
+def _codeartifact_domain_update(physical_id, old_props, new_props, stack_name):
+    _codeartifact_no_policy(new_props)
+    domain = _codeartifact.find_by_arn(physical_id)
+    _codeartifact.set_tags(domain, _codeartifact_tags(new_props))
+    return physical_id, _codeartifact_domain_attrs(domain)
+
+
+def _codeartifact_domain_delete(physical_id, props):
+    _codeartifact.delete_domain(physical_id.rsplit("/", 1)[-1])
+
+
+def _codeartifact_repository_attrs(repo):
+    return {"Arn": repo["arn"], "Name": repo["name"], "DomainName": repo["domainName"],
+            "DomainOwner": repo["domainOwner"]}
+
+
+def _codeartifact_repository_create(logical_id, props, stack_name):
+    _codeartifact_no_policy(props)
+    repo = _codeartifact.create_repository(
+        props.get("DomainName"), props.get("RepositoryName"), props.get("Description"),
+        props.get("Upstreams"), _codeartifact_tags(props), props.get("DomainOwner"),
+        props.get("ExternalConnections") or [])
+    return repo["arn"], _codeartifact_repository_attrs(repo)
+
+
+def _codeartifact_repository_update(physical_id, old_props, new_props, stack_name):
+    _codeartifact_no_policy(new_props)
+    domain, name = physical_id.split(":repository/", 1)[1].split("/", 1)
+    repo = _codeartifact.update_repository(domain, name, new_props.get("Description") or "",
+                                           new_props.get("Upstreams") or [])
+    wanted = new_props.get("ExternalConnections") or []
+    for connection in repo["externalConnections"]:
+        if connection not in wanted:
+            _codeartifact.disassociate_external_connection(domain, name, connection)
+    for connection in wanted:
+        if connection not in repo["externalConnections"]:
+            _codeartifact.associate_external_connection(domain, name, connection)
+    _codeartifact.set_tags(repo, _codeartifact_tags(new_props))
+    return physical_id, _codeartifact_repository_attrs(repo)
+
+
+def _codeartifact_repository_delete(physical_id, props):
+    domain, name = physical_id.split(":repository/", 1)[1].split("/", 1)
+    _codeartifact.delete_repository(domain, name)
 
 
 def _codedeploy_application_create(logical_id, props, stack_name):
@@ -16329,6 +16400,8 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     "AWS::WAFv2::IPSet": ("Name", "Scope"),
     "AWS::CertificateManager::Certificate": _ACM_REPLACEMENT_PROPERTIES,
     "AWS::CloudFront::Function": ("Name",),
+    "AWS::CodeArtifact::Domain": ("DomainName", "EncryptionKey"),
+    "AWS::CodeArtifact::Repository": ("DomainName", "DomainOwner", "RepositoryName"),
     "AWS::CodeDeploy::Application": ("ApplicationName", "ComputePlatform"),
     "AWS::Route53Resolver::FirewallDomainList": ("Name",),
     "AWS::Route53Resolver::FirewallRuleGroup": ("Name",),
@@ -17064,6 +17137,11 @@ _RESOURCE_HANDLERS = {
         "delete": _elbv2_listener_rule_delete,
     },
     "AWS::CodeBuild::Project": {"create": _codebuild_project_create, "update": _codebuild_project_update, "delete": _codebuild_project_delete},
+    "AWS::CodeArtifact::Domain": {"create": _codeartifact_domain_create, "update": _codeartifact_domain_update,
+                                  "delete": _codeartifact_domain_delete},
+    "AWS::CodeArtifact::Repository": {"create": _codeartifact_repository_create,
+                                      "update": _codeartifact_repository_update,
+                                      "delete": _codeartifact_repository_delete},
     "AWS::CodeDeploy::Application": {"create": _codedeploy_application_create,
                                      "update": _codedeploy_application_update,
                                      "delete": _codedeploy_application_delete},
