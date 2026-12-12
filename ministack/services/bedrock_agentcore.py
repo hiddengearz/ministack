@@ -1361,7 +1361,7 @@ def _create_agent_runtime(body):
     name = data.get("agentRuntimeName")
     if not name or not _NAME_RE.match(name):
         return _validation("agentRuntimeName must match ^[a-zA-Z][a-zA-Z0-9_]{0,47}$")
-    for field in ("agentRuntimeArtifact", "roleArn", "networkConfiguration"):
+    for field in ("agentRuntimeArtifact", "roleArn"):
         if not data.get(field):
             return _validation(f"{field} is required")
     error = _lifecycle_error(data)
@@ -1383,12 +1383,11 @@ def _create_agent_runtime(body):
         "createdAt": now,
         "lastUpdatedAt": now,
         "roleArn": data["roleArn"],
-        "networkConfiguration": data["networkConfiguration"],
         "status": "READY",
         "agentRuntimeArtifact": data["agentRuntimeArtifact"],
         "workloadIdentityDetails": workload,
     }
-    for opt in ("description", "protocolConfiguration", "environmentVariables",
+    for opt in ("networkConfiguration", "description", "protocolConfiguration", "environmentVariables",
                 "authorizerConfiguration", "requestHeaderConfiguration",
                 "lifecycleConfiguration", "metadataConfiguration",
                 "filesystemConfigurations", "capacityProviderConfiguration",
@@ -1477,7 +1476,7 @@ def _update_agent_runtime(runtime_id, body):
     if record is None:
         return _runtime_not_found(runtime_id)
     data = _parse_body(body)
-    for field in ("agentRuntimeArtifact", "roleArn", "networkConfiguration"):
+    for field in ("agentRuntimeArtifact", "roleArn"):
         if not data.get(field):
             return _validation(f"{field} is required")
     error = _lifecycle_error(data)
@@ -1497,9 +1496,9 @@ def _update_agent_runtime(runtime_id, body):
     record["agentRuntimeVersion"] = new_version
     record["lastUpdatedAt"] = now
     record["status"] = "READY"
-    for field in ("agentRuntimeArtifact", "roleArn", "networkConfiguration"):
+    for field in ("agentRuntimeArtifact", "roleArn"):
         record[field] = data[field]
-    for opt in ("description", "protocolConfiguration", "environmentVariables",
+    for opt in ("networkConfiguration", "description", "protocolConfiguration", "environmentVariables",
                 "authorizerConfiguration", "requestHeaderConfiguration",
                 "lifecycleConfiguration", "metadataConfiguration",
                 "filesystemConfigurations", "capacityProviderConfiguration",
