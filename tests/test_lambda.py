@@ -15621,10 +15621,15 @@ def test_lambda_trust_files_are_copied_not_mounted_when_ministack_runs_in_docker
     """In a container the trust files are docker cp'd, not bind-mounted; a symlink is followed."""
     import tarfile
 
+    import subprocess
+    import tempfile
+
     real = tmp_path / "real.crt"
-    real.write_text("-----BEGIN CERTIFICATE-----\n")
+    # A real certificate: only the certificates read from the file are handed to a container.
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(tmp_path / "server.key"),
+                    "-out", str(real), "-days", "1", "-subj", "/CN=test"], check=True, capture_output=True)
     (tmp_path / "server.crt").symlink_to(real)
-    (tmp_path / "server.key").write_text("key")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setenv("USE_SSL", "1")
     monkeypatch.setenv("MINISTACK_SSL_CERT", str(tmp_path / "server.crt"))
     monkeypatch.setenv("MINISTACK_SSL_KEY", str(tmp_path / "server.key"))
@@ -17413,3 +17418,29 @@ def test_docker_cp_file_is_readable_by_a_non_root_container_user(tmp_path):
     finally:
         container.remove(force=True)
         client.close()
+
+
+def test_gateway_certificate_file_is_never_handed_to_a_container(monkeypatch, tmp_path, caplog):
+    """No certificate-only copy (a PEM without a certificate, say): skip that trust file and warn,
+    rather than mount or copy the original file, which may carry a private key."""
+    import logging
+    import tempfile
+
+    from ministack.core import tls
+    from ministack.services import lambda_svc as lsvc
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.delenv("MINISTACK_SSL_CERT", raising=False)
+    monkeypatch.delenv("MINISTACK_SSL_KEY", raising=False)
+    monkeypatch.setattr(tls, "public_cert_path", lambda _path: None)
+    monkeypatch.setenv("USE_SSL", "1")
+    cert_path, _key = tls.resolve_tls_material()
+    for copies in (None, []):
+        run_kwargs, container_env, mounts = {}, {}, []
+        with caplog.at_level(logging.WARNING):
+            lsvc._wire_cognito_issuer_host(run_kwargs, container_env, mounts, copies=copies)
+        sources = [m["Source"] for m in mounts] + [source for _target, source in copies or ()]
+        assert cert_path not in sources
+        assert lsvc._CONTAINER_CA_PATH not in [m["Target"] for m in mounts] + [t for t, _s in copies or ()]
+        assert "NODE_EXTRA_CA_CERTS" not in container_env
+    assert "certificate" in caplog.text.lower()

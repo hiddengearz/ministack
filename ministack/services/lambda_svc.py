@@ -4611,8 +4611,13 @@ def _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime="", cop
         else:
             mounts.append(docker_lib.types.Mount(target, source, type="bind", read_only=True))
 
-    trust(_CONTAINER_CA_PATH, _tls.public_cert_path(cert_path) or cert_path)
-    container_env.setdefault("NODE_EXTRA_CA_CERTS", _CONTAINER_CA_PATH)
+    # Only a certificate-only copy goes in, never the gateway's own file, which may carry its key.
+    public_cert = _tls.public_cert_path(cert_path)
+    if public_cert:
+        trust(_CONTAINER_CA_PATH, public_cert)
+        container_env.setdefault("NODE_EXTRA_CA_CERTS", _CONTAINER_CA_PATH)
+    else:
+        logger.warning("No certificate could be read from %s; containers are not given it to trust", cert_path)
     if bundle:
         trust(_CONTAINER_BUNDLE_PATH, bundle)
         for var in ("AWS_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"):
