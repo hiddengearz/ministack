@@ -2695,3 +2695,35 @@ def test_agentcore_deny_check_uses_the_endpoint_the_handler_resolves(iam_user, s
             except ClientError:
                 pass
         ctl.delete_agent_runtime(agentRuntimeId=runtime_id)
+
+
+def test_container_trusts_the_gateway_under_use_ssl(monkeypatch, tmp_path):
+    """Under USE_SSL the runtime container gets an https AWS_ENDPOINT_URL and the gateway's trust files,
+    copied in world-readable, never the gateway's own 0600 certificate file."""
+    import stat
+    import tempfile
+
+    from ministack.services import lambda_svc
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("USE_SSL", "1")
+    monkeypatch.delenv("MINISTACK_SSL_CERT", raising=False)
+    monkeypatch.delenv("MINISTACK_SSL_KEY", raising=False)
+    monkeypatch.setattr("ministack.core.emulated_hosts._containers", {})
+    copied = {}
+    monkeypatch.setattr(lambda_svc, "_docker_cp_file", lambda _c, source, target: copied.__setitem__(target, source))
+    started, _ = _fake_docker(monkeypatch, 8080, network="ministack-net")
+    _healthy(monkeypatch)
+    runtime = _runtime("use_ssl_trust_test")
+    try:
+        agentcore._container_invocations_url(agentcore._runtimes[runtime["agentRuntimeId"]])
+        environment = started[0][1]["environment"]
+        assert environment["AWS_ENDPOINT_URL"].startswith("https://127.0.0.1:")
+        assert environment["NODE_EXTRA_CA_CERTS"] == "/var/ministack/ministack-ca.pem"
+        for var in ("AWS_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"):
+            assert environment[var] == "/var/ministack/ca-bundle.pem"
+        assert set(copied) == {"/var/ministack/ministack-ca.pem", "/var/ministack/ca-bundle.pem"}
+        for source in copied.values():
+            assert stat.S_IMODE(os.stat(source).st_mode) == 0o644, source
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
