@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Bedrock AgentCore — `AWS::BedrockAgentCore::Runtime` and `AWS::BedrockAgentCore::CodeInterpreterCustom` in CloudFormation, and the code interpreter control plane** — a stack with either type failed with "Unrecognized resource types". A runtime goes through `CreateAgentRuntime`/`UpdateAgentRuntime` (an in-place change makes a new version) and answers `Ref` with its id and `AgentRuntimeArn` with its ARN; a runtime without `NetworkConfiguration` fails as on AWS. `CreateCodeInterpreter`, `GetCodeInterpreter`, `ListCodeInterpreters` and `DeleteCodeInterpreter` are new; code-interpreter sessions are not emulated, so `ListCodeInterpreters` with `type=SYSTEM` does not list AWS's built-in `aws.codeinterpreter.v1`.
+
 ## [1.6.1] — 2026-12-10
 
 ### Added
