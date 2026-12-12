@@ -469,9 +469,8 @@ def test_cached_ca_certificate_is_regenerated(tmp_path, monkeypatch):
 def test_generated_cert_names_the_execute_api_and_function_url_hosts(tmp_path, monkeypatch):
     from ministack.core import tls
 
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
-    monkeypatch.delenv("MINISTACK_SSL_CERT", raising=False)
-    monkeypatch.delenv("MINISTACK_SSL_KEY", raising=False)
+    # A fresh directory: setting TMPDIR alone reuses the cert cached in the process's temp dir.
+    _fresh_tls(tmp_path, monkeypatch)
     cert_path, _key = tls.resolve_tls_material()
     assert _checkhost(cert_path, "a1b2c3d4e5.execute-api.us-east-1.amazonaws.com")
     assert _checkhost(cert_path, "a1b2c3d4e5.execute-api.eu-central-1.amazonaws.com")
