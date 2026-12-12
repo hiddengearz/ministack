@@ -108,6 +108,7 @@ import urllib.request
 
 import yaml
 
+from ministack.core import emulated_hosts
 from ministack.core.arn import ArnParseError, execute_api_arn, parse_arn
 from ministack.core.concurrency import run_reentrant
 from ministack.core.responses import (
@@ -3847,6 +3848,8 @@ def _create_rest_api(data):
     _resources[api_id][root_id] = root_resource
 
     _v1_tags[_rest_api_arn(api_id)] = dict(data.get("tags", {}))
+    # A container MiniStack started resolves the new API's invoke hostname to it.
+    emulated_hosts.refresh()
     return _v1_response(_rest_api_view(api), 201)
 
 

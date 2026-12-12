@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Lambda (Docker), ECS and AgentCore runtime containers — AWS names of emulated APIs and Function URLs** — a workload that called an API Gateway API by its invoke URL (`https://<api-id>.execute-api.<region>.amazonaws.com/<stage>`, the form CloudFormation builds from `AWS::URLSuffix`) or a Function URL (`https://<url-id>.lambda-url.<region>.on.aws`) resolved the name in public DNS and reached real AWS. Each container MiniStack starts now resolves the name of every REST, HTTP and WebSocket API and every Function URL to MiniStack, and a running container learns the names of APIs and URLs created after it started (`CreateRestApi`, `CreateApi`, `CreateFunctionUrlConfig`, CloudFormation). Under `USE_SSL` the generated certificate names `*.execute-api.<region>.amazonaws.com` and `*.lambda-url.<region>.on.aws`, so `https://` to these names verifies; the request reaches MiniStack on port 443, which it serves under `USE_SSL` when it can bind it. AgentCore runtime containers now also get `AWS_ENDPOINT_URL` and, under `USE_SSL`, the gateway certificate, as Lambda containers do.
+
 ## [1.6.1] — 2026-12-10
 
 ### Added

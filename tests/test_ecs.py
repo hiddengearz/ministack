@@ -5373,3 +5373,26 @@ def test_express_gateway_service(ecs, elbv2, subnets):
         assert _code(e) == ("InvalidParameterException", f"Resource not found: {arn}")
     assert _rule_for_host(elbv2, urlparse(endpoint).hostname) is None
     assert lb["LoadBalancerArn"] not in [l["LoadBalancerArn"] for l in elbv2.describe_load_balancers()["LoadBalancers"]]
+
+
+@pytest.mark.parametrize("host_mode,net_ip,expected", [
+    (False, None, "host-gateway"),
+    (False, "172.18.0.2", "172.18.0.2"),
+    (True, None, "127.0.0.1"),
+])
+def test_ecs_container_resolves_emulated_aws_hostnames_to_ministack(host_mode, net_ip, expected):
+    """An API's AWS invoke hostname resolves to MiniStack in a task container, not to AWS."""
+    from ministack.services import apigateway_v1
+
+    status, _h, body = apigateway_v1._create_rest_api({"name": "ecs-emulated-hosts"})
+    api_id = json.loads(body)["id"]
+    try:
+        kwargs = ecs_service._build_run_kwargs(
+            {"name": "app", "image": "busybox:latest"}, {"networkMode": "host" if host_mode else "bridge"},
+            {}, {}, None if host_mode else "ministack-net", host_mode, "task1234",
+            "arn:aws:ecs:us-east-1:000000000000:task/c/task1234", net_ip,
+            "arn:aws:ecs:us-east-1:000000000000:cluster/c",
+        )
+        assert kwargs["extra_hosts"][f"{api_id}.execute-api.us-east-1.amazonaws.com"] == expected
+    finally:
+        apigateway_v1._delete_rest_api(api_id)

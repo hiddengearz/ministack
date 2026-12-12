@@ -457,3 +457,23 @@ def test_cached_ca_certificate_is_regenerated(tmp_path, monkeypatch):
     cert, _ = tls.resolve_tls_material()
     assert "CA:FALSE" in subprocess.run(["openssl", "x509", "-in", cert, "-noout", "-ext", "basicConstraints"],
                                         capture_output=True, text=True, check=True).stdout
+
+
+# ---------------------------------------------------------------------------
+# API Gateway invoke hosts and Function URL hosts: containers MiniStack starts
+# resolve them to the gateway, and dial them as https://<name>, so the gateway
+# certificate has to name them.
+# ---------------------------------------------------------------------------
+
+
+def test_generated_cert_names_the_execute_api_and_function_url_hosts(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.delenv("MINISTACK_SSL_CERT", raising=False)
+    monkeypatch.delenv("MINISTACK_SSL_KEY", raising=False)
+    cert_path, _key = tls.resolve_tls_material()
+    assert _checkhost(cert_path, "a1b2c3d4e5.execute-api.us-east-1.amazonaws.com")
+    assert _checkhost(cert_path, "a1b2c3d4e5.execute-api.eu-central-1.amazonaws.com")
+    assert _checkhost(cert_path, "abcdefghijklmnopqrstuvwxyz012345.lambda-url.ap-southeast-2.on.aws")
+    assert not _checkhost(cert_path, "a.b.execute-api.us-east-1.amazonaws.com")

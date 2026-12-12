@@ -54,6 +54,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from ministack.core import emulated_hosts
 from ministack.core.arn import ArnParseError, execute_api_arn, execute_api_route_arn, parse_arn
 from ministack.core.concurrency import run_reentrant
 from ministack.core.responses import (
@@ -1920,6 +1921,8 @@ def _create_api(data):
     _stages[api_id] = {}
     _deployments[api_id] = {}
     _api_tags[_api_arn(api_id)] = dict(data.get("tags", {}))
+    # A container MiniStack started resolves the new API's invoke hostname to it.
+    emulated_hosts.refresh()
     if data.get("target") and protocol == "HTTP":
         _quick_create(api_id, data)
     return _apigw_response(api, 201)

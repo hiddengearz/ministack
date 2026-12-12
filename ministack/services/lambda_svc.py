@@ -52,7 +52,7 @@ from functools import wraps
 from typing import Any
 from urllib.parse import quote, unquote
 
-from ministack.core import container_reaper
+from ministack.core import container_reaper, emulated_hosts
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.concurrency import esm_wake, run_reentrant, spawn_background
 from ministack.core.lambda_runtime import (
@@ -4901,6 +4901,23 @@ def _plumb_s3_regional_endpoint(run_kwargs, container_env, env_vars, endpoint):
     return s3_host, buckets
 
 
+def _emulated_hosts_address(run_kwargs, endpoint):
+    """The address the container reaches MiniStack on, for the hostnames it emulates; None if unknown."""
+    import ipaddress
+    from urllib.parse import urlparse
+
+    host = urlparse(endpoint).hostname or ""
+    target = (run_kwargs.get("extra_hosts") or {}).get(host)
+    if target:
+        return target
+    try:
+        address = host if _is_ip_literal(host) else socket.gethostbyname(host)
+    except OSError:
+        return None
+    # A loopback address inside the container is the container itself.
+    return None if ipaddress.ip_address(address).is_loopback else address
+
+
 def _write_s3_bucket_hosts(container, s3_host: str, buckets: list[str]) -> bool:
     current = container.exec_run(["cat", "/etc/hosts"]).output.decode("utf-8", "replace")
     suffix = "." + s3_host
@@ -5212,6 +5229,9 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
             "host.docker.internal", "host-gateway"
         )
     s3_host, s3_buckets = _plumb_s3_regional_endpoint(run_kwargs, container_env, env_vars, endpoint)
+    # The AWS names of the APIs and Function URLs MiniStack emulates resolve to it, not to AWS.
+    hosts_address = _emulated_hosts_address(run_kwargs, endpoint)
+    emulated_names = emulated_hosts.add_to(run_kwargs, hosts_address) if hosts_address else None
 
     from ministack.services import ecr
     if package_type == "Image" and ecr._held_image(image) is not None:
@@ -5285,6 +5305,8 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         container.start()
         if s3_host:
             _register_s3_hosts_container(container, s3_host, s3_buckets)
+        if hosts_address:
+            emulated_hosts.track(container, hosts_address, emulated_names)
     except Exception as exc:
         try:
             container.remove(force=True, v=True)
@@ -8985,6 +9007,8 @@ def _create_function_url_config(func_name: str, data: dict, qualifier: str | Non
     if data.get("Cors"):
         cfg["Cors"] = data["Cors"]
     _function_urls[key] = cfg
+    # A container MiniStack started resolves the new Function URL's hostname to it.
+    emulated_hosts.refresh()
     return json_response({k: v for k, v in cfg.items() if k != "LastModifiedTime"}, status=201)
 
 
