@@ -1485,6 +1485,42 @@ def _s3_default_public_access_block(name):
         _s3._delete_public_access_block(name)
 
 
+def _s3_object_lock_xml(props):
+    """The PutObjectLockConfiguration body for a bucket's ``ObjectLockEnabled`` and ``ObjectLockConfiguration``.
+
+    None when the template leaves Object Lock off. ``DefaultEventHold`` is not stored: no Object Lock path models it.
+    """
+    from xml.etree.ElementTree import Element, SubElement, tostring
+
+    config = props.get("ObjectLockConfiguration") or {}
+    if not (_cfn_bool(props.get("ObjectLockEnabled", False)) or config.get("ObjectLockEnabled") == "Enabled"):
+        return None
+    root = Element("ObjectLockConfiguration", xmlns=_s3.S3_NS)
+    SubElement(root, "ObjectLockEnabled").text = "Enabled"
+    retention = (config.get("Rule") or {}).get("DefaultRetention")
+    if retention:
+        retention_el = SubElement(SubElement(root, "Rule"), "DefaultRetention")
+        for field in ("Mode", "Days", "Years"):
+            if retention.get(field) is not None:
+                SubElement(retention_el, field).text = str(retention[field])
+    return tostring(root, encoding="utf-8")
+
+
+def _s3_apply_object_lock(name, props):
+    """Turn Object Lock on and store its default retention through the S3 API.
+
+    Object Lock needs versioning, which S3 turns on with it. A bucket cannot turn Object Lock off, so a template
+    that drops it leaves the bucket as it is; dropping only the Rule clears the default retention.
+    """
+    body = _s3_object_lock_xml(props)
+    if body is None:
+        return
+    _s3._bucket_versioning[name] = "Enabled"
+    status, _headers, response = _s3._put_object_lock_configuration(name, body)
+    if status >= 400:
+        raise ValueError(f"AWS::S3::Bucket ObjectLockConfiguration rejected: {response!r}")
+
+
 _S3_BUCKET_CONFIGURATIONS = (
     ("CorsConfiguration", _s3_cors_xml, _s3._put_bucket_cors, _s3._delete_bucket_cors),
     ("PublicAccessBlockConfiguration", _s3_public_access_block_xml,
@@ -1699,6 +1735,7 @@ def _s3_create(logical_id, props, stack_name):
     if "NotificationConfiguration" in props:
         _s3_apply_notification(name, props["NotificationConfiguration"])
     _s3_apply_configurations(name, props)
+    _s3_apply_object_lock(name, props)
     tags = _tag_map(props.get("Tags"))
     if tags:
         _s3._bucket_tags[name] = tags
@@ -1725,6 +1762,7 @@ def _s3_update(physical_id, old_props, new_props, stack_name):
             # Property removed on update — clear the configuration, as AWS does.
             _s3._bucket_notifications.pop(name, None)
         _s3_apply_configurations(name, new_props, old_props)
+        _s3_apply_object_lock(name, new_props)
         tags = dict(_s3._bucket_tags.get(name) or {})
         _reconcile_tag_map(tags, old_props, new_props)
         if tags:
