@@ -54,6 +54,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from ministack.core import emulated_hosts
 from ministack.core.arn import ArnParseError, execute_api_arn, execute_api_route_arn, parse_arn
 from ministack.core.concurrency import run_reentrant
 from ministack.core.responses import (
@@ -1844,6 +1845,11 @@ def stages_for_api(api_id):
     return _stages.get_scoped(account_id, region, api_id, {})
 
 
+# A pinned id is the first label of the API's invoke hostname, which containers get as a hosts entry.
+_CUSTOM_API_ID_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+_CUSTOM_API_ID_MESSAGE = "ms-custom-id must be one hostname label: letters, digits and inner hyphens, at most 63"
+
+
 def _resolve_custom_api_id(tags: dict, existing: "AccountRegionScopedDict") -> str | None:
     """Return a caller-pinned API id from the ``ms-custom-id`` tag, or None
     if no tag is set (issue #400).
@@ -1864,6 +1870,8 @@ def _resolve_custom_api_id(tags: dict, existing: "AccountRegionScopedDict") -> s
     custom = tags.get("ms-custom-id")
     if not custom:
         return None
+    if not _CUSTOM_API_ID_RE.fullmatch(str(custom)):
+        raise ValueError(_CUSTOM_API_ID_MESSAGE)
     if existing is _apis and find_api_scope(str(custom)) is not None:
         raise ValueError(
             f"API id '{custom}' (from ms-custom-id tag) is already in use"
@@ -1920,6 +1928,8 @@ def _create_api(data):
     _stages[api_id] = {}
     _deployments[api_id] = {}
     _api_tags[_api_arn(api_id)] = dict(data.get("tags", {}))
+    # A container MiniStack started resolves the new API's invoke hostname to it.
+    emulated_hosts.refresh()
     if data.get("target") and protocol == "HTTP":
         _quick_create(api_id, data)
     return _apigw_response(api, 201)

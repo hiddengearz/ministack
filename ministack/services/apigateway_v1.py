@@ -108,6 +108,7 @@ import urllib.request
 
 import yaml
 
+from ministack.core import emulated_hosts
 from ministack.core.arn import ArnParseError, execute_api_arn, parse_arn
 from ministack.core.concurrency import run_reentrant
 from ministack.core.responses import (
@@ -119,6 +120,8 @@ from ministack.core.responses import (
     request_scope,
 )
 from ministack.services.apigateway import (
+    _CUSTOM_API_ID_MESSAGE,
+    _CUSTOM_API_ID_RE,
     _b64url_decode,
     _fetch_jwks,
     _resolve_jwks_url,
@@ -3792,6 +3795,8 @@ def _resolve_custom_rest_api_id(tags: dict) -> tuple[str | None, tuple | None]:
     custom = tags.get("ms-custom-id")
     if not custom:
         return None, None
+    if not _CUSTOM_API_ID_RE.fullmatch(str(custom)):
+        return None, _v1_error("BadRequestException", _CUSTOM_API_ID_MESSAGE, 400)
     # Execute-api hosts identify REST APIs by id without a region segment, so
     # caller-pinned ids must stay unique across every region in this account.
     if find_api_scope(custom) is not None:
@@ -3847,6 +3852,8 @@ def _create_rest_api(data):
     _resources[api_id][root_id] = root_resource
 
     _v1_tags[_rest_api_arn(api_id)] = dict(data.get("tags", {}))
+    # A container MiniStack started resolves the new API's invoke hostname to it.
+    emulated_hosts.refresh()
     return _v1_response(_rest_api_view(api), 201)
 
 

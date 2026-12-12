@@ -63,9 +63,18 @@ def iot_endpoint_hosts() -> "list[str]":
     return list(dict.fromkeys(hosts))
 
 
+def emulated_endpoint_hosts() -> "list[str]":
+    """Every region's API Gateway invoke and Function URL hosts, which containers MiniStack starts resolve to it."""
+    from ministack.services.account import _REGIONS_LIST
+
+    regions = [os.environ.get("MINISTACK_REGION", "us-east-1")] + _REGIONS_LIST
+    hosts = [name for r in regions for name in (f"*.execute-api.{r}.amazonaws.com", f"*.lambda-url.{r}.on.aws")]
+    return list(dict.fromkeys(hosts))
+
+
 def _generated_cert_names() -> "list[str]":
     # Docker Lambda containers reach the gateway as host.docker.internal.
-    return ["host.docker.internal"] + cognito_idp_hosts() + iot_endpoint_hosts()
+    return ["host.docker.internal"] + cognito_idp_hosts() + iot_endpoint_hosts() + emulated_endpoint_hosts()
 
 
 def ca_bundle_path(cert_path: str) -> "str | None":

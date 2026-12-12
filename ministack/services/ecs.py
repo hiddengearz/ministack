@@ -45,7 +45,7 @@ import time
 import uuid
 from collections import Counter
 
-from ministack.core import container_reaper
+from ministack.core import container_reaper, emulated_hosts
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.concurrency import resource_lock, run_reentrant, spawn_background
 from ministack.core.responses import (
@@ -1972,6 +1972,8 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
             # Docker-Desktop fallback: when we couldn't discover Ministack's
             # IP on the shared network, route via host.docker.internal.
             kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
+    # The AWS names of the APIs and Function URLs MiniStack emulates resolve to it, not to AWS.
+    emulated_hosts.add_to(kwargs, _emulated_hosts_address(host_mode, ministack_net_ip), task_arn.split(":")[4])
 
     # Only when the task definition asked for one. An absent runtimePlatform
     # means no preference was expressed, and the host default is then correct.
@@ -1979,6 +1981,13 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
         kwargs["platform"] = docker_platform
 
     return kwargs
+
+
+def _emulated_hosts_address(host_mode, ministack_net_ip):
+    """Where a task container reaches MiniStack, as _register_metadata's endpoint does."""
+    if host_mode:
+        return "127.0.0.1"
+    return ministack_net_ip or emulated_hosts.HOST_GATEWAY
 
 
 _PAUSE_IMAGE = "registry.k8s.io/pause:3.10"
@@ -2003,6 +2012,8 @@ def _start_task_holder(task, td, docker_client, ecs_network, ministack_net_ip, t
     )
     if not ministack_net_ip:
         kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
+    # The task's containers share this container's hosts file.
+    emulated_hosts.add_to(kwargs, _emulated_hosts_address(False, ministack_net_ip), task_arn.split(":")[4])
     holder = docker_client.containers.run(_PAUSE_IMAGE, **kwargs)
     with resource_lock("ecs-task", task_arn):
         active = _task_is_active(task_arn, task)
@@ -2754,10 +2765,12 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             effective_cdef, td, env, port_bindings, ecs_network,
             host_mode, task_id, task_arn, ministack_net_ip, cluster_arn,
         )
+        hosts_mapped = list(run_kwargs.get("extra_hosts") or {})
         if holder is not None:
             for key in ("network", "ports", "extra_hosts"):
                 run_kwargs.pop(key, None)
             run_kwargs["network_mode"] = f"container:{holder.id}"
+            hosts_mapped = []
 
         with resource_lock("ecs-task", task_arn):
             active = _task_is_active(task_arn, task)
@@ -2780,6 +2793,8 @@ def _start_task_worker(task, td, container_overrides, docker_client):
                 task, container, i, metadata_token, ecs_network):
             _cleanup_task_resources(task, docker_client, container)
             return
+        emulated_hosts.track(container, _emulated_hosts_address(host_mode, ministack_net_ip),
+                             task_arn.split(":")[4], hosts_mapped)
         _start_awslogs_forwarder(container, effective_cdef, task_id)
 
     if not _mark_task_running(task_arn, task):

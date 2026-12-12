@@ -17269,3 +17269,72 @@ def test_lambda_memory_size_is_validated_as_on_aws(lam):
         assert raw.update_function_configuration(FunctionName=name, MemorySize=10240)["MemorySize"] == 10240
     finally:
         raw.delete_function(FunctionName=name)
+
+
+def _mock_rest_api(apigw_v1, body):
+    """A REST API whose GET /s/hello answers ``body`` from a MOCK integration."""
+    rest_id = apigw_v1.create_rest_api(name=f"emulated-host-{_uuid_mod.uuid4().hex[:8]}")["id"]
+    root = next(r for r in apigw_v1.get_resources(restApiId=rest_id)["items"] if r["path"] == "/")
+    hello = apigw_v1.create_resource(restApiId=rest_id, parentId=root["id"], pathPart="hello")["id"]
+    apigw_v1.put_method(restApiId=rest_id, resourceId=hello, httpMethod="GET", authorizationType="NONE")
+    apigw_v1.put_integration(restApiId=rest_id, resourceId=hello, httpMethod="GET", type="MOCK",
+                             requestTemplates={"application/json": '{"statusCode": 200}'})
+    apigw_v1.put_method_response(restApiId=rest_id, resourceId=hello, httpMethod="GET", statusCode="200")
+    apigw_v1.put_integration_response(restApiId=rest_id, resourceId=hello, httpMethod="GET", statusCode="200",
+                                      responseTemplates={"application/json": body})
+    apigw_v1.create_deployment(restApiId=rest_id, stageName="s")
+    return rest_id
+
+
+@pytest.mark.skipif(
+    os.environ.get("LAMBDA_EXECUTOR", "").lower() != "docker",
+    reason="requires LAMBDA_EXECUTOR=docker and Docker daemon",
+)
+@pytest.mark.data_plane
+def test_lambda_docker_resolves_api_invoke_hostname_to_ministack(lam, apigw_v1):
+    """An API's AWS invoke hostname (<id>.execute-api.<region>.amazonaws.com) resolves to MiniStack
+    inside the function's container, for an API created before and after the container started."""
+    fname = f"lam-emulated-host-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12", Handler="index.handler", Role=_LAMBDA_ROLE, Timeout=30,
+        Code={"ZipFile": _make_zip(
+            "import os, socket, urllib.request\n"
+            "from urllib.parse import urlsplit\n"
+            "def handler(event, context):\n"
+            "    ep = urlsplit(os.environ['AWS_ENDPOINT_URL'])\n"
+            "    if event['host'] not in open('/etc/hosts').read().split():\n"
+            "        return {'listed': False}  # no public DNS lookup of an AWS name\n"
+            "    out = {'addr': socket.gethostbyname(event['host']), 'gateway': socket.gethostbyname(ep.hostname)}\n"
+            "    if out['addr'] != out['gateway']:\n"
+            "        return out  # never dial a name that did not resolve to MiniStack\n"
+            "    url = f\"{ep.scheme}://{event['host']}:{ep.port}/s/hello\"\n"
+            "    with urllib.request.urlopen(url, timeout=10) as resp:\n"
+            "        out['body'] = resp.read().decode()\n"
+            "    return out\n"
+        )},
+    )
+    before = _mock_rest_api(apigw_v1, '{"api": "before"}')
+    after = None
+    try:
+        resp, payload = _invoke_lambda_payload(lam, fname, {"host": f"{before}.execute-api.us-east-1.amazonaws.com"})
+        assert not resp.get("FunctionError"), payload
+        assert payload["addr"] == payload["gateway"]
+        assert json.loads(payload["body"]) == {"api": "before"}
+
+        # The warm container learns an API created after it started (written by a background worker).
+        after = _mock_rest_api(apigw_v1, '{"api": "after"}')
+        deadline = time.time() + 10
+        while True:
+            resp, payload = _invoke_lambda_payload(
+                lam, fname, {"host": f"{after}.execute-api.us-east-1.amazonaws.com"})
+            if "addr" in payload or time.time() > deadline:
+                break
+            time.sleep(0.2)
+        assert not resp.get("FunctionError"), payload
+        assert payload["addr"] == payload["gateway"]
+        assert json.loads(payload["body"]) == {"api": "after"}
+    finally:
+        lam.delete_function(FunctionName=fname)
+        for rest_id in (before, after):
+            if rest_id:
+                apigw_v1.delete_rest_api(restApiId=rest_id)
