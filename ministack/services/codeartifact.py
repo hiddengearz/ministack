@@ -14,6 +14,7 @@ import json
 import re
 import secrets
 import time
+import uuid
 
 from ministack.core.responses import (
     AccountRegionScopedDict,
@@ -21,7 +22,6 @@ from ministack.core.responses import (
     get_account_id,
     get_region,
     json_response,
-    new_uuid,
 )
 
 _REST_JSON = "application/json"
@@ -66,6 +66,10 @@ def _not_found(message, resource_id, resource_type):
 def _conflict(message, resource_id, resource_type):
     return CodeArtifactError("ConflictException", message, 409,
                              {"resourceId": resource_id, "resourceType": resource_type})
+
+
+def _too_many_connections():
+    return _invalid("ExternalConnections for repositories are currently limited to 1")
 
 
 def _invalid(message):
@@ -162,7 +166,7 @@ def _describe_repository(repo):
         out["description"] = repo["description"]
     out["upstreams"] = [{"repositoryName": n} for n in repo["upstreams"]]
     out["externalConnections"] = [
-        {"externalConnectionName": c, "packageFormat": EXTERNAL_CONNECTIONS[c], "status": "Available"}
+        {"externalConnectionName": c, "packageFormat": EXTERNAL_CONNECTIONS[c], "status": "AVAILABLE"}
         for c in repo["externalConnections"]]
     out["createdTime"] = repo["createdTime"]
     return out
@@ -174,6 +178,13 @@ def _summarize_repository(repo):
     return out
 
 
+def _default_encryption_key():
+    """CodeArtifact encrypts with one AWS managed key per account and region when none is given: every
+    such domain reports the same ARN (measured on AWS)."""
+    key_id = uuid.uuid5(uuid.NAMESPACE_URL, f"codeartifact/{get_account_id()}/{get_region()}")
+    return f"arn:aws:kms:{get_region()}:{get_account_id()}:key/{key_id}"
+
+
 def create_domain(name, encryption_key=None, tags=None):
     _check_domain_name(name)
     if name in _domains:
@@ -183,8 +194,7 @@ def create_domain(name, encryption_key=None, tags=None):
     domain = {
         "name": name, "owner": get_account_id(), "arn": _domain_arn(name), "status": "Active",
         "createdTime": time.time(),
-        # CodeArtifact encrypts with the AWS managed key for the service when none is given.
-        "encryptionKey": encryption_key or f"arn:aws:kms:{get_region()}:{get_account_id()}:key/{new_uuid()}",
+        "encryptionKey": encryption_key or _default_encryption_key(),
         "tags": _tag_list(tags),
     }
     _domains[name] = domain
@@ -194,7 +204,7 @@ def create_domain(name, encryption_key=None, tags=None):
 def delete_domain(name, owner=None):
     domain = _get_domain(name, owner)
     if any(r['domainName'] == name for r in _repositories.values()):
-        raise _conflict(f"Domain '{name}' contains repositories and cannot be deleted", name, "domain")
+        raise _conflict("Domain must contain 0 repositories before deletion", name, "domain")
     del _domains[name]
     return {**domain, "status": "Deleted"}
 
@@ -229,7 +239,7 @@ def create_repository(domain, name, description=None, upstreams=None, tags=None,
         raise _invalid("description must be at most 1000 characters")
     connections = [_connection(c) for c in external_connections]
     if len(connections) > 1:
-        raise _conflict("One external connection is allowed per repository", name, "repository")
+        raise _too_many_connections()
     repo = {
         "name": name, "administratorAccount": parent["owner"], "domainName": domain, "domainOwner": parent["owner"],
         "arn": _repository_arn(domain, name), "description": description or "", "createdTime": time.time(),
@@ -262,10 +272,8 @@ def delete_repository(domain, name, owner=None):
 def associate_external_connection(domain, name, connection, owner=None):
     repo = _get_repository(domain, name, owner)
     _connection(connection)
-    if connection in repo["externalConnections"]:
-        raise _conflict(f"Repository '{name}' already has the external connection '{connection}'", name, "repository")
-    if repo["externalConnections"]:
-        raise _conflict("One external connection is allowed per repository", name, "repository")
+    if repo["externalConnections"] and connection not in repo["externalConnections"]:
+        raise _too_many_connections()
     repo["externalConnections"] = [connection]
     _repositories[_key(domain, name)] = repo
     return repo
