@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **CodeArtifact — domains, repositories and the CloudFormation types** — a stack with `AWS::CodeArtifact::Domain` or `AWS::CodeArtifact::Repository` failed with "Unrecognized resource types". Both are now provisioned (`Ref` is the ARN; a domain has `Arn`, `Name`, `Owner` and `EncryptionKey`, a repository `Arn`, `Name`, `DomainName` and `DomainOwner`), with `Upstreams`, `ExternalConnections`, `Description` and `Tags` updating in place and the names and the encryption key requiring replacement. The API answers `CreateDomain`, `DescribeDomain`, `ListDomains`, `DeleteDomain` (refused with `ConflictException` while the domain holds repositories), `CreateRepository`, `DescribeRepository`, `ListRepositories`, `ListRepositoriesInDomain`, `UpdateRepository`, `DeleteRepository`, `AssociateExternalConnection`, `DisassociateExternalConnection`, `GetAuthorizationToken` and the three tag operations. Control plane only: no package registry is served, so installing through a repository does not work, and resource policies (`PermissionsPolicyDocument`) fail the resource.
+
 ## [1.6.1] — 2026-12-10
 
 ### Added
