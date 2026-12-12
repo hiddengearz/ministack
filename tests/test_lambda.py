@@ -16335,6 +16335,246 @@ def python_lambda_image(tmp_path_factory):
         client.close()
 
 
+# A runtime that speaks the Lambda Runtime API directly, as a non-AWS base image's runtime interface
+# client does: it reads AWS_LAMBDA_RUNTIME_API, polls /next and posts /response or /error.
+_IMAGE_RUNTIME = """import json, os, urllib.request
+api = os.environ['AWS_LAMBDA_RUNTIME_API']
+base = 'http://' + api + '/2018-06-01/runtime/'
+while True:
+    response = urllib.request.urlopen(base + 'invocation/next')
+    request_id = response.headers['Lambda-Runtime-Aws-Request-Id']
+    event = json.loads(response.read())
+    print('RUNTIME_LOG ' + str(event.get('marker')), flush=True)
+    if event.get('action') == 'exit':
+        os._exit(3)
+    if event.get('action') == 'error':
+        document = {'errorMessage': 'boom', 'errorType': 'ValueError', 'stackTrace': []}
+        url, data = base + 'invocation/' + request_id + '/error', json.dumps(document).encode()
+        headers = {'Lambda-Runtime-Function-Error-Type': 'Unhandled'}
+    else:
+        body = {'request_id': request_id, 'runtime_api': api, 'event': event,
+                'arn': response.headers['Lambda-Runtime-Invoked-Function-Arn'],
+                'deadline_ms': int(response.headers['Lambda-Runtime-Deadline-Ms'])}
+        url, data, headers = base + 'invocation/' + request_id + '/response', json.dumps(body).encode(), {}
+    urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers)).read()
+"""
+
+
+@pytest.fixture(scope="module")
+def runtime_api_image(tmp_path_factory):
+    """An image whose entrypoint is its own Runtime API client, with no Runtime Interface Emulator in the path.
+
+    Lambda's guide builds such images from a non-AWS base with a runtime interface client; the AWS Python base is
+    used here only for its interpreter (the entrypoint replaces the base's emulator-aware one), to avoid a pull.
+    """
+    docker = pytest.importorskip("docker")
+    try:
+        client = docker.from_env()
+        client.ping()
+    except docker.errors.DockerException as exc:
+        pytest.skip(f"Docker daemon unavailable: {exc}")
+    base = "public.ecr.aws/lambda/python:3.12"
+    try:
+        client.images.get(base)
+    except docker.errors.ImageNotFound:
+        client.images.pull(base)
+    tag = "ministack-runtime-api-test:" + uuid.uuid4().hex
+    build_dir = tmp_path_factory.mktemp("runtime-api-image")
+    (build_dir / "Dockerfile").write_text(
+        'FROM ' + base + '\nCOPY runtime.py /runtime.py\nENTRYPOINT ["python3", "-u", "/runtime.py"]\nCMD []\n',
+        encoding="utf-8")
+    (build_dir / "runtime.py").write_text(_IMAGE_RUNTIME, encoding="utf-8")
+    client.images.build(path=str(build_dir), tag=tag, rm=True)
+    try:
+        yield tag
+    finally:
+        client.images.remove(tag, force=True)
+        client.close()
+
+
+@pytest.fixture
+def image_function(monkeypatch, log_state, runtime_api_image):
+    if _svc._get_docker_client() is None:
+        pytest.skip("Docker daemon unavailable")
+    monkeypatch.setattr(_svc, "LAMBDA_EXECUTOR", "docker")
+    monkeypatch.setattr(_svc, "_KEEPALIVE_KILL_ON_RELEASE", False)
+    func = _function()
+    func["config"].update(PackageType="Image", ImageUri=runtime_api_image, Runtime="", Handler="")
+    try:
+        yield func
+    finally:
+        _svc._pool_kill_function("000000000000", func["config"]["FunctionName"])
+
+
+def test_container_runtime_api_serves_one_event_and_refuses_other_request_ids():
+    """The Runtime API's next, response and error paths and headers (runtimes-api.html), without Docker."""
+    api = lambda_runtime.ContainerRuntimeAPI("127.0.0.1")
+    api.allow({"127.0.0.1"})
+    base = f"http://127.0.0.1:{api.port}/2018-06-01/runtime/"
+    try:
+        api.submit("req-1", b'{"k": 1}', deadline_ms=123, function_arn="arn:aws:lambda:us-east-1:000000000000:function:f")
+        with _urlreq.urlopen(base + "invocation/next", timeout=5) as resp:
+            assert json.loads(resp.read()) == {"k": 1}
+            assert resp.headers["Lambda-Runtime-Aws-Request-Id"] == "req-1"
+            assert resp.headers["Lambda-Runtime-Deadline-Ms"] == "123"
+            assert resp.headers["Lambda-Runtime-Invoked-Function-Arn"] == "arn:aws:lambda:us-east-1:000000000000:function:f"
+        assert api.taken_at is not None
+        with pytest.raises(_urlerr.HTTPError) as wrong:
+            _urlreq.urlopen(_urlreq.Request(base + "invocation/other/response", data=b"{}"), timeout=5)
+        assert wrong.value.code == 400
+        assert json.loads(wrong.value.read()) == {"errorMessage": "Invalid request ID", "errorType": "InvalidRequestID"}
+        with _urlreq.urlopen(_urlreq.Request(base + "invocation/req-1/response", data=b'"done"'), timeout=5) as resp:
+            assert resp.status == 202
+        assert api.wait(1) == ("response", "done", None)
+        # A second result for the same request is refused: it was already answered.
+        with pytest.raises(_urlerr.HTTPError) as again:
+            _urlreq.urlopen(_urlreq.Request(base + "invocation/req-1/error", data=b"{}"), timeout=5)
+        assert again.value.code == 400
+
+        api.submit("req-2", b"{}", deadline_ms=1, function_arn="arn")
+        _urlreq.urlopen(base + "invocation/next", timeout=5).read()
+        error = {"errorMessage": "boom", "errorType": "ValueError"}
+        _urlreq.urlopen(_urlreq.Request(base + "invocation/req-2/error", data=json.dumps(error).encode(),
+                                        headers={"Lambda-Runtime-Function-Error-Type": "Unhandled"}), timeout=5).read()
+        assert api.wait(1) == ("error", error, "Unhandled")
+    finally:
+        api.close()
+
+
+def test_container_runtime_api_refuses_callers_other_than_the_environment():
+    """Lambda's Runtime API is reachable only from inside the function's own execution environment."""
+    api = lambda_runtime.ContainerRuntimeAPI("127.0.0.1")
+    api.allow({"10.255.255.1"})  # the environment's address; this test calls from loopback
+    base = f"http://127.0.0.1:{api.port}/2018-06-01/runtime/"
+    try:
+        api.submit("req-1", b"{}", deadline_ms=1, function_arn="arn")
+        for request in (_urlreq.Request(base + "invocation/next"),
+                         _urlreq.Request(base + "invocation/req-1/response", data=b"{}"),
+                         _urlreq.Request(base + "invocation/req-1/error", data=b"{}"),
+                         _urlreq.Request(base + "init/error", data=b"{}")):
+            with pytest.raises(_urlerr.HTTPError) as refused:
+                _urlreq.urlopen(request, timeout=5)
+            assert refused.value.code == 403
+        assert api.taken_at is None
+        assert api.wait(0.05) is None  # nothing a stranger sent reached the invocation
+    finally:
+        api.close()
+
+
+def test_container_runtime_api_paths_outside_the_runtime_api_are_not_found():
+    api = lambda_runtime.ContainerRuntimeAPI("127.0.0.1")
+    api.allow({"127.0.0.1"})
+    try:
+        for path in ("/", "/2018-06-01/runtime/invocation", "/other/2018-06-01/runtime/invocation/next/x"):
+            with pytest.raises(_urlerr.HTTPError) as missing:
+                _urlreq.urlopen(f"http://127.0.0.1:{api.port}{path}", timeout=5)
+            assert missing.value.code == 404
+    finally:
+        api.close()
+
+
+def test_container_runtime_api_init_error_only_before_the_first_next():
+    """/runtime/init/error is for the Init phase. After the runtime has polled /next the emulator AWS publishes
+    answers 403 InvalidStateTransition (internal/lambda/rapi/handler/initerror.go), and the invocation is untouched."""
+    api = lambda_runtime.ContainerRuntimeAPI("127.0.0.1")
+    api.allow({"127.0.0.1"})
+    base = f"http://127.0.0.1:{api.port}/2018-06-01/runtime/"
+    try:
+        api.submit("req-1", b"{}", deadline_ms=1, function_arn="arn")
+        _urlreq.urlopen(base + "invocation/next", timeout=5).read()
+        with pytest.raises(_urlerr.HTTPError) as late:
+            _urlreq.urlopen(_urlreq.Request(base + "init/error", data=b'{"errorMessage": "x"}'), timeout=5)
+        assert late.value.code == 403
+        assert json.loads(late.value.read()) == {
+            "errorMessage": "State transition from Running to InitError failed for runtime. "
+                            "Error: State transition is not allowed",
+            "errorType": "InvalidStateTransition"}
+        assert api.wait(0.05) is None
+        _urlreq.urlopen(_urlreq.Request(base + "invocation/req-1/response", data=b'"ok"'), timeout=5).read()
+        assert api.wait(1) == ("response", "ok", None)
+    finally:
+        api.close()
+
+    fresh = lambda_runtime.ContainerRuntimeAPI("127.0.0.1")
+    fresh.allow({"127.0.0.1"})
+    try:
+        fresh.submit("req-2", b"{}", deadline_ms=1, function_arn="arn")
+        error = {"errorMessage": "Unable to import module", "errorType": "Runtime.ImportModuleError"}
+        with _urlreq.urlopen(_urlreq.Request(f"http://127.0.0.1:{fresh.port}/2018-06-01/runtime/init/error",
+                                             data=json.dumps(error).encode()), timeout=5) as resp:
+            assert resp.status == 202
+        assert fresh.wait(1) == ("init_error", error, None)
+    finally:
+        fresh.close()
+
+
+def test_container_runtime_api_result_needs_the_event_taken():
+    """A result is accepted only for the request the runtime was handed by /next."""
+    api = lambda_runtime.ContainerRuntimeAPI("127.0.0.1")
+    api.allow({"127.0.0.1"})
+    try:
+        api.submit("req-1", b"{}", deadline_ms=1, function_arn="arn")
+        with pytest.raises(_urlerr.HTTPError) as early:
+            _urlreq.urlopen(_urlreq.Request(
+                f"http://127.0.0.1:{api.port}/2018-06-01/runtime/invocation/req-1/response", data=b"{}"), timeout=5)
+        assert early.value.code == 400
+        assert api.wait(0.05) is None
+    finally:
+        api.close()
+
+
+@pytest.mark.data_plane
+def test_image_function_runtime_reaches_the_runtime_api(monkeypatch, image_function):
+    """Lambda sets AWS_LAMBDA_RUNTIME_API in every execution environment and serves the Runtime API there.
+
+    https://docs.aws.amazon.com/lambda/latest/dg/runtimes-api.html
+    https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html#configuration-envvars-runtime
+    """
+    spawn = Mock(wraps=_svc._spawn_lambda_container)
+    monkeypatch.setattr(_svc, "_spawn_lambda_container", spawn)
+    seen = set()
+    for marker in ("0", "1"):
+        before = time.time() * 1000
+        logged = len(_messages(image_function)) if seen else 0
+        result = _svc._execute_function(image_function, {"marker": marker})
+        assert not result.get("error"), result
+        body = result["body"]
+        assert body["event"] == {"marker": marker}
+        assert body["runtime_api"]
+        assert body["arn"] == image_function["config"]["FunctionArn"]
+        # The deadline is the function's Timeout from when the event was handed out.
+        assert before + 9_000 < body["deadline_ms"] < time.time() * 1000 + 10_000
+        seen.add(body["request_id"])
+        messages = _messages(image_function)[logged:]
+        _assert_platform_lines(messages, body["request_id"])
+        assert sum("RUNTIME_LOG " + marker in m for m in messages) == 1
+    assert len(seen) == 2
+    spawn.assert_called_once()  # The second invocation reused the environment.
+    apis = list(_svc._image_runtime_apis.values())
+    assert apis and all(api.bind_host not in ("0.0.0.0", "", "::") for api in apis)
+
+
+@pytest.mark.data_plane
+def test_image_function_runtime_error_is_the_function_error(image_function):
+    """A runtime's POST to /runtime/invocation/<id>/error is the invocation's error, returned as Unhandled."""
+    result = _svc._execute_function(image_function, {"action": "error"})
+    assert result.get("error")
+    assert result["function_error"] == "Unhandled"
+    assert result["body"] == {"errorMessage": "boom", "errorType": "ValueError", "stackTrace": []}
+
+
+@pytest.mark.data_plane
+def test_image_function_runtime_exit_is_runtime_exit_error(image_function):
+    """A runtime that exits mid-invocation fails it with Runtime.ExitError, and the environment is replaced."""
+    result = _svc._execute_function(image_function, {"action": "exit"})
+    assert result.get("error")
+    assert result["body"]["errorType"] == "Runtime.ExitError"
+    assert result["body"]["errorMessage"].endswith("Error: Runtime exited with error: exit status 3")
+    again = _svc._execute_function(image_function, {"marker": "after"})
+    assert not again.get("error"), again
+    assert again["body"]["event"] == {"marker": "after"}
+
+
 @pytest.mark.data_plane
 @pytest.mark.parametrize("package_type", ["Zip", "Image"])
 def test_real_docker_invocations_have_one_platform_log_sequence(monkeypatch, log_state, request, package_type):
@@ -16348,7 +16588,8 @@ def test_real_docker_invocations_have_one_platform_log_sequence(monkeypatch, log
     if package_type == "Image":
         func["config"].update(PackageType="Image", ImageUri=request.getfixturevalue("python_lambda_image"))
     try:
-        _assert_two_invocations(func, rie=True)
+        # An Image function talks to MiniStack's Runtime API, so only a Zip function's log comes from the RIE.
+        _assert_two_invocations(func, rie=package_type == "Zip")
         spawn.assert_called_once()  # The second invocation must reuse the environment.
     finally:
         _svc._pool_kill_function("000000000000", func["config"]["FunctionName"])
