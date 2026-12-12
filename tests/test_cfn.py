@@ -7961,11 +7961,12 @@ def test_cfn_cloudwatch_alarm_switches_between_metric_math_and_single_metric_in_
     """Recorded against AWS: Metrics <-> MetricName is UPDATE_COMPLETE on the same alarm, state kept."""
     uid = _uuid_mod.uuid4().hex[:8]
     stack_name, alarm_name = f"cfn-cwmath-swap-{uid}", f"cfn-cw-swap-{uid}"
+    namespace = f"Test/Swap{uid}"  # no other test publishes here, so the alarm state is not moved by their data
     math = {"Metrics": [
-        {"Id": "e", "MetricStat": {"Metric": {"Namespace": "AWS/Lambda", "MetricName": "Errors"},
+        {"Id": "e", "MetricStat": {"Metric": {"Namespace": namespace, "MetricName": "Errors"},
                                    "Period": 300, "Stat": "Sum"}, "ReturnData": False},
         {"Id": "rate", "Expression": "e * 100", "ReturnData": True}]}
-    single = {"MetricName": "Errors", "Namespace": "AWS/Lambda", "Statistic": "Sum", "Period": 60}
+    single = {"MetricName": "Errors", "Namespace": namespace, "Statistic": "Sum", "Period": 60}
 
     def template(shape):
         return json.dumps({"Resources": {"A": {"Type": "AWS::CloudWatch::Alarm", "Properties": {
@@ -7989,7 +7990,7 @@ def test_cfn_cloudwatch_alarm_switches_between_metric_math_and_single_metric_in_
         now = described()
         assert "Metrics" not in now
         assert (now["MetricName"], now["Namespace"], now["Statistic"], now["Period"], now["Dimensions"]) == (
-            "Errors", "AWS/Lambda", "Sum", 60, [])
+            "Errors", namespace, "Sum", 60, [])
         assert (now["StateValue"], now["StateReason"]) == (created["StateValue"], created["StateReason"])
         assert now["AlarmArn"] == created["AlarmArn"]
 
