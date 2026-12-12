@@ -348,6 +348,24 @@ def test_tag_resource_is_scoped_to_the_repository_arn(iam_user, auth_enabled, co
         client.tag_resource(resourceArn=arn_b, tags=[{"key": "k", "value": "v"}])
 
 
+def _signed_raw(client, method, path_and_query):
+    """A signed request with its query string given as sent; returns the status and error code."""
+    import urllib.error
+    import urllib.request
+
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+
+    url = f"{ENDPOINT}{path_and_query}"
+    signed = AWSRequest(method=method, url=url)
+    SigV4Auth(client._request_signer._credentials, "codeartifact", "us-east-1").add_auth(signed)
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method=method, headers=dict(signed.headers.items()))) as r:
+            return r.status, None
+    except urllib.error.HTTPError as err:
+        return err.code, json.loads(err.read() or b"{}").get("__type")
+
+
 def _get_repository_raw(client, domain, repository_param):
     """A signed DescribeRepository with the repository query value given as sent, so a name can carry its own
     percent escape; returns the status and error code."""
@@ -383,6 +401,21 @@ def test_an_encoded_name_cannot_reach_another_repository(iam_user, auth_enabled,
     assert status in (400, 403) and code in ("ValidationException", "AccessDeniedException", "AccessDenied")
     status, _code_ = _get_repository_raw(client, domain, "repo-b")
     assert status == (403 if auth_enabled else 200)
+
+
+@pytest.mark.auth_contract
+def test_a_stray_resource_arn_does_not_change_what_a_request_is_authorized_against(
+        iam_user, auth_enabled, codeartifact, domain):
+    for name in ("repo-a", "repo-b"):
+        codeartifact.create_repository(domain=domain, repository=name)
+    arn_a = codeartifact.describe_repository(domain=domain, repository="repo-a")["repository"]["arn"]
+    user = iam_user(policy={"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": "codeartifact:*", "Resource": arn_a}]})
+    client = user.client("codeartifact")
+    status, _c = _signed_raw(client, "DELETE", f"/v1/repository?domain={domain}&repository=repo-b&resourceArn={arn_a}")
+    assert status == (403 if auth_enabled else 200)
+    if auth_enabled:
+        assert codeartifact.describe_repository(domain=domain, repository="repo-b")["repository"]["name"] == "repo-b"
 
 
 def test_a_percent_escape_in_a_name_is_decoded_once(codeartifact, domain):

@@ -1366,8 +1366,9 @@ def extract_resource_arn(service: str, method: str, path: str,
 
     if service == "codeartifact":
         # Tagging names its target by ARN, not by domain and repository.
+        # Only there: on any other path a resourceArn is a stray parameter, not the target.
         arn = _query_param(query_params, "resourceArn")
-        if arn:
+        if arn and path.rstrip("/") in ("/v1/tag", "/v1/untag", "/v1/tags"):
             return arn
         domain = _query_param(query_params, "domain")
         repository = _query_param(query_params, "repository")
