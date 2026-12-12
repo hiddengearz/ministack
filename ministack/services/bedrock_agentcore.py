@@ -2279,7 +2279,10 @@ def _deny_unless_authorized(runtime, owner_account, owner_region, runtime_arn, a
 
 
 def _invoke_agent_runtime_command(runtime_arn, headers, body, query_params=None):
-    """InvokeAgentRuntimeCommand: run a command in the session's container, streamed as an eventstream."""
+    """InvokeAgentRuntimeCommand: run a command in the session's container, streamed as an eventstream.
+
+    A real AWS recording shows no shell: the command is split on whitespace and exec'd, so `;`, `|` and `$VAR` reach
+    the program as plain arguments. Quote handling was not recorded, so there is none here."""
     session_id, error = _session_id_error(headers)
     if error:
         return error
@@ -2299,6 +2302,10 @@ def _invoke_agent_runtime_command(runtime_arn, headers, body, query_params=None)
         return _validation(f"Value at 'timeout' failed to satisfy constraint: "
                            f"Member must be between {low} and {high}")
 
+    argv = command.split()
+    if not argv:
+        return _validation("Value at 'command' failed to satisfy constraint: Member must contain a command")
+
     runtime, owner_account, owner_region, error = _runtime_for_session_call(runtime_arn, query_params)
     if error:
         return error
@@ -2317,7 +2324,7 @@ def _invoke_agent_runtime_command(runtime_arn, headers, body, query_params=None)
             token = new_uuid()
             api = _docker_client().api
             exec_id = api.exec_create(
-                container.id, ["/bin/sh", "-c", command],
+                container.id, argv,
                 environment={_EXEC_TOKEN_VAR: token}, stdout=True, stderr=True)["Id"]
             output = iter(api.exec_start(exec_id, stream=True, demux=True))
         except Exception as error:
@@ -2367,9 +2374,10 @@ def _command_stream(api, exec_id, output, token, container_id, timeout):
                     await emit({"contentDelta": {"stdout": stdout.decode("utf-8", "replace")}})
                 if stderr:
                     await emit({"contentDelta": {"stderr": stderr.decode("utf-8", "replace")}})
-            exit_code = (await asyncio.to_thread(api.exec_inspect, exec_id)).get("ExitCode")
-            if exit_code is None:  # still being reaped after SIGKILL
-                exit_code = 137
+            if status == "TIMED_OUT":
+                exit_code = -1  # recorded on AWS
+            else:
+                exit_code = (await asyncio.to_thread(api.exec_inspect, exec_id)).get("ExitCode")
             await emit({"contentStop": {"exitCode": exit_code, "status": status}})
         except Exception:
             logger.exception("AgentCore command stream failed")

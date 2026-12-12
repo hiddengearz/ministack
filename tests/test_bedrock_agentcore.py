@@ -1075,7 +1075,7 @@ def test_command_streams_stdout_stderr_and_exit_code(monkeypatch):
         _invoke(arn, _session_headers(_SESSION_A))
         calls = _fake_exec(lambda _release: iter([(b"hello ", None), (None, b"oops"), (b"world\n", None)]),
                            exit_code=3)
-        status, headers, body = _command(arn, "echo hello; exit 3", timeout=5)
+        status, headers, body = _command(arn, "echo   hello; exit 3", timeout=5)
         assert status == 200
         assert headers["Content-Type"] == "application/vnd.amazon.eventstream"
         assert headers["x-amzn-bedrock-agentcore-runtime-session-id"] == _SESSION_A
@@ -1086,8 +1086,8 @@ def test_command_streams_stdout_stderr_and_exit_code(monkeypatch):
         assert [c["contentDelta"] for c in chunks[1:-1]] == [
             {"stdout": "hello "}, {"stderr": "oops"}, {"stdout": "world\n"}]
         assert chunks[-1] == {"contentStop": {"exitCode": 3, "status": "COMPLETED"}}
-        # The command runs in the session's own container, through a shell.
-        assert calls[0][1] == ["/bin/sh", "-c", "echo hello; exit 3"]
+        # The command runs in the session's own container, split on whitespace with no shell (recorded on AWS).
+        assert calls[0][1] == ["echo", "hello;", "exit", "3"]
         assert len(started) == 1
     finally:
         agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
@@ -1111,7 +1111,9 @@ def test_command_over_its_timeout_is_killed_and_reported(monkeypatch):
         _, _, body = _command(arn, "sleep 600", timeout=1)
         chunks = [payload for _, payload in _events(_run_stream(body))]
         assert chunks[0] == {"contentStart": {}}
-        assert chunks[-1]["contentStop"]["status"] == "TIMED_OUT"
+        # Recorded on AWS: a timeout is exitCode -1, not the 137 a SIGKILLed process would report.
+        assert chunks[-1] == {"contentStop": {"exitCode": -1, "status": "TIMED_OUT"}}
+        assert not any("contentDelta" in c for c in chunks)
         assert len(calls) == 2 and "kill" in calls[1][1][-1]
     finally:
         agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
@@ -1119,11 +1121,57 @@ def test_command_over_its_timeout_is_killed_and_reported(monkeypatch):
         server.server_close()
         thread.join()
 
+def test_command_is_not_run_through_a_shell(monkeypatch):
+    """Recorded on AWS: `echo one; echo two $HOME | tr a-z A-Z` printed itself, so `;`, `|` and `$HOME` are literal."""
+    server, thread, _ = _worker()
+    _fake_docker(monkeypatch, server.server_port)
+    runtime = _runtime("command_no_shell")
+    arn = runtime["agentRuntimeArn"]
+    try:
+        _invoke(arn, _session_headers(_SESSION_A))
+        calls = _fake_exec(lambda _release: iter([(b"one; echo two $HOME | tr a-z A-Z\n", None)]))
+        _, _, body = _command(arn, "echo one; echo two $HOME | tr a-z A-Z")
+        chunks = [payload for _, payload in _events(_run_stream(body))]
+        assert calls[0][1] == ["echo", "one;", "echo", "two", "$HOME", "|", "tr", "a-z", "A-Z"]
+        assert chunks[1] == {"contentDelta": {"stdout": "one; echo two $HOME | tr a-z A-Z\n"}}
+        assert chunks[-1] == {"contentStop": {"exitCode": 0, "status": "COMPLETED"}}
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_command_whose_executable_cannot_start_is_a_runtime_client_error(monkeypatch):
+    """Not a shell's exit 127: the botocore model gives the operation RuntimeClientError (HTTP 424)."""
+    server, thread, _ = _worker()
+    _fake_docker(monkeypatch, server.server_port)
+    runtime = _runtime("command_missing_exe")
+    arn = runtime["agentRuntimeArn"]
+    try:
+        _invoke(arn, _session_headers(_SESSION_A))
+        _fake_exec(lambda _release: iter(()))
+
+        def refuse(exec_id, **_kwargs):
+            raise RuntimeError('OCI runtime exec failed: exec: "nope": executable file not found in $PATH')
+
+        agentcore._docker_client().api.exec_start = refuse
+        status, _, body = _command(arn, "nope --flag")
+        assert status == 424
+        assert json.loads(body)["__type"] == "RuntimeClientError"
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
 
 @pytest.mark.parametrize("session_id,body,message", [
     ("short", {"command": "ls"}, "runtimeSessionId"),
     (_SESSION_A, {}, "command"),
     (_SESSION_A, {"command": ""}, "command"),
+    (_SESSION_A, {"command": "   "}, "command"),
     (_SESSION_A, {"command": "ls", "timeout": 0}, "timeout"),
     (_SESSION_A, {"command": "ls", "timeout": 3601}, "timeout"),
 ])
@@ -2108,6 +2156,13 @@ _FIXTURE_SERVER = (
     "HTTPServer(('', 8080), H).serve_forever()\n")
 
 
+# Prints how many processes have the given argv[0], so the test needs no shell pipeline.
+_FIXTURE_COUNT = (
+    "import glob, sys\n"
+    "print(sum(open(p, 'rb').read().split(b'\\0')[0] == sys.argv[1].encode()\n"
+    "          for p in glob.glob('/proc/[0-9]*/cmdline')))\n")
+
+
 @pytest.mark.skipif(not _docker_reachable(), reason="needs Docker to run the runtime image")
 def test_sessions_and_commands_against_a_real_container():
     """A user-supplied image: each session has its own filesystem, and StopRuntimeSession discards it."""
@@ -2117,10 +2172,11 @@ def test_sessions_and_commands_against_a_real_container():
 
     client = docker.from_env()
     image = "ministack-agentcore-session-test:1"
-    dockerfile = ("FROM python:3-slim\nCOPY server.py /server.py\nCMD [\"python\", \"/server.py\"]\n").encode()
+    dockerfile = ("FROM python:3-slim\nCOPY server.py /server.py\nCOPY count.py /count.py\nCMD [\"python\", \"/server.py\"]\n").encode()
     context = io.BytesIO()
     with tarfile.open(fileobj=context, mode="w") as tar:
-        for name, data in (("Dockerfile", dockerfile), ("server.py", _FIXTURE_SERVER.encode())):
+        for name, data in (("Dockerfile", dockerfile), ("server.py", _FIXTURE_SERVER.encode()),
+                           ("count.py", _FIXTURE_COUNT.encode())):
             info = tarfile.TarInfo(name)
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
@@ -2139,21 +2195,23 @@ def test_sessions_and_commands_against_a_real_container():
         return out, err, chunks[-1]["contentStop"]
 
     try:
-        assert run("echo hi; echo oops >&2; exit 4", _SESSION_A) == (
-            "hi\n", "oops\n", {"exitCode": 4, "status": "COMPLETED"})
-        run("echo from-a > /tmp/marker", _SESSION_A)
-        assert run("cat /tmp/marker", _SESSION_A)[0] == "from-a\n"
-        assert run("cat /tmp/marker", _SESSION_B)[2]["exitCode"] != 0   # B does not see A's file
+        assert run("echo hi", _SESSION_A) == ("hi\n", "", {"exitCode": 0, "status": "COMPLETED"})
+        out, err, stop = run("ls /no-such-dir", _SESSION_A)
+        assert out == "" and "No such file" in err and stop == {"exitCode": 2, "status": "COMPLETED"}
+        # No shell: `;` and `$HOME` reach echo as plain arguments.
+        assert run("echo a; echo $HOME", _SESSION_A)[0] == "a; echo $HOME\n"
+        run("touch /tmp/marker", _SESSION_A)
+        assert run("ls /tmp/marker", _SESSION_A)[0] == "/tmp/marker\n"
+        assert run("ls /tmp/marker", _SESSION_B)[2]["exitCode"] != 0   # B does not see A's file
         started = time.monotonic()
         status, _, body = _command(arn, "sleep 30", _SESSION_B, timeout=1)
         stop = [payload for _, payload in _events(_run_stream(body))][-1]["contentStop"]
-        assert stop["status"] == "TIMED_OUT" and time.monotonic() - started < 15
-        # The timeout kills the process, not just the stream.
-        assert run("for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline; echo; done | grep -c '^sleep 30'",
-                   _SESSION_B)[0] == "0\n"
+        assert stop == {"exitCode": -1, "status": "TIMED_OUT"} and time.monotonic() - started < 15
+        # The timeout kills the process, not just the stream (whether AWS does is unrecorded).
+        assert run("python /count.py sleep", _SESSION_B)[0] == "0\n"
         assert run("echo still-up", _SESSION_B)[0] == "still-up\n"
         assert _stop(arn, _SESSION_A)[0] == 200
-        assert run("cat /tmp/marker", _SESSION_A)[2]["exitCode"] != 0   # A starts fresh
+        assert run("ls /tmp/marker", _SESSION_A)[2]["exitCode"] != 0   # A starts fresh
     finally:
         agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
         client.images.remove(image, force=True)
