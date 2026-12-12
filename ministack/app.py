@@ -3545,7 +3545,9 @@ async def _dispatch_service_request(
             if (
                 denied
                 and service == "bedrock-agentcore"
-                and iam_action == "bedrock-agentcore:InvokeAgentRuntime"
+                and iam_action in ("bedrock-agentcore:InvokeAgentRuntime",
+                                   "bedrock-agentcore:InvokeAgentRuntimeCommand",
+                                   "bedrock-agentcore:StopRuntimeSession")
                 and not isinstance(denied, AuthError)
             ):
                 from ministack.services import bedrock_agentcore

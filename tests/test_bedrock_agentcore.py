@@ -8,8 +8,10 @@ import datetime
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
+import time
 import types
 import urllib.request
 import uuid as _uuid_mod
@@ -507,6 +509,95 @@ def test_agentcore_resource_policy_cross_account_requires_runtime_and_endpoint()
         ctl.delete_agent_runtime(agentRuntimeId=runtime_id)
 
 
+_SESSION_OPS = {
+    # operation -> (IAM action, call, error code once the authorization gate has been passed). The test
+    # runtime has a code artifact, so a command that clears the gate fails for want of a container (424)
+    # and a stop for want of a session (404).
+    "command": ("bedrock-agentcore:InvokeAgentRuntimeCommand",
+                lambda rt, arn, qualifier: rt.invoke_agent_runtime_command(
+                    agentRuntimeArn=arn, qualifier=qualifier, runtimeSessionId=_SESSION_A,
+                    contentType="application/json", accept="application/vnd.amazon.eventstream",
+                    body={"command": "ls"}),
+                "RuntimeClientError"),
+    "stop": ("bedrock-agentcore:StopRuntimeSession",
+             lambda rt, arn, qualifier: rt.stop_runtime_session(
+                 agentRuntimeArn=arn, qualifier=qualifier, runtimeSessionId=_SESSION_A),
+             "ResourceNotFoundException"),
+}
+
+
+@pytest.mark.skipif(
+    not _AUTH_ENABLED,
+    reason="resource-policy authorization requires a MiniStack server with AUTH=true",
+)
+@pytest.mark.parametrize("operation", sorted(_SESSION_OPS))
+def test_agentcore_session_calls_enforce_resource_policies_across_accounts(operation):
+    action, call, reached = _SESSION_OPS[operation]
+    owner, caller = "111111111111", "222222222222"
+    ctl = _client("bedrock-agentcore-control", access_key=owner)
+    caller_iam = _client("iam", access_key=caller)
+    caller_sts = _client("sts", access_key=caller)
+    created = _create(ctl, f"sess_{_uuid_mod.uuid4().hex[:8]}", _CODE_ARTIFACT)
+    runtime_arn, runtime_id = created["agentRuntimeArn"], created["agentRuntimeId"]
+    endpoint_arn = ctl.create_agent_runtime_endpoint(
+        agentRuntimeId=runtime_id, name="prod")["agentRuntimeEndpointArn"]
+    role_name = f"worker_{_uuid_mod.uuid4().hex[:8]}"
+    role_arn = f"arn:aws:iam::{caller}:role/{role_name}"
+
+    def code(rt):
+        with pytest.raises(ClientError) as exc:
+            call(rt, runtime_arn, "prod")
+        return exc.value.response["Error"]["Code"]
+
+    def allow_actions(actions):
+        caller_iam.put_role_policy(RoleName=role_name, PolicyName="p", PolicyDocument=json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Action": actions, "Resource": [runtime_arn, endpoint_arn]}]}))
+
+    def resource_policy(resource, effect="Allow"):
+        ctl.put_resource_policy(resourceArn=resource, policy=json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": effect, "Principal": {"AWS": role_arn}, "Action": action,
+                           "Resource": resource}]}))
+
+    try:
+        caller_iam.create_role(RoleName=role_name, AssumeRolePolicyDocument=json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Principal": {"AWS": f"arn:aws:iam::{caller}:root"},
+                           "Action": "sts:AssumeRole"}]}))
+        credentials = caller_sts.assume_role(RoleArn=role_arn, RoleSessionName="session1")["Credentials"]
+        rt = boto3.client("bedrock-agentcore", endpoint_url=ENDPOINT, region_name="us-east-1",
+                          aws_access_key_id=credentials["AccessKeyId"],
+                          aws_secret_access_key=credentials["SecretAccessKey"],
+                          aws_session_token=credentials["SessionToken"],
+                          config=Config(region_name="us-east-1", retries={"mode": "standard"}))
+
+        allow_actions([action])
+        assert code(rt) == "AccessDeniedException"          # no resource policy on the runtime
+        resource_policy(runtime_arn)
+        assert code(rt) == "AccessDeniedException"          # the endpoint's policy is required too
+        resource_policy(endpoint_arn)
+        assert code(rt) == reached                          # both allow: past the gate
+        allow_actions(["bedrock-agentcore:InvokeAgentRuntime"])
+        assert code(rt) == "AccessDeniedException"          # identity policy lacks this action
+        allow_actions([action])
+        assert code(rt) == reached
+        resource_policy(endpoint_arn, effect="Deny")
+        assert code(rt) == "AccessDeniedException"          # explicit deny on the endpoint
+    finally:
+        for resource_arn in (endpoint_arn, runtime_arn):
+            try:
+                ctl.delete_resource_policy(resourceArn=resource_arn)
+            except ClientError:
+                pass
+        try:
+            caller_iam.delete_role_policy(RoleName=role_name, PolicyName="p")
+            caller_iam.delete_role(RoleName=role_name)
+        except ClientError:
+            pass
+        ctl.delete_agent_runtime(agentRuntimeId=runtime_id)
+
+
 @pytest.mark.skipif(
     not _AUTH_ENABLED,
     reason="resource-policy authorization requires a MiniStack server with AUTH=true",
@@ -650,8 +741,9 @@ def test_agentcore_timestamps_are_iso8601_strings_on_the_wire():
 
 # --- InvokeAgentRuntime against the runtime container (in-process) ---
 
-def _runtime(name="container_test", image="example.local/worker:1"):
+def _runtime(name="container_test", image="example.local/worker:1", **extra):
     status, _, body = agentcore._create_agent_runtime(json.dumps({
+        **extra,
         "agentRuntimeName": name,
         "agentRuntimeArtifact": {"containerConfiguration": {"containerUri": image}},
         "roleArn": "arn:aws:iam::000000000000:role/agentcore",
@@ -681,6 +773,10 @@ def _fake_docker(monkeypatch, port, *, fail=False, network=None,
 
     class Container:
         status = "running"
+
+        def __init__(self):
+            self.id = _uuid_mod.uuid4().hex
+
         attrs = {"NetworkSettings": {
             "Ports": {"8080/tcp": [{"HostPort": str(port)}]},
             "Networks": {network: {"IPAddress": "127.0.0.1"}} if network else {},
@@ -791,7 +887,8 @@ def test_container_image_invoked_and_removed(monkeypatch):
         path, forwarded, payload = requests[0]
         assert path == "/invocations" and payload == b'{"prompt":"why?"}'
         assert "authorization" not in {key.lower() for key in forwarded}
-        _, _, second_body = _invoke(runtime["agentRuntimeArn"])
+        # The same session reuses its container.
+        _, _, second_body = _invoke(runtime["agentRuntimeArn"], headers)
         asyncio.run(second_body.runner(_discard, None))
         assert len(started) == 1
         version_two = dict(agentcore._runtimes[runtime["agentRuntimeId"]])
@@ -800,6 +897,7 @@ def test_container_image_invoked_and_removed(monkeypatch):
         assert len(started) == 2
         assert [item[1]["labels"]["ministack.agentcore.runtime-version"]
                 for item in started] == ["1", "2"]
+        assert started[0][1]["labels"]["ministack.agentcore.session"] == "session-1"
     finally:
         agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
         server.shutdown()
@@ -878,6 +976,238 @@ def test_missing_image_is_pulled_then_started(monkeypatch):
         assert [image for image, _ in started] == ["example.local/worker:1"]
     finally:
         agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+
+
+# --- Per-session containers, InvokeAgentRuntimeCommand, StopRuntimeSession ---
+
+_SESSION_A = "session-a-" + "0" * 30   # runtimeSessionId is 33-256 characters
+_SESSION_B = "session-b-" + "0" * 30
+
+
+def _session_headers(session_id):
+    return {"content-type": "application/json",
+            "x-amzn-bedrock-agentcore-runtime-session-id": session_id}
+
+
+def _run_stream(body):
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+
+    asyncio.run(body.runner(send, None))
+    return b"".join(m["body"] for m in messages)
+
+
+def _events(raw):
+    from botocore.eventstream import EventStreamBuffer
+    buffer = EventStreamBuffer()
+    buffer.add_data(raw)
+    return [(event.headers[":event-type"], json.loads(event.payload)) for event in buffer]
+
+
+def _command(arn, command, session_id=_SESSION_A, **extra):
+    body = json.dumps({"command": command, **extra}).encode()
+    return asyncio.run(agentcore.handle_request(
+        "POST", f"/runtimes/{arn}/commands", _session_headers(session_id), body, {}))
+
+
+def _stop(arn, session_id=_SESSION_A):
+    return asyncio.run(agentcore.handle_request(
+        "POST", f"/runtimes/{arn}/stopruntimesession", _session_headers(session_id), b"{}", {}))
+
+
+def _fake_exec(script, exit_code=0):
+    """Give the fake Docker client the low-level exec API; `script` yields (stdout, stderr) chunks."""
+    calls = []
+    release = threading.Event()
+
+    class Api:
+        def exec_create(self, container, cmd, **kwargs):
+            calls.append((container, cmd, kwargs))
+            return {"Id": f"exec-{len(calls)}"}
+
+        def exec_start(self, exec_id, stream=False, demux=False, **_kwargs):
+            if exec_id != "exec-1":  # the kill that follows a timeout
+                release.set()
+                return iter(())
+            assert stream and demux
+            return script(release)
+
+        def exec_inspect(self, exec_id):
+            return {"ExitCode": exit_code, "Running": False}
+
+    agentcore._docker_client().api = Api()
+    return calls
+
+
+def test_each_runtime_session_gets_its_own_container(monkeypatch):
+    server, thread, _ = _worker()
+    started, removed = _fake_docker(monkeypatch, server.server_port)
+    runtime = _runtime("session_containers")
+    arn = runtime["agentRuntimeArn"]
+    try:
+        for session in (_SESSION_A, _SESSION_B, _SESSION_A):
+            _, _, body = _invoke(arn, _session_headers(session))
+            asyncio.run(body.runner(_discard, None))
+        assert [item[1]["labels"]["ministack.agentcore.session"] for item in started] == [
+            _SESSION_A, _SESSION_B]
+        # No session id keeps the earlier behaviour: one shared container per version.
+        for _ in range(2):
+            _, _, body = _invoke(arn, {"content-type": "application/json"})
+            asyncio.run(body.runner(_discard, None))
+        assert len(started) == 3
+        assert "ministack.agentcore.session" not in started[2][1]["labels"]
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    assert removed == [True, True, True]
+
+
+def test_command_streams_stdout_stderr_and_exit_code(monkeypatch):
+    server, thread, _ = _worker()
+    started, _ = _fake_docker(monkeypatch, server.server_port)
+    runtime = _runtime("command_stream")
+    arn = runtime["agentRuntimeArn"]
+    try:
+        _invoke(arn, _session_headers(_SESSION_A))
+        calls = _fake_exec(lambda _release: iter([(b"hello ", None), (None, b"oops"), (b"world\n", None)]),
+                           exit_code=3)
+        status, headers, body = _command(arn, "echo hello; exit 3", timeout=5)
+        assert status == 200
+        assert headers["Content-Type"] == "application/vnd.amazon.eventstream"
+        assert headers["x-amzn-bedrock-agentcore-runtime-session-id"] == _SESSION_A
+        events = _events(_run_stream(body))
+        assert {name for name, _ in events} == {"chunk"}
+        chunks = [payload for _, payload in events]
+        assert chunks[0] == {"contentStart": {}}
+        assert [c["contentDelta"] for c in chunks[1:-1]] == [
+            {"stdout": "hello "}, {"stderr": "oops"}, {"stdout": "world\n"}]
+        assert chunks[-1] == {"contentStop": {"exitCode": 3, "status": "COMPLETED"}}
+        # The command runs in the session's own container, through a shell.
+        assert calls[0][1] == ["/bin/sh", "-c", "echo hello; exit 3"]
+        assert len(started) == 1
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_command_over_its_timeout_is_killed_and_reported(monkeypatch):
+    server, thread, _ = _worker()
+    _fake_docker(monkeypatch, server.server_port)
+    runtime = _runtime("command_timeout")
+    arn = runtime["agentRuntimeArn"]
+    try:
+        def hang(release):
+            release.wait(10)
+            return
+            yield
+
+        calls = _fake_exec(hang, exit_code=137)
+        _, _, body = _command(arn, "sleep 600", timeout=1)
+        chunks = [payload for _, payload in _events(_run_stream(body))]
+        assert chunks[0] == {"contentStart": {}}
+        assert chunks[-1]["contentStop"]["status"] == "TIMED_OUT"
+        assert len(calls) == 2 and "kill" in calls[1][1][-1]
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize("session_id,body,message", [
+    ("short", {"command": "ls"}, "runtimeSessionId"),
+    (_SESSION_A, {}, "command"),
+    (_SESSION_A, {"command": ""}, "command"),
+    (_SESSION_A, {"command": "ls", "timeout": 0}, "timeout"),
+    (_SESSION_A, {"command": "ls", "timeout": 3601}, "timeout"),
+])
+def test_command_validates_input(session_id, body, message):
+    runtime = _runtime("command_validation")
+    try:
+        status, headers, response = asyncio.run(agentcore.handle_request(
+            "POST", f"/runtimes/{runtime['agentRuntimeArn']}/commands",
+            _session_headers(session_id), json.dumps(body).encode(), {}))
+        assert status == 400
+        assert headers["x-amzn-errortype"] == "ValidationException"
+        assert message in json.loads(response)["message"]
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+
+
+def test_command_and_stop_on_unknown_runtime_are_not_found():
+    arn = "arn:aws:bedrock-agentcore:us-east-1:000000000000:runtime/nope-0000000000"
+    for call in (lambda: _command(arn, "ls"), lambda: _stop(arn)):
+        status, headers, _ = call()
+        assert status == 404
+        assert headers["x-amzn-errortype"] == "ResourceNotFoundException"
+
+
+def test_stop_runtime_session_discards_only_that_session(monkeypatch):
+    server, thread, _ = _worker()
+    started, removed = _fake_docker(monkeypatch, server.server_port)
+    runtime = _runtime("stop_session")
+    arn = runtime["agentRuntimeArn"]
+    try:
+        for session in (_SESSION_A, _SESSION_B):
+            _, _, body = _invoke(arn, _session_headers(session))
+            asyncio.run(body.runner(_discard, None))
+        status, headers, _ = _stop(arn, _SESSION_A)
+        assert status == 200
+        assert headers["x-amzn-bedrock-agentcore-runtime-session-id"] == _SESSION_A
+        assert removed == [True]
+        # The stopped session starts from a fresh container; the other keeps its own.
+        for session in (_SESSION_A, _SESSION_B):
+            _, _, body = _invoke(arn, _session_headers(session))
+            asyncio.run(body.runner(_discard, None))
+        assert [item[1]["labels"]["ministack.agentcore.session"] for item in started] == [
+            _SESSION_A, _SESSION_B, _SESSION_A]
+        # A session that is not running is not found, as AWS reports it.
+        assert _stop(arn, _SESSION_A[:-1] + "1")[0] == 404
+        assert _stop(arn, "short")[0] == 400
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_idle_and_max_lifetime_end_a_session(monkeypatch):
+    server, thread, _ = _worker()
+    started, removed = _fake_docker(monkeypatch, server.server_port)
+    now = [1000.0]
+    monkeypatch.setattr(agentcore, "_session_clock", lambda: now[0])
+    runtime = _runtime("session_lifecycle", lifecycleConfiguration={
+        "idleRuntimeSessionTimeout": 60, "maxLifetime": 300})
+    runtime_id = runtime["agentRuntimeId"]
+    arn = runtime["agentRuntimeArn"]
+
+    def invoke():
+        _, _, body = _invoke(arn, _session_headers(_SESSION_A))
+        asyncio.run(body.runner(_discard, None))
+
+    try:
+        invoke()
+        now[0] += 50
+        invoke()                      # used within the idle window: same container
+        assert len(started) == 1
+        now[0] += 61
+        invoke()                      # idle for 61s > 60s: replaced
+        assert len(started) == 2 and removed == [True]
+        for _ in range(6):            # kept busy, but past maxLifetime (300s)
+            now[0] += 55
+            invoke()
+        assert len(started) == 3
+    finally:
+        agentcore._delete_agent_runtime(runtime_id)
+        server.shutdown()
+        server.server_close()
+        thread.join()
         server.shutdown()
         server.server_close()
         thread.join()
@@ -1380,3 +1710,538 @@ def test_agentcore_memory_arn_from_another_account_is_denied():
         assert owner.list_actors(memoryId=memory["arn"])["actorSummaries"] == []
     finally:
         control.delete_memory(memoryId=memory["id"])
+
+
+# ---------------------------------------------------------------------------
+# Code Interpreter control plane (custom code interpreters)
+# ---------------------------------------------------------------------------
+
+_CI_NET = {"networkMode": "SANDBOX"}
+
+
+def _create_ci(ctl, name, **extra):
+    return ctl.create_code_interpreter(
+        name=name, networkConfiguration=_CI_NET, **extra)
+
+
+def test_agentcore_code_interpreter_lifecycle():
+    ctl = _client("bedrock-agentcore-control")
+    name = f"ci_{_uuid_mod.uuid4().hex[:8]}"
+    created = _create_ci(
+        ctl, name, description="sandbox", executionRoleArn=_ROLE,
+        tags={"env": "test"})
+    cid = created["codeInterpreterId"]
+    assert re.fullmatch(rf"{name}-[a-zA-Z0-9]{{10}}", cid)
+    assert created["status"] == "CREATING"
+    assert created["codeInterpreterArn"] == (
+        f"arn:aws:bedrock-agentcore:us-east-1:000000000000:code-interpreter-custom/{cid}")
+    try:
+        got = ctl.get_code_interpreter(codeInterpreterId=cid)
+        assert got["status"] == "READY"
+        assert got["name"] == name
+        assert got["description"] == "sandbox"
+        assert got["executionRoleArn"] == _ROLE
+        assert got["networkConfiguration"] == _CI_NET
+        assert got["codeInterpreterArn"] == created["codeInterpreterArn"]
+        assert got["createdAt"] <= got["lastUpdatedAt"]
+
+        listed = ctl.list_code_interpreters()["codeInterpreterSummaries"]
+        summary = next(s for s in listed if s["codeInterpreterId"] == cid)
+        assert summary["name"] == name
+        assert summary["status"] == "READY"
+        assert summary["description"] == "sandbox"
+        assert not ctl.list_code_interpreters(type="SYSTEM")["codeInterpreterSummaries"]
+        custom = ctl.list_code_interpreters(type="CUSTOM")["codeInterpreterSummaries"]
+        assert cid in [s["codeInterpreterId"] for s in custom]
+    finally:
+        deleted = ctl.delete_code_interpreter(codeInterpreterId=cid)
+        assert deleted["status"] == "DELETING"
+        assert deleted["codeInterpreterId"] == cid
+
+    with pytest.raises(ClientError) as exc:
+        ctl.get_code_interpreter(codeInterpreterId=cid)
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+    with pytest.raises(ClientError) as exc:
+        ctl.delete_code_interpreter(codeInterpreterId=cid)
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+
+def test_agentcore_code_interpreter_validation():
+    ctl = _client("bedrock-agentcore-control")
+    with pytest.raises(ClientError) as exc:
+        _create_ci(ctl, "9starts-with-digit")
+    assert exc.value.response["Error"]["Code"] == "ValidationException"
+
+    # A VPC code interpreter needs the VPC configuration the model documents.
+    with pytest.raises(ClientError) as exc:
+        ctl.create_code_interpreter(
+            name=f"ci_{_uuid_mod.uuid4().hex[:8]}",
+            networkConfiguration={"networkMode": "VPC"})
+    assert exc.value.response["Error"]["Code"] == "ValidationException"
+
+    name = f"ci_{_uuid_mod.uuid4().hex[:8]}"
+    cid = _create_ci(ctl, name)["codeInterpreterId"]
+    try:
+        with pytest.raises(ClientError) as exc:
+            _create_ci(ctl, name)
+        assert exc.value.response["Error"]["Code"] == "ConflictException"
+    finally:
+        ctl.delete_code_interpreter(codeInterpreterId=cid)
+
+
+def test_agentcore_code_interpreter_list_paginates():
+    ctl = _client("bedrock-agentcore-control")
+    suffix = _uuid_mod.uuid4().hex[:8]
+    ids = [_create_ci(ctl, f"cip_{suffix}_{i}")["codeInterpreterId"] for i in range(2)]
+    try:
+        first = ctl.list_code_interpreters(maxResults=1)
+        assert len(first["codeInterpreterSummaries"]) == 1
+        assert first.get("nextToken")
+        seen = {s["codeInterpreterId"] for s in _collect_pages(
+            ctl.list_code_interpreters, "codeInterpreterSummaries", maxResults=1)}
+        assert set(ids) <= seen
+    finally:
+        for cid in ids:
+            ctl.delete_code_interpreter(codeInterpreterId=cid)
+
+
+# ---------------------------------------------------------------------------
+# CloudFormation: AWS::BedrockAgentCore::Runtime / CodeInterpreterCustom
+# ---------------------------------------------------------------------------
+
+def _cfn_stack(cfn, name, resources, outputs=None, action="create"):
+    body = json.dumps({
+        "AWSTemplateFormatVersion": "2010-09-09",
+        "Resources": resources,
+        "Outputs": {k: {"Value": v} for k, v in (outputs or {}).items()},
+    })
+    getattr(cfn, f"{action}_stack")(StackName=name, TemplateBody=body)
+    waiter = "stack_create_complete" if action == "create" else "stack_update_complete"
+    try:
+        cfn.get_waiter(waiter).wait(StackName=name, WaiterConfig={"Delay": 1, "MaxAttempts": 30})
+    except Exception:
+        pass
+    stack = cfn.describe_stacks(StackName=name)["Stacks"][0]
+    return stack, {o["OutputKey"]: o["OutputValue"] for o in stack.get("Outputs", [])}
+
+
+def _cfn_delete(cfn, name):
+    cfn.delete_stack(StackName=name)
+    try:
+        cfn.get_waiter("stack_delete_complete").wait(
+            StackName=name, WaiterConfig={"Delay": 1, "MaxAttempts": 30})
+    except Exception:
+        pass
+
+
+def _runtime_resource(**props):
+    base = {
+        "AgentRuntimeName": props.pop("name"),
+        "AgentRuntimeArtifact": {"ContainerConfiguration": {
+            "ContainerUri": "000000000000.dkr.ecr.us-east-1.amazonaws.com/agent:v1"}},
+        "RoleArn": _ROLE,
+        "NetworkConfiguration": {"NetworkMode": "PUBLIC"},
+    }
+    base.update(props)
+    return {"Type": "AWS::BedrockAgentCore::Runtime", "Properties": base}
+
+
+_RUNTIME_OUTPUTS = {
+    "Ref": {"Ref": "Rt"},
+    "Arn": {"Fn::GetAtt": ["Rt", "AgentRuntimeArn"]},
+    "Id": {"Fn::GetAtt": ["Rt", "AgentRuntimeId"]},
+    "Version": {"Fn::GetAtt": ["Rt", "AgentRuntimeVersion"]},
+    "Status": {"Fn::GetAtt": ["Rt", "Status"]},
+    "CreatedAt": {"Fn::GetAtt": ["Rt", "CreatedAt"]},
+    "LastUpdatedAt": {"Fn::GetAtt": ["Rt", "LastUpdatedAt"]},
+    "Workload": {"Fn::GetAtt": ["Rt", "WorkloadIdentityDetails.WorkloadIdentityArn"]},
+}
+
+
+def test_cfn_agentcore_runtime_create_update_delete():
+    cfn = _client("cloudformation")
+    ctl = _client("bedrock-agentcore-control")
+    stack_name = f"cfn-rt-{_uuid_mod.uuid4().hex[:8]}"
+    rt_name = f"rt_{_uuid_mod.uuid4().hex[:8]}"
+    full = dict(
+        name=rt_name,
+        Description="first",
+        ProtocolConfiguration="MCP",
+        EnvironmentVariables={"LOG_level": "debug"},
+        LifecycleConfiguration={"IdleRuntimeSessionTimeout": 900, "MaxLifetime": 3600},
+        RequestHeaderConfiguration={"RequestHeaderAllowlist": ["X-Amzn-Bedrock-AgentCore-Runtime-Custom-A"]},
+        AuthorizerConfiguration={"CustomJWTAuthorizer": {
+            "DiscoveryUrl": "https://idp.example.com/.well-known/openid-configuration",
+            "AllowedAudience": ["aud"], "AllowedClients": ["client"]}},
+        Tags={"env": "test"},
+    )
+    stack, out = _cfn_stack(cfn, stack_name, {"Rt": _runtime_resource(**full)}, _RUNTIME_OUTPUTS)
+    try:
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        rid = out["Id"]
+        assert re.fullmatch(rf"{rt_name}-[a-zA-Z0-9]{{10}}", rid)
+        # Ref and AgentRuntimeArn are the ARN, per the resource reference.
+        assert out["Ref"] == out["Arn"] == (
+            f"arn:aws:bedrock-agentcore:us-east-1:000000000000:runtime/{rid}")
+        assert out["Version"] == "1"
+        assert out["Status"] == "READY"
+        assert out["CreatedAt"] and out["LastUpdatedAt"]
+
+        got = ctl.get_agent_runtime(agentRuntimeId=rid)
+        assert out["Workload"] == got["workloadIdentityDetails"]["workloadIdentityArn"]
+        assert got["agentRuntimeName"] == rt_name
+        assert got["agentRuntimeArtifact"] == {"containerConfiguration": {
+            "containerUri": "000000000000.dkr.ecr.us-east-1.amazonaws.com/agent:v1"}}
+        assert got["roleArn"] == _ROLE
+        assert got["networkConfiguration"] == {"networkMode": "PUBLIC"}
+        assert got["description"] == "first"
+        assert got["protocolConfiguration"] == {"serverProtocol": "MCP"}
+        assert got["environmentVariables"] == {"LOG_level": "debug"}
+        assert got["lifecycleConfiguration"] == {
+            "idleRuntimeSessionTimeout": 900, "maxLifetime": 3600}
+        assert got["requestHeaderConfiguration"] == {
+            "requestHeaderAllowlist": ["X-Amzn-Bedrock-AgentCore-Runtime-Custom-A"]}
+        assert got["authorizerConfiguration"]["customJWTAuthorizer"]["allowedClients"] == ["client"]
+
+        # An in-place property creates a new runtime version under the same id.
+        updated = dict(full, Description="second", EnvironmentVariables={"LOG_level": "info"})
+        updated.pop("ProtocolConfiguration")
+        stack, out = _cfn_stack(cfn, stack_name, {"Rt": _runtime_resource(**updated)},
+                                _RUNTIME_OUTPUTS, action="update")
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert out["Id"] == rid and out["Ref"] == out["Arn"]
+        assert out["Version"] == "2"
+        got = ctl.get_agent_runtime(agentRuntimeId=rid)
+        assert got["agentRuntimeVersion"] == "2"
+        assert got["description"] == "second"
+        assert got["environmentVariables"] == {"LOG_level": "info"}
+        assert "protocolConfiguration" not in got  # dropped from the template
+        assert ctl.get_agent_runtime(agentRuntimeId=rid, agentRuntimeVersion="1")[
+            "description"] == "first"
+
+        # AgentRuntimeName is replacement-only: a rename creates a new runtime
+        # and removes the old one.
+        renamed = dict(updated, name=f"{rt_name}x")
+        stack, out = _cfn_stack(cfn, stack_name, {"Rt": _runtime_resource(**renamed)},
+                                _RUNTIME_OUTPUTS, action="update")
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert out["Id"] != rid
+        assert out["Version"] == "1"
+        assert ctl.get_agent_runtime(agentRuntimeId=out["Id"])["agentRuntimeName"] == f"{rt_name}x"
+        with pytest.raises(ClientError) as exc:
+            ctl.get_agent_runtime(agentRuntimeId=rid)
+        assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+        rid = out["Id"]
+    finally:
+        _cfn_delete(cfn, stack_name)
+    with pytest.raises(ClientError) as exc:
+        ctl.get_agent_runtime(agentRuntimeId=rid)
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+
+def test_cfn_agentcore_runtime_network_configuration_is_optional():
+    """NetworkConfiguration is "Required: No" for the Runtime resource, and the API's required members are
+    only the name, artifact and role."""
+    cfn = _client("cloudformation")
+    ctl = _client("bedrock-agentcore-control")
+    stack_name = f"cfn-rtn-{_uuid_mod.uuid4().hex[:8]}"
+    name = f"rt_{_uuid_mod.uuid4().hex[:8]}"
+    minimal = _runtime_resource(name=name)
+    minimal["Properties"].pop("NetworkConfiguration")
+    stack, out = _cfn_stack(cfn, stack_name, {"Rt": minimal}, _RUNTIME_OUTPUTS)
+    try:
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        rid = out["Id"]
+        assert "networkConfiguration" not in ctl.get_agent_runtime(agentRuntimeId=rid)
+        updated = _runtime_resource(name=name, Description="second")
+        updated["Properties"].pop("NetworkConfiguration")
+        stack, out = _cfn_stack(cfn, stack_name, {"Rt": updated}, _RUNTIME_OUTPUTS, action="update")
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        got = ctl.get_agent_runtime(agentRuntimeId=rid)
+        assert got["agentRuntimeVersion"] == "2" and got["description"] == "second"
+    finally:
+        _cfn_delete(cfn, stack_name)
+
+
+def test_cfn_agentcore_runtime_vpc_network_and_code_artifact():
+    cfn = _client("cloudformation")
+    ctl = _client("bedrock-agentcore-control")
+    stack_name = f"cfn-rtv-{_uuid_mod.uuid4().hex[:8]}"
+    rt_name = f"rtv_{_uuid_mod.uuid4().hex[:8]}"
+    resource = _runtime_resource(
+        name=rt_name,
+        AgentRuntimeArtifact={"CodeConfiguration": {
+            "Code": {"S3": {"Bucket": "agent-code", "Prefix": "agent.zip"}},
+            "Runtime": "PYTHON_3_12", "EntryPoint": ["main.py"]}},
+        NetworkConfiguration={"NetworkMode": "VPC", "NetworkModeConfig": {
+            "Subnets": ["subnet-0123456789abcdef0"],
+            "SecurityGroups": ["sg-0123456789abcdef0"]}},
+    )
+    stack, out = _cfn_stack(cfn, stack_name, {"Rt": resource}, _RUNTIME_OUTPUTS)
+    try:
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        got = ctl.get_agent_runtime(agentRuntimeId=out["Id"])
+        assert got["agentRuntimeArtifact"] == _CODE_ARTIFACT
+        assert got["networkConfiguration"] == {
+            "networkMode": "VPC",
+            "networkModeConfig": {"subnets": ["subnet-0123456789abcdef0"],
+                                  "securityGroups": ["sg-0123456789abcdef0"]}}
+    finally:
+        _cfn_delete(cfn, stack_name)
+
+
+def test_cfn_agentcore_code_interpreter_custom():
+    cfn = _client("cloudformation")
+    ctl = _client("bedrock-agentcore-control")
+    stack_name = f"cfn-ci-{_uuid_mod.uuid4().hex[:8]}"
+    ci_name = f"ci_{_uuid_mod.uuid4().hex[:8]}"
+
+    def resource(description, tags):
+        return {"Type": "AWS::BedrockAgentCore::CodeInterpreterCustom", "Properties": {
+            "Name": ci_name, "Description": description,
+            "ExecutionRoleArn": _ROLE,
+            "NetworkConfiguration": {"NetworkMode": "SANDBOX"},
+            "Tags": tags}}
+
+    outputs = {
+        "Ref": {"Ref": "Ci"},
+        "Arn": {"Fn::GetAtt": ["Ci", "CodeInterpreterArn"]},
+        "Id": {"Fn::GetAtt": ["Ci", "CodeInterpreterId"]},
+        "Status": {"Fn::GetAtt": ["Ci", "Status"]},
+        "CreatedAt": {"Fn::GetAtt": ["Ci", "CreatedAt"]},
+        "LastUpdatedAt": {"Fn::GetAtt": ["Ci", "LastUpdatedAt"]},
+    }
+    stack, out = _cfn_stack(cfn, stack_name, {"Ci": resource("one", {"env": "a"})}, outputs)
+    try:
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        cid = out["Id"]
+        assert re.fullmatch(rf"{ci_name}-[a-zA-Z0-9]{{10}}", cid)
+        assert out["Ref"] == out["Arn"] == (
+            f"arn:aws:bedrock-agentcore:us-east-1:000000000000:code-interpreter-custom/{cid}")
+        assert out["Status"] == "READY"
+        assert out["CreatedAt"] and out["LastUpdatedAt"]
+        got = ctl.get_code_interpreter(codeInterpreterId=cid)
+        assert (got["name"], got["description"], got["executionRoleArn"]) == (ci_name, "one", _ROLE)
+        assert got["networkConfiguration"] == {"networkMode": "SANDBOX"}
+
+        # Tags update in place and keep the resource.
+        stack, out = _cfn_stack(cfn, stack_name, {"Ci": resource("one", {"env": "b"})},
+                                outputs, action="update")
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert out["Id"] == cid
+
+        # Description is replacement-only; AWS refuses it for a custom name.
+        stack, _ = _cfn_stack(cfn, stack_name, {"Ci": resource("two", {"env": "b"})},
+                              outputs, action="update")
+        assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE"
+        assert ctl.get_code_interpreter(codeInterpreterId=cid)["description"] == "one"
+    finally:
+        _cfn_delete(cfn, stack_name)
+    with pytest.raises(ClientError) as exc:
+        ctl.get_code_interpreter(codeInterpreterId=cid)
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+
+def test_cfn_agentcore_code_interpreter_vpc_and_certificates():
+    cfn = _client("cloudformation")
+    ctl = _client("bedrock-agentcore-control")
+    stack_name = f"cfn-civ-{_uuid_mod.uuid4().hex[:8]}"
+    secret = "arn:aws:secretsmanager:us-east-1:000000000000:secret:ca-bundle-AbCdEf"
+    resource = {"Type": "AWS::BedrockAgentCore::CodeInterpreterCustom", "Properties": {
+        "Name": f"civ_{_uuid_mod.uuid4().hex[:8]}",
+        "NetworkConfiguration": {"NetworkMode": "VPC", "VpcConfig": {
+            "Subnets": ["subnet-0123456789abcdef0"],
+            "SecurityGroups": ["sg-0123456789abcdef0"]}},
+        "Certificates": [{"CertificateLocation": {"SecretArn": secret}}]}}
+    stack, out = _cfn_stack(cfn, stack_name, {"Ci": resource},
+                            {"Id": {"Fn::GetAtt": ["Ci", "CodeInterpreterId"]}})
+    try:
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        got = ctl.get_code_interpreter(codeInterpreterId=out["Id"])
+        assert got["networkConfiguration"] == {"networkMode": "VPC", "vpcConfig": {
+            "subnets": ["subnet-0123456789abcdef0"],
+            "securityGroups": ["sg-0123456789abcdef0"]}}
+        assert got["certificates"] == [{"location": {"secretsManager": {"secretArn": secret}}}]
+    finally:
+        _cfn_delete(cfn, stack_name)
+
+
+def test_cfn_agentcore_tags_are_kept_on_the_records():
+    """Neither resource's tags can be read back through the API in this service
+    (no TagResource/ListTagsForResource), so check the records directly."""
+    from ministack.services.cloudformation import provisioners as prov
+    runtime_props = _runtime_resource(name="tagrt", Tags={"a": "1", "b": "2"})["Properties"]
+    ci_props = {"Name": "tagci", "NetworkConfiguration": {"NetworkMode": "SANDBOX"},
+                "Tags": {"a": "1"}}
+    agentcore.reset()
+    try:
+        arn, _ = prov._agentcore_runtime_create("Rt", runtime_props, "stack")
+        rid = arn.rsplit("/", 1)[1]
+        assert agentcore._runtimes[rid]["_tags"] == {"a": "1", "b": "2"}
+        prov._agentcore_runtime_update(
+            arn, runtime_props, dict(runtime_props, Tags={"b": "3"}), "stack", "Rt")
+        assert agentcore._runtimes[rid]["_tags"] == {"b": "3"}
+
+        arn, _ = prov._agentcore_code_interpreter_create("Ci", ci_props, "stack")
+        cid = arn.rsplit("/", 1)[1]
+        assert agentcore._code_interpreters[cid]["_tags"] == {"a": "1"}
+        prov._agentcore_code_interpreter_update(
+            arn, ci_props, dict(ci_props, Tags={"c": "4"}), "stack", "Ci")
+        assert agentcore._code_interpreters[cid]["_tags"] == {"c": "4"}
+    finally:
+        agentcore.reset()
+
+
+def _docker_reachable():
+    try:
+        import docker
+        return docker.from_env().ping()
+    except Exception:
+        return False
+
+
+_FIXTURE_SERVER = (
+    "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+    "class H(BaseHTTPRequestHandler):\n"
+    "    def do_GET(self):\n        self.send_response(200); self.end_headers()\n"
+    "    def do_POST(self):\n        self.send_response(200); self.end_headers(); self.wfile.write(b'ok')\n"
+    "HTTPServer(('', 8080), H).serve_forever()\n")
+
+
+@pytest.mark.skipif(not _docker_reachable(), reason="needs Docker to run the runtime image")
+def test_sessions_and_commands_against_a_real_container():
+    """A user-supplied image: each session has its own filesystem, and StopRuntimeSession discards it."""
+    import io
+    import tarfile
+    import docker
+
+    client = docker.from_env()
+    image = "ministack-agentcore-session-test:1"
+    dockerfile = ("FROM python:3-slim\nCOPY server.py /server.py\nCMD [\"python\", \"/server.py\"]\n").encode()
+    context = io.BytesIO()
+    with tarfile.open(fileobj=context, mode="w") as tar:
+        for name, data in (("Dockerfile", dockerfile), ("server.py", _FIXTURE_SERVER.encode())):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    context.seek(0)
+    subprocess.run(["docker", "build", "-q", "-t", image, "-"], input=context.getvalue(), check=True,
+                   capture_output=True, timeout=300)
+    runtime = _runtime("real_sessions", image)
+    arn = runtime["agentRuntimeArn"]
+
+    def run(command, session):
+        status, _, body = _command(arn, command, session)
+        assert status == 200, body
+        chunks = [payload for _, payload in _events(_run_stream(body))]
+        out = "".join(c["contentDelta"].get("stdout", "") for c in chunks if "contentDelta" in c)
+        err = "".join(c["contentDelta"].get("stderr", "") for c in chunks if "contentDelta" in c)
+        return out, err, chunks[-1]["contentStop"]
+
+    try:
+        assert run("echo hi; echo oops >&2; exit 4", _SESSION_A) == (
+            "hi\n", "oops\n", {"exitCode": 4, "status": "COMPLETED"})
+        run("echo from-a > /tmp/marker", _SESSION_A)
+        assert run("cat /tmp/marker", _SESSION_A)[0] == "from-a\n"
+        assert run("cat /tmp/marker", _SESSION_B)[2]["exitCode"] != 0   # B does not see A's file
+        started = time.monotonic()
+        status, _, body = _command(arn, "sleep 30", _SESSION_B, timeout=1)
+        stop = [payload for _, payload in _events(_run_stream(body))][-1]["contentStop"]
+        assert stop["status"] == "TIMED_OUT" and time.monotonic() - started < 15
+        # The timeout kills the process, not just the stream.
+        assert run("for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline; echo; done | grep -c '^sleep 30'",
+                   _SESSION_B)[0] == "0\n"
+        assert run("echo still-up", _SESSION_B)[0] == "still-up\n"
+        assert _stop(arn, _SESSION_A)[0] == 200
+        assert run("cat /tmp/marker", _SESSION_A)[2]["exitCode"] != 0   # A starts fresh
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        client.images.remove(image, force=True)
+
+
+def test_idle_timeout_defaults_to_max_lifetime_when_that_is_shorter(monkeypatch):
+    # AWS lifecycle docs: only maxLifetime given and <= 900s -> it is used for both.
+    server, thread, _ = _worker()
+    _fake_docker(monkeypatch, server.server_port)
+    runtime = _runtime("short_lifetime", lifecycleConfiguration={"maxLifetime": 120})
+    try:
+        container = agentcore._runtime_container(
+            agentcore._runtimes[runtime["agentRuntimeId"]], _SESSION_A)
+        assert (container._ministack_idle_timeout, container._ministack_max_lifetime) == (120, 120)
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize("lifecycle", [
+    {"idleRuntimeSessionTimeout": "900"},
+    {"maxLifetime": 59},
+    {"idleRuntimeSessionTimeout": 59},
+    {"maxLifetime": 28801},
+    {"idleRuntimeSessionTimeout": True},
+    {"maxLifetime": 1.5},
+    {"idleRuntimeSessionTimeout": 3600, "maxLifetime": 1800},
+])
+def test_invalid_lifecycle_configuration_is_rejected(lifecycle):
+    # The lifecycleConfiguration model and runtime-lifecycle-settings guide: integers 60-28800 for microVM
+    # runtimes, and idleRuntimeSessionTimeout no greater than maxLifetime.
+    runtime = _runtime("lifecycle_valid")
+    try:
+        status, headers, body = agentcore._update_agent_runtime(runtime["agentRuntimeId"], json.dumps({
+            "agentRuntimeArtifact": _ARTIFACT, "roleArn": _ROLE, "networkConfiguration": _NET,
+            "lifecycleConfiguration": lifecycle}).encode())
+        assert status == 400 and headers["x-amzn-errortype"] == "ValidationException"
+        assert "lifecycleConfiguration" in json.loads(body)["message"]
+        status, headers, _ = agentcore._create_agent_runtime(json.dumps({
+            "agentRuntimeName": "lifecycle_invalid", "agentRuntimeArtifact": _ARTIFACT, "roleArn": _ROLE,
+            "networkConfiguration": _NET, "lifecycleConfiguration": lifecycle}).encode())
+        assert status == 400 and headers["x-amzn-errortype"] == "ValidationException"
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+
+
+def test_lifecycle_limits_of_a_capacity_provider_runtime_may_reach_fourteen_days():
+    status, _, body = agentcore._create_agent_runtime(json.dumps({
+        "agentRuntimeName": "lifecycle_instances", "agentRuntimeArtifact": _ARTIFACT, "roleArn": _ROLE,
+        "networkConfiguration": _NET, "capacityProviderConfiguration": {"capacityProviderArn": "arn:x"},
+        "lifecycleConfiguration": {"idleRuntimeSessionTimeout": 60, "maxLifetime": 1209600}}).encode())
+    try:
+        assert status == 200, body
+    finally:
+        agentcore._delete_agent_runtime(json.loads(body)["agentRuntimeId"])
+
+
+def test_a_malformed_stored_lifecycle_cannot_break_session_reaping(monkeypatch):
+    server, thread, _ = _worker()
+    started, removed = _fake_docker(monkeypatch, server.server_port)
+    now = [1000.0]
+    monkeypatch.setattr(agentcore, "_session_clock", lambda: now[0])
+    runtime = _runtime("lifecycle_corrupt")
+    record = agentcore._runtimes[runtime["agentRuntimeId"]]
+    record["lifecycleConfiguration"] = {"idleRuntimeSessionTimeout": "soon", "maxLifetime": None}
+    try:
+        # Records written before validation existed fall back to the AWS defaults.
+        agentcore._runtime_container(record, _SESSION_A)
+        agentcore._runtime_container(record, _SESSION_B)
+        container_a = next(c for k, c in agentcore._containers.items() if k[4] == _SESSION_A)
+        assert (container_a._ministack_idle_timeout, container_a._ministack_max_lifetime) == (900, 28800)
+        # One entry that cannot be evaluated must not stop the others from being reaped.
+        container_a._ministack_last_used = None
+        now[0] += 901
+        agentcore._runtime_container(record, "session-c-" + "0" * 30)
+        assert [k[4] for k in agentcore._containers] == [_SESSION_A, "session-c-" + "0" * 30]
+        assert removed == [True]
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_cfn_runtime_with_invalid_lifecycle_fails_the_resource():
+    from ministack.services.cloudformation import provisioners
+    props = _runtime_resource(name="cfn_lifecycle", LifecycleConfiguration={"MaxLifetime": 10})["Properties"]
+    with pytest.raises(ValueError, match="lifecycleConfiguration.maxLifetime"):
+        provisioners._agentcore_runtime_create("Rt", props, "stack")
