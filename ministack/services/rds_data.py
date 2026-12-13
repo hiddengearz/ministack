@@ -74,6 +74,8 @@ def _is_connection_error(exc):
             "Can't connect",
             "Connection refused",
             "Connection reset",
+            "No route to host",
+            "Network is unreachable",
             "timed out",
             "Name or service not known",
             "Temporary failure in name resolution",
@@ -395,11 +397,17 @@ def _is_statement_timeout_error(exc):
     )
 
 
-def _sql_execution_error(exc):
+def _sql_execution_error(exc, cluster=None):
     if _is_statement_timeout_error(exc):
         return _error("StatementTimeoutException", f"Statement timed out: {exc}", 400)
     if _is_connection_error(exc):
         logger.warning("DB connection failed for real endpoint: %s", exc)
+        if cluster:
+            # The cluster's container may be gone, stopped, or off the network;
+            # AWS would have replaced the compute behind the same endpoint.
+            from ministack.services import rds
+
+            rds._recover_cluster_compute(cluster)
         return _transient_database_error(f"Database endpoint is not available: {exc}")
     return _error("BadRequestException", f"Database error: {exc}")
 
@@ -810,7 +818,7 @@ def _execute_statement(data):
     except Exception as e:
         if own_conn and conn:
             conn.close()
-        return _sql_execution_error(e)
+        return _sql_execution_error(e, cluster)
 
 
 def _begin_transaction(data):
@@ -844,7 +852,7 @@ def _begin_transaction(data):
     except ImportError as e:
         return _error("BadRequestException", str(e))
     except Exception as e:
-        return _sql_execution_error(e)
+        return _sql_execution_error(e, cluster)
 
     txn_id = str(uuid.uuid4())
     with _lock:
@@ -1006,7 +1014,7 @@ def _batch_execute_statement(data):
     except Exception as e:
         if own_conn and conn:
             conn.close()
-        return _sql_execution_error(e)
+        return _sql_execution_error(e, cluster)
 
 
 def reset():

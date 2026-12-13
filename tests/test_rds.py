@@ -17859,6 +17859,234 @@ def test_rds_global_alias_replication_error_does_not_fail_the_writer_change(monk
     assert clusters["b"]["_shared_internal_address"] == "10.0.0.52"
 
 
+_RECOVERY_ACCOUNT = "000000000000"
+_RECOVERY_NAME = "app.cluster-abc123.us-east-1.rds.amazonaws.com"
+_RECOVERY_RO_NAME = "app.cluster-ro-abc123.us-east-1.rds.amazonaws.com"
+
+
+def _compute_recovery_world(monkeypatch, *, state="running", on_network=True, cluster_status="available"):
+    """An available Aurora PostgreSQL cluster whose one container is in ``state``
+    ("running", "exited", or "removed"), behind a fake Docker that hands out the
+    next address whenever a container joins the network. ``calls`` records what
+    happened to Docker."""
+    import docker as docker_sdk
+
+    from ministack.services import rds as m
+
+    calls = []
+    containers = {}
+    next_ip = [60]
+
+    def join(container, aliases):
+        next_ip[0] += 1
+        container.attrs["NetworkSettings"]["Networks"]["net"] = {
+            "Aliases": list(aliases), "IPAddress": f"10.0.0.{next_ip[0]}"}
+
+    class FakeContainer:
+        def __init__(self, cid, status, networks):
+            self.id = cid
+            self.status = status
+            self.attrs = {"NetworkSettings": {"Networks": networks}}
+
+        def reload(self):
+            pass
+
+        def start(self):
+            calls.append(("start", self.id))
+            self.status = "running"
+            if "net" in self.attrs["NetworkSettings"]["Networks"]:
+                join(self, self.attrs["NetworkSettings"]["Networks"]["net"]["Aliases"])
+
+        def remove(self, **_kwargs):
+            calls.append(("remove", self.id))
+            containers.pop(self.id, None)
+
+    class Network:
+        def connect(self, container, aliases):
+            calls.append(("connect", container.id, list(aliases)))
+            join(container, aliases)
+
+    class Containers:
+        def get(self, cid):
+            if cid not in containers:
+                raise docker_sdk.errors.NotFound(f"No such container: {cid}")
+            return containers[cid]
+
+    class Volumes:
+        def get(self, name):
+            calls.append(("volume", name))
+
+    class Docker:
+        containers = Containers()
+        volumes = Volumes()
+
+        class networks:
+            get = staticmethod(lambda _name: Network())
+
+    if state != "removed":
+        networks = ({"net": {"Aliases": [_RECOVERY_NAME, _RECOVERY_RO_NAME], "IPAddress": "10.0.0.9"}}
+                    if on_network else {})
+        containers["old"] = FakeContainer("old", state, networks)
+
+    def run(_client, _engine, kwargs, tls_names=()):
+        calls.append(("run", kwargs["name"], kwargs["volumes"],
+                      kwargs["networking_config"]["net"]["Aliases"]))
+        container = FakeContainer("new", "running", {})
+        join(container, kwargs["networking_config"]["net"]["Aliases"])
+        containers["new"] = container
+        return container
+
+    probes = []
+
+    def ready(host, port, engine, user, password, db_name, is_alive):
+        probes.append((host, port, user, password, db_name))
+        return True
+
+    monkeypatch.setattr(m, "_get_docker", lambda: Docker)
+    monkeypatch.setattr(m, "_get_ministack_network", lambda _client: "net")
+    monkeypatch.setattr(m, "_run_rds_container", run)
+    monkeypatch.setattr(m, "_is_host_port_free", lambda _port: True)
+    monkeypatch.setattr(m, "_wait_for_database_ready", ready)
+    monkeypatch.setattr(m, "_ensure_pg_iam_auth", lambda *_args: calls.append(("iam",)))
+
+    arn = f"arn:aws:rds:us-east-1:{_RECOVERY_ACCOUNT}:cluster:app"
+    cluster = {
+        "DBClusterIdentifier": "app", "DBClusterArn": arn, "Engine": "aurora-postgresql",
+        "EngineVersion": "16.4", "Status": cluster_status, "Port": 5432,
+        "Endpoint": _RECOVERY_NAME, "ReaderEndpoint": _RECOVERY_RO_NAME,
+        "MasterUsername": "admin", "_MasterUserPassword": "password123", "DatabaseName": "appdb",
+        "DBClusterMembers": [{"DBInstanceIdentifier": "app-writer", "IsClusterWriter": True}],
+        "_shared_container_id": "old", "_shared_container_ready": cluster_status == "available",
+        "_shared_container_epoch": 1, "_shared_host_port": 15432,
+        "_shared_endpoint": {"Address": _RECOVERY_NAME, "Port": 5432, "HostedZoneId": "Z2R2ITUGPM61AM"},
+        "_shared_internal_address": "10.0.0.9", "_shared_internal_port": 5432,
+        "_shared_reader_alias": _RECOVERY_RO_NAME,
+        "_shared_volume_name": "ministack-rds-app-data", "_shared_storage_initialized": True,
+    }
+    instance = {
+        "DBInstanceIdentifier": "app-writer", "DBClusterIdentifier": "app",
+        "DBInstanceArn": f"arn:aws:rds:us-east-1:{_RECOVERY_ACCOUNT}:db:app-writer",
+        "DBInstanceStatus": "available" if cluster_status == "available" else "stopped",
+        "Engine": "aurora-postgresql", "MasterUsername": "admin", "_MasterUserPassword": "password123",
+        "Endpoint": {"Address": _RECOVERY_NAME, "Port": 5432, "HostedZoneId": "Z2R2ITUGPM61AM"},
+        "_docker_container_id": "old", "_internal_address": "10.0.0.9", "_internal_port": 5432,
+        "_shared_cluster_id": "app",
+    }
+    m.reset()
+    m._clusters.set_scoped(_RECOVERY_ACCOUNT, "us-east-1", "app", cluster)
+    m._instances.set_scoped(_RECOVERY_ACCOUNT, "us-east-1", "app-writer", instance)
+    return m, cluster, instance, calls, probes
+
+
+
+@pytest.fixture
+def _recovery_scope():
+    from ministack.services import rds as m
+
+    with _imm_request_scope(_RECOVERY_ACCOUNT, "us-east-1"):
+        yield
+    m.reset()
+
+
+def test_rds_cluster_compute_recovery_recreates_a_removed_container(monkeypatch, _recovery_scope):
+    """Aurora replaces lost compute and the cluster endpoint keeps working. A
+    container removed from under an available cluster is recreated on the
+    cluster's own volume, with the endpoint names as aliases, and the Data API's
+    address follows it; the endpoint the cluster hands out does not change."""
+    m, cluster, instance, calls, probes = _compute_recovery_world(monkeypatch, state="removed")
+
+    assert m._restore_cluster_compute(cluster) is True
+
+    run = next(c for c in calls if c[0] == "run")
+    assert run[1].endswith("-cluster-app")
+    assert "ministack-rds-app-data" in run[2]
+    assert run[3] == [_RECOVERY_NAME, _RECOVERY_RO_NAME]
+    assert probes == [("10.0.0.61", 5432, "admin", "password123", "appdb")]
+    assert ("iam",) in calls
+    assert cluster["_shared_container_id"] == "new"
+    assert cluster["_shared_container_ready"] is True
+    assert cluster["_shared_internal_address"] == "10.0.0.61"
+    assert instance["_internal_address"] == "10.0.0.61"
+    assert instance["_docker_container_id"] == "new"
+    assert instance["Endpoint"]["Address"] == _RECOVERY_NAME
+    assert cluster["Endpoint"] == _RECOVERY_NAME
+    assert instance["DBInstanceStatus"] == "available"
+
+
+def test_rds_cluster_compute_recovery_starts_a_stopped_container(monkeypatch, _recovery_scope):
+    """An exited container is started again, not replaced."""
+    m, cluster, instance, calls, probes = _compute_recovery_world(monkeypatch, state="exited")
+
+    assert m._restore_cluster_compute(cluster) is True
+
+    assert ("start", "old") in calls
+    assert not any(c[0] == "run" for c in calls)
+    assert probes == [("10.0.0.61", 5432, "admin", "password123", "appdb")]
+    assert cluster["_shared_container_ready"] is True
+    assert instance["_internal_address"] == "10.0.0.61"
+    assert instance["Endpoint"]["Address"] == _RECOVERY_NAME
+
+
+def test_rds_cluster_compute_recovery_rejoins_a_detached_container(monkeypatch, _recovery_scope):
+    """A running container taken off MiniStack's network rejoins it with the
+    endpoint names as aliases; the database kept running, so nothing restarts."""
+    m, cluster, instance, calls, _probes = _compute_recovery_world(monkeypatch, on_network=False)
+
+    assert m._restore_cluster_compute(cluster) is True
+
+    assert calls == [("connect", "old", [_RECOVERY_NAME, _RECOVERY_RO_NAME])]
+    assert cluster["_shared_internal_address"] == "10.0.0.61"
+    assert instance["_internal_address"] == "10.0.0.61"
+    assert cluster["_shared_container_ready"] is True
+
+
+def test_rds_cluster_compute_recovery_leaves_healthy_compute_alone(monkeypatch, _recovery_scope):
+    m, cluster, instance, calls, probes = _compute_recovery_world(monkeypatch)
+
+    assert m._restore_cluster_compute(cluster) is True
+
+    assert calls == [] and probes == []
+    assert instance["_internal_address"] == "10.0.0.9"
+
+
+def test_rds_cluster_compute_recovery_leaves_a_stopped_cluster_stopped(monkeypatch, _recovery_scope):
+    """StopDBCluster's exited container is the cluster's state, not a fault."""
+    m, cluster, instance, calls, _probes = _compute_recovery_world(
+        monkeypatch, state="exited", cluster_status="stopped")
+
+    assert m._restore_cluster_compute(cluster) is False
+
+    assert calls == []
+    assert instance["DBInstanceStatus"] == "stopped"
+
+
+def test_rds_cluster_compute_recovery_runs_once_at_a_time(monkeypatch, _recovery_scope):
+    """Concurrent callers that all saw the failure start one recovery, in the
+    cluster's own account and Region."""
+    from ministack.core.responses import get_account_id, get_region
+
+    m, cluster, *_ = _compute_recovery_world(monkeypatch)
+    started, release, seen = threading.Event(), threading.Event(), []
+
+    def restore(target):
+        seen.append((target is cluster, get_account_id(), get_region()))
+        started.set()
+        release.wait(5)
+        return True
+
+    monkeypatch.setattr(m, "_restore_cluster_compute", restore)
+    with _imm_request_scope("111111111111", "eu-west-1"):
+        m._recover_cluster_compute(cluster)
+        assert started.wait(5)
+        m._recover_cluster_compute(cluster)
+    release.set()
+    deadline = time.time() + 5
+    while cluster["DBClusterArn"] in m._compute_recoveries and time.time() < deadline:
+        time.sleep(0.01)
+    assert seen == [(True, _RECOVERY_ACCOUNT, "us-east-1")]
+    assert cluster["DBClusterArn"] not in m._compute_recoveries
+
+
 def _global_switch_spy(monkeypatch):
     """Stub the switch internals; return (m, live global cluster, synced list)."""
     from ministack.services import rds as m
