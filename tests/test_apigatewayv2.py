@@ -3720,6 +3720,26 @@ def test_apigwv2_custom_id_duplicate_rejected_across_regions():
         set_request_region(original_region)
 
 
+def test_apigwv2_custom_id_api_answers_on_its_api_endpoint_host(apigw):
+    """An HTTP API whose id was set with ms-custom-id is reached at the host of its own ApiEndpoint: an unmatched
+    route gets the API's compact 404, not a control-plane error."""
+    import urllib.error as _urlerr
+
+    api_id = f"v2-host-{_uuid_mod.uuid4().hex[:8]}"
+    endpoint = apigw.create_api(Name=api_id, ProtocolType="HTTP", Tags={"ms-custom-id": api_id})["ApiEndpoint"]
+    try:
+        apigw.create_stage(ApiId=api_id, StageName="$default")
+        host = urlparse(endpoint).netloc
+        assert host.startswith(f"{api_id}.execute-api.")
+        req = urllib.request.Request(f"http://localhost:{_EXECUTE_PORT}/nonexistent", method="GET", headers={"Host": host})
+        with pytest.raises(_urlerr.HTTPError) as exc_info:
+            urllib.request.urlopen(req, timeout=30)
+        assert exc_info.value.code == 404
+        assert exc_info.value.read() == b'{"message":"Not Found"}'
+    finally:
+        apigw.delete_api(ApiId=api_id)
+
+
 def test_apigwv2_custom_id_absent_uses_random(apigw):
     """CreateApi without the tag continues to produce a random apiId."""
     resp = apigw.create_api(Name="random-id", ProtocolType="HTTP")
