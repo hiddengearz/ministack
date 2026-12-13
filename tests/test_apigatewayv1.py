@@ -2594,6 +2594,51 @@ def test_apigwv1_http_proxy_substitutes_path_params_and_forwards_query(monkeypat
         apigw_v1_mod._delete_rest_api(api_id)
 
 
+def test_apigwv1_http_proxy_maps_integration_request_headers(monkeypatch):
+    """HTTP_PROXY sends the integration's header mappings: a static 'value', a method request header, a query
+    string value. A mapped header replaces one of the same name the client sent, so a client cannot set it."""
+    import asyncio
+
+    from ministack.services import apigateway as apigw_mod
+    from ministack.services import apigateway_v1 as apigw_v1_mod
+
+    captured = {}
+
+    def _capture(req, _timeout_seconds):
+        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+        return 200, {"Content-Type": "application/json"}, b'{"ok": true}'
+
+    monkeypatch.setattr(apigw_mod, "_urlopen_sync", _capture)
+    status, _headers, body = apigw_v1_mod._create_rest_api({"name": "qa-v1-httpproxy-headers"})
+    api_id = json.loads(body)["id"]
+    try:
+        root = next(r for r in json.loads(apigw_v1_mod._get_resources(api_id, {})[2])["item"] if r["path"] == "/")
+        apigw_v1_mod._put_method(api_id, root["id"], "POST", {"authorizationType": "NONE"})
+        status, _headers, _body = apigw_v1_mod._put_integration(api_id, root["id"], "POST", {
+            "type": "HTTP_PROXY", "httpMethod": "POST", "uri": "http://upstream.test/v1",
+            "requestParameters": {
+                "integration.request.header.x-origin-verify": "'the-shared-secret'",
+                "integration.request.header.x-caller": "method.request.header.x-who",
+                "integration.request.header.x-mode": "method.request.querystring.mode",
+            },
+        })
+        assert status == 201
+        apigw_v1_mod._create_deployment(api_id, {"stageName": "test"})
+
+        status, _headers, _body = asyncio.run(apigw_v1_mod.handle_execute(
+            api_id, "test", "POST", "/",
+            {"host": "test", "x-who": "alice", "x-origin-verify": "forged", "content-type": "application/json"},
+            b"{}", {"mode": ["fast"]}))
+
+        assert status == 200
+        assert captured["headers"]["x-origin-verify"] == "the-shared-secret"
+        assert captured["headers"]["x-caller"] == "alice"
+        assert captured["headers"]["x-mode"] == "fast"
+        assert captured["headers"]["x-who"] == "alice"
+    finally:
+        apigw_v1_mod._delete_rest_api(api_id)
+
+
 def test_apigwv1_http_proxy_timeout_is_configurable(monkeypatch):
     """`_timeout_from_env` honours the env var and falls back on bad input.
     Tested directly instead of via importlib.reload so the suite-wide
@@ -6866,3 +6911,76 @@ def test_apigwv1_execute_sns_backend_error_maps_through_responses(apigw_v1, sns)
         assert "<Code>NotFound</Code>" in text
     finally:
         apigw_v1.delete_rest_api(restApiId=api_id)
+
+
+# ---------------------------------------------------------------------------
+# HTTP_PROXY to an AWS-owned host: never dialed. A host this MiniStack serves
+# goes to its own gateway with the original Host header; any other is refused.
+# _urlopen_sync is replaced, so no test here opens a socket.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("uri", [
+    "https://unknown.us-east-1.amazonaws.com/x",
+    "https://example.api.aws/x",
+    "https://abc.unknown.us-east-1.on.aws/x",
+])
+def test_apigwv1_http_proxy_refuses_aws_host_not_served_here(monkeypatch, uri):
+    from ministack.services import apigateway as apigw_mod
+
+    dialed = []
+    monkeypatch.setattr(apigw_mod, "_urlopen_sync", lambda req, *_a: dialed.append(req.full_url))
+    result = asyncio.run(apigateway_v1._invoke_http_proxy_v1({"uri": uri}, "/x", "GET", {}, b"", {}))
+    assert dialed == []
+    assert isinstance(result, apigateway_v1._GatewayError)
+    assert result.response_type == "API_CONFIGURATION_ERROR"
+
+
+def test_apigwv1_http_proxy_routes_execute_api_host_to_this_gateway(monkeypatch):
+    from conftest import GATEWAY_PORT
+
+    from ministack.services import apigateway as apigw_mod
+
+    captured = {}
+
+    def _capture(req, *_args):
+        captured["url"] = req.full_url
+        captured["host"] = req.get_header("Host")
+        return 200, {"Content-Type": "text/plain"}, b"from-b"
+
+    monkeypatch.setattr(apigw_mod, "_urlopen_sync", _capture)
+    monkeypatch.delenv("USE_SSL", raising=False)
+    status, _headers, body = asyncio.run(apigateway_v1._invoke_http_proxy_v1(
+        {"uri": "https://a1b2c3d4e5.execute-api.us-east-1.amazonaws.com/prod/hello?x=1"},
+        "/hello", "GET", {"Host": "caller.example"}, b"", {}))
+    assert (status, body) == (200, b"from-b")
+    assert captured["url"] == f"http://localhost:{GATEWAY_PORT}/prod/hello?x=1"
+    assert captured["host"] == "a1b2c3d4e5.execute-api.us-east-1.amazonaws.com"
+
+
+def test_apigwv1_http_proxy_to_this_gateway_keeps_tls_under_use_ssl(monkeypatch, tmp_path):
+    import ssl
+
+    from conftest import GATEWAY_PORT
+
+    from ministack.core.x509_utils import generate_ca
+    from ministack.services import apigateway as apigw_mod
+
+    ca_pem, _key = generate_ca(common_name="apigw-proxy-gateway-tls")
+    cert_path = tmp_path / "ca.pem"
+    cert_path.write_text(ca_pem)
+    captured = {}
+
+    def _capture(req, _timeout, context=None):
+        captured.update(url=req.full_url, context=context)
+        return 200, {}, b""
+
+    monkeypatch.setattr(apigw_mod, "_urlopen_sync", _capture)
+    monkeypatch.setattr("ministack.core.tls.use_ssl_enabled", lambda: True)
+    monkeypatch.setattr("ministack.core.tls.resolve_tls_material", lambda: (str(cert_path), "key"))
+    asyncio.run(apigateway_v1._invoke_http_proxy_v1(
+        {"uri": "https://a1b2c3d4e5.execute-api.us-east-1.amazonaws.com/prod"}, "/", "GET", {}, b"", {}))
+    assert captured["url"] == f"https://localhost:{GATEWAY_PORT}/prod"
+    subjects = [dict(rdn for pair in c["subject"] for rdn in pair) for c in captured["context"].get_ca_certs()]
+    assert any(s.get("commonName") == "apigw-proxy-gateway-tls" for s in subjects)
+    assert captured["context"].verify_mode == ssl.CERT_REQUIRED

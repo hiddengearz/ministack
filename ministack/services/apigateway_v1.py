@@ -121,6 +121,7 @@ from ministack.core.responses import (
 from ministack.services.apigateway import (
     _b64url_decode,
     _fetch_jwks,
+    _http_proxy_request,
     _resolve_jwks_url,
     _timeout_from_env,
     _urlopen_async,
@@ -3660,6 +3661,34 @@ async def _invoke_sns_v1(
         integration, backend_status, backend_text, accept, params_map, vtl_context)
 
 
+def _mapped_request_headers(req_params, headers, query_params, path_params):
+    """The client's headers with the integration's ``integration.request.header.*`` mappings applied: a static
+    ``'value'``, or a ``method.request.{header,querystring,path}.*`` value. A mapped header replaces one of the
+    same name the client sent."""
+    lowered = {k.lower(): v for k, v in (headers or {}).items()}
+    out = dict(headers or {})
+    for dest, src in (req_params or {}).items():
+        if not dest.startswith("integration.request.header.") or not isinstance(src, str):
+            continue
+        name = dest[len("integration.request.header."):]
+        if src.startswith("'") and src.endswith("'") and len(src) >= 2:
+            value = src[1:-1]
+        elif src.startswith("method.request.header."):
+            value = lowered.get(src[len("method.request.header."):].lower())
+        elif src.startswith("method.request.querystring."):
+            value = (query_params or {}).get(src[len("method.request.querystring."):])
+            value = value[0] if isinstance(value, list) and value else value
+        elif src.startswith("method.request.path."):
+            value = (path_params or {}).get(src[len("method.request.path."):])
+        else:
+            continue
+        for key in [k for k in out if k.lower() == name.lower()]:
+            del out[key]
+        if value is not None:
+            out[name] = value
+    return out
+
+
 async def _invoke_http_proxy_v1(integration, path, method, headers, body, query_params, path_params=None):
     """Forward a request to an HTTP backend."""
     uri = integration.get("uri", "")
@@ -3694,12 +3723,9 @@ async def _invoke_http_proxy_v1(integration, path, method, headers, body, query_
         if query_string:
             uri = uri + ("&" if "?" in uri else "?") + query_string
 
-    req = urllib.request.Request(uri, data=body or None, method=method)
-    for k, v in headers.items():
-        if k.lower() not in ("host", "content-length"):
-            req.add_header(k, v)
     try:
-        status, resp_headers_raw, resp_body = await _urlopen_async(req, _PROXY_TIMEOUT_SECONDS)
+        req, context = _http_proxy_request(uri, body, method, _mapped_request_headers(req_params, headers, query_params, path_params))
+        status, resp_headers_raw, resp_body = await _urlopen_async(req, _PROXY_TIMEOUT_SECONDS, context)
         resp_headers = {"Content-Type": resp_headers_raw.get("Content-Type", "application/json")}
         return status, resp_headers, resp_body
     except urllib.error.HTTPError as e:

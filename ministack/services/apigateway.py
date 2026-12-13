@@ -54,6 +54,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from ministack.core import aws_hosts
 from ministack.core.arn import ArnParseError, execute_api_arn, execute_api_route_arn, parse_arn
 from ministack.core.concurrency import run_reentrant
 from ministack.core.responses import (
@@ -108,16 +109,35 @@ def _timeout_from_env(env_name: str, default_seconds: float) -> float:
     return parsed if parsed > 0 else float(default_seconds)
 
 
-def _urlopen_sync(request_or_url, timeout_seconds: float):
-    with urllib.request.urlopen(request_or_url, timeout=timeout_seconds) as resp:
+def _urlopen_sync(request_or_url, timeout_seconds: float, context=None):
+    with urllib.request.urlopen(request_or_url, timeout=timeout_seconds, context=context) as resp:
         return resp.status, dict(resp.headers.items()), resp.read()
 
 
-async def _urlopen_async(request_or_url, timeout_seconds: float):
+async def _urlopen_async(request_or_url, timeout_seconds: float, context=None):
     """Run a blocking ``urllib`` call on the default thread executor so the
     ASGI event loop stays responsive while upstream / JWKS sockets are in
     flight. Used by the JWKS fetcher and the HTTP_PROXY integration."""
-    return await asyncio.to_thread(_urlopen_sync, request_or_url, timeout_seconds)
+    extra = (context,) if context is not None else ()
+    return await asyncio.to_thread(_urlopen_sync, request_or_url, timeout_seconds, *extra)
+
+
+def _http_proxy_request(url: str, body: bytes, method: str, headers: dict):
+    """``(request, TLS context)`` for an HTTP proxy integration's backend URL.
+
+    An AWS-owned host is never dialed: one this MiniStack answers (another
+    API's invoke URL, a Function URL) goes to its own gateway, routed there by
+    the Host header; any other raises ``aws_hosts.AwsHostRefused``.
+    """
+    target, host = aws_hosts.gateway_request_target(url)
+    req = urllib.request.Request(target, data=body or None, method=method)
+    for k, v in headers.items():
+        if k.lower() not in ("host", "content-length"):
+            req.add_header(k, v)
+    if host is None:
+        return req, None
+    req.add_header("Host", host)
+    return req, aws_hosts.gateway_ssl_context() if target.startswith("https:") else None
 
 
 _PROXY_TIMEOUT_SECONDS = _timeout_from_env("MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS", 30.0)
@@ -1802,12 +1822,9 @@ async def _invoke_http_proxy(integration, path, method, headers, body, query_par
         if qs:
             url = f"{url}?{qs}"
 
-    req = urllib.request.Request(url, data=body or None, method=method)
-    for k, v in headers.items():
-        if k.lower() not in ("host", "content-length"):
-            req.add_header(k, v)
     try:
-        status, resp_headers_raw, resp_body = await _urlopen_async(req, _PROXY_TIMEOUT_SECONDS)
+        req, context = _http_proxy_request(url, body, method, headers)
+        status, resp_headers_raw, resp_body = await _urlopen_async(req, _PROXY_TIMEOUT_SECONDS, context)
         resp_headers = {"Content-Type": resp_headers_raw.get("Content-Type", "application/json")}
         return status, resp_headers, resp_body
     except urllib.error.HTTPError as e:

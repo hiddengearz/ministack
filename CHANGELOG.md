@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **API Gateway — HTTP proxy integrations to AWS hostnames** — an `HTTP_PROXY` (or `HTTP`) integration whose URI named an AWS host was dialed as given, so a REST or HTTP API that proxied to another API's invoke URL (`https://<api-id>.execute-api.<region>.amazonaws.com/<stage>`) or to a Function URL (`https://<url-id>.lambda-url.<region>.on.aws`) sent the request to real AWS. A host this MiniStack answers is now served by its own gateway with the original `Host` header, over HTTPS under `USE_SSL`; any other AWS-owned host (`*.amazonaws.com`, `*.on.aws`, `*.api.aws`, `*.cloudfront.net`) is refused before a socket opens and the API answers as for an unreachable backend, the rule CloudFront origins already follow.
+
 ## [1.6.1] — 2026-12-10
 
 ### Added
