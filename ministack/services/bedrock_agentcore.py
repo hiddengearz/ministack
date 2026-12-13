@@ -2168,8 +2168,9 @@ def _runtime_container(runtime, session_id=None):
                     self_container = client.containers.get(os.environ.get("HOSTNAME", ""))
                     self_container.reload()
                     networks = self_container.attrs["NetworkSettings"]["Networks"]
-                    network = next(iter(networks), None)
-                    address = networks[network].get("IPAddress") if network else None
+                    # DOCKER_NETWORK names MiniStack's own network, as for Lambda containers; else its first one.
+                    network = os.environ.get("DOCKER_NETWORK") or next(iter(networks), None)
+                    address = (networks.get(network) or {}).get("IPAddress") if network else None
                 except Exception:
                     pass  # MiniStack is running directly on the host.
                 if network:

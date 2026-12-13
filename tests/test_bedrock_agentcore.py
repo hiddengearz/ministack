@@ -762,7 +762,7 @@ def _invoke(arn, headers=None, body=b"{}"):
     ))
 
 
-def _fake_docker(monkeypatch, port, *, fail=False, network=None,
+def _fake_docker(monkeypatch, port, *, fail=False, network=None, networks=None,
                  fail_on_start=False, fail_after_create=False, missing_image=False):
     started = []
     removed = []
@@ -781,7 +781,7 @@ def _fake_docker(monkeypatch, port, *, fail=False, network=None,
 
         attrs = {"NetworkSettings": {
             "Ports": {"8080/tcp": [{"HostPort": str(port)}]},
-            "Networks": {network: {"IPAddress": "127.0.0.1"}} if network else {},
+            "Networks": networks or ({network: {"IPAddress": "127.0.0.1"}} if network else {}),
         }}
 
         def reload(self):
@@ -1013,6 +1013,31 @@ def test_container_joins_ministack_network(monkeypatch):
         assert url == "http://127.0.0.1:8080/invocations"
         assert started[0][1]["network"] == "ministack-net"
         assert "ports" not in started[0][1]
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+
+
+def test_container_joins_docker_network_when_ministack_has_several(monkeypatch):
+    """With DOCKER_NETWORK set, a session container joins that network, as Lambda and code interpreter containers
+    do, not whichever of MiniStack's networks Docker lists first (another session's network, which MiniStack leaves
+    when that session ends)."""
+    started, _ = _fake_docker(monkeypatch, 8080, network="home", networks={
+        "another-session": {"IPAddress": "10.9.0.2"}, "home": {"IPAddress": "127.0.0.1"}})
+
+    class Healthy:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+    monkeypatch.setattr(agentcore, "_local_open", lambda *_args, **_kwargs: Healthy())
+    monkeypatch.setenv("DOCKER_NETWORK", "home")
+    runtime = _runtime("docker_network_test")
+    try:
+        url = agentcore._container_invocations_url(agentcore._runtimes[runtime["agentRuntimeId"]])
+        assert started[0][1]["network"] == "home"
+        assert url == "http://127.0.0.1:8080/invocations"
     finally:
         agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
 
