@@ -6,6 +6,8 @@ REST-style JSON API (POST /Execute, /BeginTransaction, etc.)
 Routes SQL to real database containers managed by the RDS service emulator.
 """
 
+import asyncio
+import contextvars
 import json
 import logging
 import re
@@ -13,6 +15,7 @@ import threading
 import uuid
 
 from ministack.core.arn import ArnParseError, parse_arn
+from ministack.core.concurrency import run_offloop
 from ministack.core.responses import (
     AccountRegionScopedDict,
     error_response_json,
@@ -26,6 +29,17 @@ logger = logging.getLogger("rds-data")
 # Active transactions: txn_id -> {conn, engine, resourceArn, database}
 _transactions: dict = {}
 _lock = threading.Lock()
+
+# AWS cancels a Data API call that has not finished within 45 seconds and
+# returns StatementTimeoutException; ExecuteStatement's continueAfterTimeout
+# leaves the statement running. Calls run off the event loop, so a statement
+# waiting on a lock holds one worker thread, not the whole gateway.
+# https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/data-api-timeouts.html
+STATEMENT_TIMEOUT_SECONDS = 45
+
+# The running call's database connection id and how to cancel its statement,
+# set by _track from the worker thread and read by handle_request on timeout.
+_current_call = contextvars.ContextVar("rds_data_current_call", default=None)
 
 # In-memory tracking for stub mode: remember databases/users created via SQL.
 # Keyed by cluster identifier.
@@ -637,7 +651,56 @@ async def handle_request(method, path, headers, body, query_params):
     handler = handlers.get(path)
     if not handler:
         return _error("BadRequestException", f"Unknown RDS Data API path: {path}")
-    return handler(data)
+
+    call = {}
+    token = _current_call.set(call)
+    try:
+        # The task copies the context now, so the worker thread sees `call`.
+        work = asyncio.ensure_future(run_offloop(handler, data))
+    finally:
+        _current_call.reset(token)
+    done, _pending = await asyncio.wait({work}, timeout=STATEMENT_TIMEOUT_SECONDS)
+    if work in done:
+        return work.result()
+    if not (handler is _execute_statement and data.get("continueAfterTimeout")):
+        cancel = call.get("cancel")
+        if cancel:
+            try:
+                await run_offloop(cancel)
+            except Exception as exc:
+                logger.warning("Cancelling a timed-out Data API statement failed: %s", exc)
+    extra = {}
+    if call.get("connection_id") is not None:
+        extra["dbConnectionId"] = call["connection_id"]
+    return error_response_json(
+        "StatementTimeoutException",
+        f"The SQL statement did not finish within {STATEMENT_TIMEOUT_SECONDS} seconds.",
+        400,
+        extra or None,
+    )
+
+
+def _track(conn, engine, reconnect):
+    """Record the running call's connection id and a way to cancel its statement."""
+    call = _current_call.get()
+    if call is None:
+        return
+    if engine in ("postgres", "aurora-postgresql"):
+        call["connection_id"] = conn.get_backend_pid()
+        call["cancel"] = conn.cancel
+    else:
+        connection_id = conn.thread_id()
+        call["connection_id"] = connection_id
+
+        def _kill_query():
+            killer = reconnect()
+            try:
+                cursor = killer.cursor()
+                cursor.execute(f"KILL QUERY {int(connection_id)}")
+            finally:
+                killer.close()
+
+        call["cancel"] = _kill_query
 
 
 def _execute_statement(data):
@@ -695,6 +758,7 @@ def _execute_statement(data):
                                 username=secret_user)
                 own_conn = True
 
+        _track(conn, engine, lambda: _connect(instance, engine, database, password, username=secret_user))
         cursor = conn.cursor()
         cursor.execute(exec_sql, params or None)
 
@@ -912,6 +976,7 @@ def _batch_execute_statement(data):
                                 username=secret_user)
                 own_conn = True
 
+        _track(conn, engine, lambda: _connect(instance, engine, database, password, username=secret_user))
         cursor = conn.cursor()
         update_results = []
 
