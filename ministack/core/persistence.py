@@ -7,6 +7,9 @@ and reloaded on startup.
 """
 
 import ast
+import base64
+import binascii
+import hashlib
 import json
 import logging
 import os
@@ -83,6 +86,127 @@ SERVICE_STATE_FORMAT_VERSIONS = {
 
 def _state_format_version(service: str) -> int:
     return SERVICE_STATE_FORMAT_VERSIONS.get(service, STATE_FORMAT_VERSION)
+
+
+# Services whose state files from older releases may hold large ``__bytes__`` payloads inline (ECR kept every
+# image layer in ecr.json as base64). load_state streams each payload over _SPILL_MIN_CHARS out to
+# blob_dir(service)/<sha256 hex> before parsing, leaving {BLOB_REF_KEY: <hex>, "size": <bytes>} in its place,
+# so a file too large to parse whole still loads. The service's load_persisted_state reads those markers.
+SPILL_INLINE_BYTES = frozenset({"ecr"})
+BLOB_REF_KEY = "__ministack_blob__"
+_INLINE_BYTES = '{"__bytes__": "'
+_SPILL_MIN_CHARS = 64 * 1024
+_SPILL_CHUNK = 1 << 20
+
+
+def blob_dir(service: str) -> str:
+    """Directory of a service's content-addressed blob files, named by sha256 hex."""
+    return os.path.join(STATE_DIR, f"{service}-blobs")
+
+
+class _BlobSpill:
+    """Decodes a base64 payload chunk by chunk into a blob file named by its sha256."""
+
+    def __init__(self, directory):
+        os.makedirs(directory, exist_ok=True)
+        self.directory = directory
+        self.tmp = os.path.join(directory, f".spill-{os.getpid()}-{id(self)}.tmp")
+        self.file = open(self.tmp, "wb")
+        self.hasher = hashlib.sha256()
+        self.size = 0
+        self.carry = ""
+
+    def write(self, text):
+        text = self.carry + text
+        usable = len(text) // 4 * 4
+        self.carry = text[usable:]
+        data = base64.b64decode(text[:usable], validate=True)
+        self.hasher.update(data)
+        self.file.write(data)
+        self.size += len(data)
+
+    def finish(self):
+        if self.carry:
+            raise ValueError("truncated base64 payload")
+        self.file.close()
+        name = self.hasher.hexdigest()
+        os.replace(self.tmp, os.path.join(self.directory, name))
+        return name, self.size
+
+    def discard(self):
+        self.file.close()
+        try:
+            os.remove(self.tmp)
+        except OSError:
+            pass
+
+
+def _spill_inline_bytes(service: str, path: str) -> None:
+    """Stream large inline ``__bytes__`` payloads of *path* out to blob files and rewrite it with markers.
+
+    Memory stays bounded by _SPILL_CHUNK and _SPILL_MIN_CHARS whatever the file's size. The file is left as it
+    was when nothing is large enough to spill, or when it cannot be rewritten."""
+    if os.path.getsize(path) <= _SPILL_MIN_CHARS:
+        return
+    tmp = path + ".spill.tmp"
+    spill = None
+    spilled = 0
+    try:
+        with open(path, encoding="utf-8") as src, open(tmp, "w", encoding="utf-8") as out:
+            text = ""
+            while True:
+                at = text.find(_INLINE_BYTES)
+                if at < 0:
+                    chunk = src.read(_SPILL_CHUNK)
+                    keep = max(0, len(text) - (len(_INLINE_BYTES) - 1))
+                    out.write(text[:keep])
+                    text = text[keep:] + chunk
+                    if not chunk:
+                        out.write(text)
+                        break
+                    continue
+                out.write(text[:at])
+                text = text[at + len(_INLINE_BYTES):]
+                head, head_chars = [], 0
+                while True:
+                    end = text.find('"')
+                    part = text if end < 0 else text[:end]
+                    if spill is None:
+                        head.append(part)
+                        head_chars += len(part)
+                        if head_chars > _SPILL_MIN_CHARS:
+                            spill = _BlobSpill(blob_dir(service))
+                            spill.write("".join(head))
+                    else:
+                        spill.write(part)
+                    if end >= 0:
+                        text = text[end + 1:]
+                        break
+                    text = src.read(_SPILL_CHUNK)
+                    if not text:
+                        raise ValueError("unterminated base64 payload")
+                if spill is None:
+                    out.write(_INLINE_BYTES + "".join(head) + '"')
+                    continue
+                name, size = spill.finish()
+                spill = None
+                spilled += 1
+                # The payload's closing brace follows in the source text.
+                out.write(f'{{"{BLOB_REF_KEY}": "{name}", "size": {size}')
+            out.flush()
+            os.fsync(out.fileno())
+        if spilled:
+            os.replace(tmp, path)
+            logger.warning("Persistence: moved %d inline payloads of %s to %s", spilled, path, blob_dir(service))
+    except (OSError, ValueError, binascii.Error) as e:
+        logger.error("Persistence: could not move the inline payloads of %s out: %s", path, e)
+        if spill is not None:
+            spill.discard()
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
 def _json_default(obj):
@@ -179,6 +303,8 @@ def load_state(service: str) -> dict | None:
     path = os.path.join(STATE_DIR, f"{service}.json")
     if not os.path.exists(path):
         return None
+    if service in SPILL_INLINE_BYTES:
+        _spill_inline_bytes(service, path)
     try:
         with open(path) as f:
             data = json.load(f, object_hook=_json_object_hook)

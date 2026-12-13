@@ -12,6 +12,7 @@ These tests protect persistence round trips and the registry contract.
 """
 import ast
 import importlib
+import json
 from pathlib import Path
 
 import pytest
@@ -1339,6 +1340,150 @@ def test_ecr_legacy_state_uses_parent_repository_region(
         mod.reset()
         set_request_account_id(original_account)
         set_request_region(original_region)
+
+
+def _ecr_registry(method, path, body=b"", query=None):
+    """One registry V2 request in process; a streamed body comes back as bytes."""
+    import asyncio
+
+    from ministack.core.responses import StreamingResponse
+    from ministack.services import ecr
+
+    status, headers, out = asyncio.run(ecr.handle_registry_request(method, path, {}, body, query or {}))
+    if isinstance(out, StreamingResponse):
+        frames = []
+
+        async def send(message):
+            frames.append(message)
+
+        asyncio.run(out.runner(send, None))
+        assert frames[-1]["more_body"] is False
+        out = b"".join(frame.get("body", b"") for frame in frames)
+    return status, headers, out
+
+
+def _ecr_push(repo, layer, tag="v1"):
+    """Push a one-layer image through the registry API; returns (layer digest, config digest)."""
+    import hashlib
+    import json
+
+    def digest(data):
+        return "sha256:" + hashlib.sha256(data).hexdigest()
+
+    config = json.dumps({"architecture": "amd64", "os": "linux", "rootfs": {"type": "layers"}}).encode()
+    for data in (layer, config):
+        status, _, _ = _ecr_registry("POST", f"/v2/{repo}/blobs/uploads/", data, {"digest": [digest(data)]})
+        assert status == 201
+    manifest = json.dumps({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+        "config": {"mediaType": "application/vnd.docker.container.image.v1+json",
+                   "size": len(config), "digest": digest(config)},
+        "layers": [{"mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip",
+                    "size": len(layer), "digest": digest(layer)}],
+    }).encode()
+    status, _, _ = _ecr_registry("PUT", f"/v2/{repo}/manifests/{tag}", manifest)
+    assert status == 201
+    return digest(layer), digest(config)
+
+
+@pytest.mark.parametrize("persist_at_push", [True, False], ids=["persisting", "not-persisting"])
+def test_ecr_layer_blobs_persist_on_disk_not_in_the_state_file(monkeypatch, tmp_path, persist_at_push):
+    """Layer blobs live on disk under STATE_DIR, keyed by digest; ecr.json keeps only metadata, so a large
+    image does not make the state file (and every restart that parses it) as large as the image."""
+    import os
+
+    from ministack.services import ecr as mod
+
+    monkeypatch.setattr(persistence, "PERSIST_STATE", persist_at_push)
+    monkeypatch.setattr(persistence, "STATE_DIR", str(tmp_path))
+    mod.reset()
+    try:
+        mod._create_repository({"repositoryName": "big-image"})
+        layer = os.urandom(3 * 1024 * 1024)
+        layer_digest, config_digest = _ecr_push("big-image", layer)
+
+        monkeypatch.setattr(persistence, "PERSIST_STATE", True)
+        persistence.save_state("ecr", mod.get_state())
+        assert os.path.getsize(tmp_path / "ecr.json") < 1024 * 1024
+        assert (tmp_path / "ecr-blobs" / layer_digest.split(":", 1)[1]).read_bytes() == layer
+
+        mod.reset()
+        mod.load_persisted_state(persistence.load_state("ecr"))
+
+        status, headers, _ = _ecr_registry("HEAD", f"/v2/big-image/blobs/{layer_digest}")
+        assert (status, headers["Content-Length"]) == (200, str(len(layer)))
+        status, headers, body = _ecr_registry("GET", f"/v2/big-image/blobs/{layer_digest}")
+        assert (status, headers["Content-Length"], headers["Docker-Content-Digest"]) == \
+            (200, str(len(layer)), layer_digest)
+        assert body == layer
+        status, _, manifest = _ecr_registry("GET", "/v2/big-image/manifests/v1")
+        assert status == 200
+        assert json.loads(manifest)["layers"][0]["digest"] == layer_digest
+        assert _ecr_registry("GET", f"/v2/big-image/blobs/{config_digest}")[0] == 200
+    finally:
+        mod.reset()
+
+
+def test_ecr_save_removes_blob_files_nothing_references(monkeypatch, tmp_path):
+    import os
+
+    from ministack.services import ecr as mod
+
+    monkeypatch.setattr(persistence, "PERSIST_STATE", True)
+    monkeypatch.setattr(persistence, "STATE_DIR", str(tmp_path))
+    mod.reset()
+    try:
+        mod._create_repository({"repositoryName": "kept"})
+        mod._create_repository({"repositoryName": "dropped"})
+        kept, _ = _ecr_push("kept", os.urandom(4096))
+        dropped, _ = _ecr_push("dropped", os.urandom(4096))
+        assert _ecr_registry("DELETE", f"/v2/dropped/blobs/{dropped}")[0] == 202
+
+        persistence.save_state("ecr", mod.get_state())
+
+        assert (tmp_path / "ecr-blobs" / kept.split(":", 1)[1]).exists()
+        assert not (tmp_path / "ecr-blobs" / dropped.split(":", 1)[1]).exists()
+    finally:
+        mod.reset()
+
+
+def test_ecr_state_with_inline_layer_blobs_loads_once_into_blob_files(monkeypatch, tmp_path):
+    """A state file from before blobs moved to disk holds every layer inline as base64. Loading it moves
+    the layers to blob files, without parsing the large payloads whole, and rewrites the file small."""
+    import hashlib
+    import os
+
+    from ministack.core.responses import AccountRegionScopedDict
+    from ministack.services import ecr as mod
+
+    monkeypatch.setattr(persistence, "PERSIST_STATE", True)
+    monkeypatch.setattr(persistence, "STATE_DIR", str(tmp_path))
+    mod.reset()
+    try:
+        mod._create_repository({"repositoryName": "legacy"})
+        big, small = os.urandom(5 * 1024 * 1024), os.urandom(2048)
+        big_digest, small_digest = (f"sha256:{hashlib.sha256(d).hexdigest()}" for d in (big, small))
+        manifest = json.dumps({"schemaVersion": 2, "config": {"digest": small_digest},
+                               "layers": [{"digest": big_digest, "size": len(big)}]}).encode()
+        manifest_digest = f"sha256:{hashlib.sha256(manifest).hexdigest()}"
+        state = mod.get_state()
+        layer_blobs, manifest_blobs = AccountRegionScopedDict(), AccountRegionScopedDict()
+        layer_blobs["legacy"] = {big_digest: big, small_digest: small}
+        manifest_blobs["legacy"] = {manifest_digest: manifest}
+        state["layer_blobs"], state["manifest_blobs"] = layer_blobs, manifest_blobs
+        persistence.save_state("ecr", state)
+        assert os.path.getsize(tmp_path / "ecr.json") > 5 * 1024 * 1024
+        mod.reset()
+
+        mod.load_persisted_state(persistence.load_state("ecr"))
+
+        assert os.path.getsize(tmp_path / "ecr.json") < 1024 * 1024
+        assert _ecr_registry("GET", f"/v2/legacy/blobs/{big_digest}")[2] == big
+        assert _ecr_registry("GET", f"/v2/legacy/blobs/{small_digest}")[2] == small
+        assert _ecr_registry("GET", f"/v2/legacy/manifests/{manifest_digest}")[2] == manifest
+    finally:
+        mod.reset()
 
 
 def test_eks_round_trip():
