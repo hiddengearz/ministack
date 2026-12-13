@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **API Gateway — REST API `HTTP_PROXY` and `HTTP` integrations honour `timeoutInMillis`** — the backend call was cut at a fixed 30 seconds whatever the integration's `timeoutInMillis`, and the timeout answered 500 "Internal server error". The call is now bounded by `timeoutInMillis` (29000 when unset, values above 29 seconds included, as Regional and private REST APIs allow), measured over the whole backend response, and a backend that runs past it answers the `INTEGRATION_TIMEOUT` gateway response: 504 `{"message":"Endpoint request timed out"}`. An unreachable backend still answers 500 `API_CONFIGURATION_ERROR`. `MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS` now applies to HTTP APIs only.
+
 ## [1.6.1] — 2026-12-10
 
 ### Added
