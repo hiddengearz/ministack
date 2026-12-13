@@ -2569,16 +2569,13 @@ def _ci_start_container(interpreter, session_id):
         ministack_network = next(iter(self_container.attrs["NetworkSettings"]["Networks"]), None)
     except Exception:
         pass  # MiniStack is running directly on the host.
-    # PUBLIC reaches the internet. SANDBOX reaches Amazon S3 on AWS, and VPC what its security groups allow (S3
-    # through an endpoint, say): here both reach MiniStack, on its network, and resolve no public name (a SANDBOX
-    # session on AWS could not resolve one). With MiniStack on the host they get no network at all.
+    # PUBLIC reaches the internet. A SANDBOX session reaches only Amazon S3 on AWS, and a VPC one what its security
+    # groups and routes allow; MiniStack's network would give either every container on it and the internet, so
+    # both get no network.
     if interpreter.get("networkConfiguration", {}).get("networkMode") == "PUBLIC":
         network = os.environ.get("DOCKER_NETWORK") or ministack_network
         if network:
             run_kwargs["network"] = network
-    elif ministack_network:
-        run_kwargs["network"] = ministack_network
-        run_kwargs["dns"] = ["127.0.0.1"]
     else:
         run_kwargs["network_mode"] = "none"
     # Under USE_SSL the session trusts the gateway's certificate, as a Lambda container does.
