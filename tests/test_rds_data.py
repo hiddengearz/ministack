@@ -1702,3 +1702,140 @@ def test_rds_data_mysql_dml_keeps_its_count(monkeypatch, engine):
     result = _execute_with_cursor(monkeypatch, engine, 2, sql="UPDATE t SET name = 'b'")
     assert result["numberOfRecordsUpdated"] == 2
     assert result["generatedFields"] == []
+
+
+# ── Calls run off the event loop; 45 s statement timeout ─────────────────
+
+def _run(coro):
+    import asyncio
+
+    return asyncio.run(coro)
+
+
+def test_rds_data_statement_runs_off_the_event_loop(monkeypatch):
+    """A statement waiting on a lock must not stop the gateway answering other requests."""
+    import asyncio
+    import threading
+
+    from ministack.core.responses import json_response
+    from ministack.services import rds_data
+
+    started, release = threading.Event(), threading.Event()
+
+    def _execute(data):
+        if data["sql"] == "slow":
+            started.set()
+            release.wait(10)
+        return json_response({"records": [], "numberOfRecordsUpdated": 0})
+
+    monkeypatch.setattr(rds_data, "_execute_statement", _execute)
+
+    async def _main():
+        slow = asyncio.ensure_future(rds_data.handle_request("POST", "/Execute", {}, b'{"sql": "slow"}', {}))
+        assert await asyncio.to_thread(started.wait, 5)
+        status, _headers, _body = await asyncio.wait_for(
+            rds_data.handle_request("POST", "/Execute", {}, b'{"sql": "fast"}', {}), 5)
+        still_waiting = not slow.done()
+        release.set()
+        await slow
+        return status, still_waiting
+
+    status, still_waiting = _run(_main())
+    assert status == 200
+    assert still_waiting
+
+
+class _BlockedPgConnection:
+    """A psycopg2-like connection whose statement runs until cancel() is called."""
+
+    def __init__(self):
+        import threading
+
+        self.cancelled = threading.Event()
+
+    def get_backend_pid(self):
+        return 4242
+
+    def cancel(self):
+        self.cancelled.set()
+
+
+def _blocked_execute(conn):
+    from ministack.core.responses import json_response
+    from ministack.services import rds_data
+
+    def _execute(data):
+        rds_data._track(conn, "aurora-postgresql", None)
+        conn.cancelled.wait(5)
+        return json_response({"records": []})
+
+    return _execute
+
+
+@pytest.mark.parametrize("path", ["/Execute", "/BatchExecute"])
+def test_rds_data_statement_timeout_cancels_and_returns_aws_error(monkeypatch, path):
+    """After the timeout the statement is cancelled and the call answers StatementTimeoutException."""
+    from ministack.services import rds_data
+
+    conn = _BlockedPgConnection()
+    monkeypatch.setattr(rds_data, "STATEMENT_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(rds_data, "_execute_statement" if path == "/Execute" else "_batch_execute_statement",
+                        _blocked_execute(conn))
+
+    status, headers, body = _run(rds_data.handle_request("POST", path, {}, b'{"sql": "update t set x = 1"}', {}))
+    payload = json.loads(body)
+
+    assert status == 400
+    assert headers["x-amzn-errortype"] == "StatementTimeoutException"
+    assert payload["__type"] == "StatementTimeoutException"
+    assert payload["message"]
+    assert payload["dbConnectionId"] == 4242
+    assert conn.cancelled.is_set()
+
+
+def test_rds_data_continue_after_timeout_leaves_the_statement_running(monkeypatch):
+    """continueAfterTimeout: the caller still gets the timeout error, the statement is not cancelled."""
+    from ministack.services import rds_data
+
+    conn = _BlockedPgConnection()
+    monkeypatch.setattr(rds_data, "STATEMENT_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(rds_data, "_execute_statement", _blocked_execute(conn))
+
+    status, headers, _body = _run(rds_data.handle_request(
+        "POST", "/Execute", {}, b'{"sql": "create index i on t (x)", "continueAfterTimeout": true}', {}))
+
+    assert status == 400
+    assert headers["x-amzn-errortype"] == "StatementTimeoutException"
+    assert not conn.cancelled.is_set()
+    conn.cancel()
+
+
+def test_rds_data_mysql_timeout_kills_the_query_from_a_second_connection():
+    """MySQL has no out-of-band cancel: KILL QUERY <thread id> from a new connection."""
+    from ministack.services import rds_data
+
+    executed, closed = [], []
+
+    class _Cursor:
+        def execute(self, sql):
+            executed.append(sql)
+
+    class _Killer:
+        def cursor(self):
+            return _Cursor()
+
+        def close(self):
+            closed.append(True)
+
+    running = SimpleNamespace(thread_id=lambda: 77)
+    call = {}
+    token = rds_data._current_call.set(call)
+    try:
+        rds_data._track(running, "aurora-mysql", _Killer)
+    finally:
+        rds_data._current_call.reset(token)
+
+    assert call["connection_id"] == 77
+    call["cancel"]()
+    assert executed == ["KILL QUERY 77"]
+    assert closed == [True]
