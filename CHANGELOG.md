@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **ECR — persisted images no longer live inside `ecr.json`** — with `PERSIST_STATE=1`, every pushed layer was kept in `ecr.json` as base64, so a large image made the state file several GB and every restart that parsed it ran out of memory. Layer and config blobs are now files under `${STATE_DIR}/ecr-blobs`, named by their sha256 and shared by every repository that holds them, and `ecr.json` keeps only each blob's digest and size. A restart reads that and streams the bytes from the file on pull. Blob files that no repository holds any more are removed when state is saved. A state file from an earlier release is converted on its first load: its inline layers are streamed out to blob files without parsing them whole, and the file is rewritten small. API responses and image digests are unchanged.
+
 ## [1.6.1] — 2026-12-10
 
 ### Added
