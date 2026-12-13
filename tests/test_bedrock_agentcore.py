@@ -2055,6 +2055,21 @@ def test_ci_session_timeout_defaults_to_900_seconds_and_ends_the_session(monkeyp
         agentcore._delete_code_interpreter(cid)
 
 
+def test_ci_expired_session_ends_on_any_agentcore_call(monkeypatch):
+    created, removed, _, _ = _fake_ci_docker(monkeypatch)
+    now = [1_000_000.0]
+    monkeypatch.setattr(agentcore, "_ci_clock", lambda: now[0])
+    cid = _ci_record()
+    try:
+        _ci_session(cid, sessionTimeoutSeconds=60)
+        now[0] += 61
+        assert _ci("POST", "/runtimes", {})[0] == 200
+        assert removed == [created[0].id]
+        assert created[0].id not in agentcore._live_container_ids()
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
 def test_ci_client_token_returns_the_same_session(monkeypatch):
     created, _, _, _ = _fake_ci_docker(monkeypatch)
     cid = _ci_record()

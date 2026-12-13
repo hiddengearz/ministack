@@ -2492,12 +2492,17 @@ def _ci_end(record, key):
 
 
 def _ci_expire():
-    """sessionTimeoutSeconds is a time-to-live from the start, whatever the activity. Runs on each session call."""
+    """sessionTimeoutSeconds is a time-to-live from the start, whatever the activity. Runs on each AgentCore call."""
     now = _ci_clock()
     with _container_lock:
         for key, record in _ci_sessions.all_items():
             if record["status"] == "READY" and now >= record["_expiresAt"]:
                 _ci_end(record, key)
+
+
+def _ci_any_expired():
+    now = _ci_clock()
+    return any(record["status"] == "READY" and now >= record["_expiresAt"] for record in _ci_sessions.all_values())
 
 
 def _ci_forget_sessions(code_interpreter_id):
@@ -2902,6 +2907,8 @@ def _invoke_code_interpreter(code_interpreter_id, headers, body):
 # ---------------------------------------------------------------------------
 
 async def handle_request(method, path, headers, body, query_params):
+    if _ci_any_expired():
+        await asyncio.to_thread(_ci_expire)
     inner = path.strip("/")
     if inner == "memories" and method == "POST":
         return _list_memories(body)
