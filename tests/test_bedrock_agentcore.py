@@ -1939,8 +1939,9 @@ def _ci_error(response):
     return status, headers["x-amzn-errortype"], json.loads(payload)["message"]
 
 
-def _fake_ci_docker(monkeypatch):
-    """A Docker client that records containers, execs and archives, and runs nothing."""
+def _fake_ci_docker(monkeypatch, ministack_network=None):
+    """A Docker client that records containers, execs and archives, and runs nothing. With `ministack_network`,
+    MiniStack itself runs in a container on that network."""
     created, removed, execs, archives = [], [], [], []
 
     class Container:
@@ -1964,6 +1965,12 @@ def _fake_ci_docker(monkeypatch):
             return True
 
     class Containers:
+        def get(self, _name):
+            if not ministack_network:
+                raise RuntimeError("MiniStack is not in Docker")
+            return types.SimpleNamespace(reload=lambda: None, attrs={"NetworkSettings": {"Networks": {
+                ministack_network: {"IPAddress": "172.30.0.2"}}}})
+
         def create(self, image, **kwargs):
             container = Container({"image": image, **kwargs})
             created.append(container)
@@ -2104,6 +2111,27 @@ def test_ci_session_container_follows_the_network_mode(monkeypatch, network, exp
         kwargs = created[0].kwargs
         assert kwargs.get("network_mode") == expect.get("network_mode")
         assert "network" not in kwargs
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+@pytest.mark.parametrize("network,expect", [
+    ({"networkMode": "SANDBOX"}, {"network": "ministack-net", "dns": ["127.0.0.1"]}),
+    ({"networkMode": "VPC", "vpcConfig": {"subnets": ["subnet-1"], "securityGroups": ["sg-1"]}},
+     {"network": "ministack-net", "dns": ["127.0.0.1"]}),
+    ({"networkMode": "PUBLIC"}, {"network": "ministack-net"}),
+])
+def test_ci_session_reaches_ministack_when_it_runs_in_docker(monkeypatch, network, expect):
+    """SANDBOX reaches Amazon S3 and a VPC its endpoints: here, MiniStack's own address, and for SANDBOX and VPC no
+    public name resolves (a real SANDBOX session could not resolve example.com)."""
+    created, _, _, _ = _fake_ci_docker(monkeypatch, ministack_network="ministack-net")
+    monkeypatch.delenv("DOCKER_NETWORK", raising=False)
+    cid = _ci_record(network)
+    try:
+        _ci_session(cid)
+        kwargs = created[0].kwargs
+        assert {key: kwargs.get(key) for key in ("network", "dns") if key in kwargs} == expect
+        assert "network_mode" not in kwargs
     finally:
         agentcore._delete_code_interpreter(cid)
 

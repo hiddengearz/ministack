@@ -2559,15 +2559,32 @@ def _ci_start_container(interpreter, session_id):
         "ministack.agentcore.code-interpreter-session": session_id,
         "ministack.agentcore.account": get_account_id(),
         "ministack.agentcore.region": get_region()})
+    environment = {}
     run_kwargs = {"entrypoint": ["/bin/sh", "-c"], "command": ["while :; do sleep 3600; done"],
-                  "labels": labels, "init": True}
-    # SANDBOX reaches only Amazon S3 on AWS and VPC only what its security groups allow; neither can be
-    # reproduced on a Docker network, so both get none. PUBLIC reaches the internet.
+                  "labels": labels, "init": True, "environment": environment}
+    ministack_network = None
+    try:
+        self_container = client.containers.get(os.environ.get("HOSTNAME", ""))
+        self_container.reload()
+        ministack_network = next(iter(self_container.attrs["NetworkSettings"]["Networks"]), None)
+    except Exception:
+        pass  # MiniStack is running directly on the host.
+    # PUBLIC reaches the internet. SANDBOX reaches Amazon S3 on AWS, and VPC what its security groups allow (S3
+    # through an endpoint, say): here both reach MiniStack, on its network, and resolve no public name (a SANDBOX
+    # session on AWS could not resolve one). With MiniStack on the host they get no network at all.
     if interpreter.get("networkConfiguration", {}).get("networkMode") == "PUBLIC":
-        if os.environ.get("DOCKER_NETWORK"):
-            run_kwargs["network"] = os.environ["DOCKER_NETWORK"]
+        network = os.environ.get("DOCKER_NETWORK") or ministack_network
+        if network:
+            run_kwargs["network"] = network
+    elif ministack_network:
+        run_kwargs["network"] = ministack_network
+        run_kwargs["dns"] = ["127.0.0.1"]
     else:
         run_kwargs["network_mode"] = "none"
+    # Under USE_SSL the session trusts the gateway's certificate, as a Lambda container does.
+    from ministack.services import lambda_svc
+    trust_copies = []
+    lambda_svc._wire_cognito_issuer_host(run_kwargs, environment, [], copies=trust_copies)
     container = None
     try:
         try:
@@ -2575,6 +2592,8 @@ def _ci_start_container(interpreter, session_id):
         except docker.errors.ImageNotFound:
             client.images.pull(image)
             container = client.containers.create(image, **run_kwargs)
+        for target, source in trust_copies:
+            lambda_svc._docker_cp_file(container, source, target)
         container.start()
         code, output = _ci_root_exec(client, container, (
             f"mkdir -p {_CI_HOME} && chown {_CI_USER} {_CI_HOME} && "
