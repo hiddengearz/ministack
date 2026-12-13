@@ -422,6 +422,41 @@ def test_rds_data_db_arn_lookup_rejects_foreign_account():
         set_request_account_id(original_account)
 
 
+@pytest.mark.parametrize("message", [
+    'connection to server at "172.19.0.9", port 5432 failed: No route to host',
+    'connection to server at "172.19.0.9", port 5432 failed: Network is unreachable',
+    "connection to server at \"172.19.0.9\", port 5432 failed: Connection refused",
+])
+def test_unreachable_cluster_compute_is_unavailable_and_recovered(monkeypatch, message):
+    """An address the cluster's compute no longer answers on is the writer
+    being unavailable (DatabaseUnavailableException, HTTP 504, which SDKs
+    retry), not an error in the call, and it starts bringing the compute back."""
+    from ministack.services import rds, rds_data
+
+    cluster = {"DBClusterIdentifier": "app"}
+    recovering = []
+    monkeypatch.setattr(rds, "_recover_cluster_compute", recovering.append)
+
+    response = rds_data._sql_execution_error(Exception(message), cluster)
+
+    status, body = response[0], json.loads(response[2])
+    assert status == 504
+    assert body["__type"].endswith("DatabaseUnavailableException")
+    assert recovering == [cluster]
+
+
+def test_sql_errors_do_not_start_compute_recovery(monkeypatch):
+    from ministack.services import rds, rds_data
+
+    recovering = []
+    monkeypatch.setattr(rds, "_recover_cluster_compute", recovering.append)
+
+    response = rds_data._sql_execution_error(Exception('relation "missing" does not exist'), {})
+
+    assert response[0] == 400
+    assert recovering == []
+
+
 def test_begin_transaction_nonexistent_cluster():
     """As captured on AWS (us-east-1): answered like ExecuteStatement."""
     status, body = _raw_post("/BeginTransaction", {
