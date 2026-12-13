@@ -27,6 +27,11 @@ logger = logging.getLogger("rds-data")
 _transactions: dict = {}
 _lock = threading.Lock()
 
+# A connection to an address its container no longer holds can hang for longer
+# than a Data API call may take; giving up sooner lets the failure start the
+# cluster's compute recovery (rds._recover_cluster_compute).
+CONNECT_TIMEOUT_SECONDS = 10
+
 # In-memory tracking for stub mode: remember databases/users created via SQL.
 # Keyed by cluster identifier.
 _stub_databases = AccountRegionScopedDict()   # cluster_id -> set of database names
@@ -62,6 +67,7 @@ def _is_connection_error(exc):
             "Connection reset",
             "No route to host",
             "Network is unreachable",
+            "timeout expired",
             "timed out",
             "Name or service not known",
             "Temporary failure in name resolution",
@@ -492,6 +498,7 @@ def _connect(instance, engine, database=None, password=None,
         return pymysql.connect(
             host=host, port=int(port), user=connect_user,
             password=pw, database=db or None, autocommit=True,
+            connect_timeout=CONNECT_TIMEOUT_SECONDS,
         )
     else:
         try:
@@ -506,6 +513,7 @@ def _connect(instance, engine, database=None, password=None,
         conn = psycopg2.connect(
             host=host, port=int(port), user=pg_user,
             password=pw, dbname=db or "postgres",
+            connect_timeout=CONNECT_TIMEOUT_SECONDS,
         )
         # Parity with the pymysql branch: a non-transactional ExecuteStatement
         # must commit, otherwise psycopg2's implicit transaction is rolled back
