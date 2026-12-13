@@ -871,6 +871,33 @@ def test_container_on_ministack_network_reaches_its_address(monkeypatch):
         apigateway_v1._delete_rest_api(json.loads(body)["id"])
 
 
+@pytest.mark.parametrize("advertised,expect_host", [
+    ("ministack", "ministack"), ("ministack:4566", "ministack"), ("localhost", None), ("10.1.2.3", None), ("", None)])
+def test_container_on_ministack_network_reaches_it_by_its_advertised_name(monkeypatch, advertised, expect_host):
+    """With MINISTACK_HOST a DNS name (a network alias, say), the runtime calls MiniStack by that name, as a Lambda
+    container given MiniStack's name does, so a URL it builds from AWS_ENDPOINT_URL works in any container that
+    resolves the name. A hosts entry makes the name resolve here whatever the network's aliases."""
+    from conftest import GATEWAY_PORT
+
+    monkeypatch.delenv("USE_SSL", raising=False)
+    monkeypatch.setenv("MINISTACK_HOST", advertised)
+    monkeypatch.setattr("ministack.core.emulated_hosts._containers", {})
+    started, _ = _fake_docker(monkeypatch, 8080, network="ministack-net")
+    _healthy(monkeypatch)
+    runtime = _runtime("advertised_name_test")
+    try:
+        agentcore._container_invocations_url(agentcore._runtimes[runtime["agentRuntimeId"]])
+        kwargs = started[0][1]
+        host = expect_host or "127.0.0.1"
+        assert kwargs["environment"]["AWS_ENDPOINT_URL"] == f"http://{host}:{GATEWAY_PORT}"
+        if expect_host:
+            assert kwargs["extra_hosts"][expect_host] == "127.0.0.1"
+        else:
+            assert not {"ministack", "localhost"} & set(kwargs.get("extra_hosts") or {})
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+
+
 def test_container_joins_ministack_network(monkeypatch):
     started, _ = _fake_docker(monkeypatch, 8080, network="ministack-net")
     class Healthy:

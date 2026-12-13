@@ -1885,6 +1885,10 @@ def _stop_container(runtime_id):
             _remove_container(_containers.pop(key))
 
 
+# A DNS name (not an address) that MINISTACK_HOST may give.
+_ADVERTISED_NAME_RE = re.compile(r"(?=.*[a-z])[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
+
+
 def _container_invocations_url(runtime):
     """Start the declared image once per runtime version, then use its port 8080."""
     artifact = runtime.get("agentRuntimeArtifact", {}).get("containerConfiguration", {})
@@ -1941,9 +1945,16 @@ def _container_invocations_url(runtime):
 
                 port = os.environ.get("GATEWAY_PORT") or os.environ.get("EDGE_PORT") or "4566"
                 scheme = "https" if tls.use_ssl_enabled() else "http"
-                environment["AWS_ENDPOINT_URL"] = f"{scheme}://{address or 'host.docker.internal'}:{port}"
+                # On MiniStack's network, by the DNS name it advertises (MINISTACK_HOST) when it has one, so a URL
+                # the runtime builds from its endpoint works in any container that resolves that name.
+                advertised = os.environ.get("MINISTACK_HOST", "").strip().lower().rsplit(":", 1)[0]
+                if not (address and _ADVERTISED_NAME_RE.fullmatch(advertised) and advertised != "localhost"):
+                    advertised = None
+                environment["AWS_ENDPOINT_URL"] = f"{scheme}://{advertised or address or 'host.docker.internal'}:{port}"
                 hosts_address = address or emulated_hosts.HOST_GATEWAY
                 hosts_mapped = emulated_hosts.add_to(run_kwargs, hosts_address, key[0])
+                if advertised:
+                    run_kwargs.setdefault("extra_hosts", {})[advertised] = address
                 # Under USE_SSL the container trusts the gateway's certificate, as a Lambda container does.
                 trust_copies = []
                 lambda_svc._wire_cognito_issuer_host(run_kwargs, environment, [], copies=trust_copies)
