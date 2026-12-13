@@ -6866,3 +6866,11 @@ def test_apigwv1_execute_sns_backend_error_maps_through_responses(apigw_v1, sns)
         assert "<Code>NotFound</Code>" in text
     finally:
         apigw_v1.delete_rest_api(restApiId=api_id)
+
+
+@pytest.mark.parametrize("custom_id", ["abc\n6.6.6.6 evil", "abc def", "abc.example.com", "-abc", "a" * 64])
+def test_apigwv1_ms_custom_id_must_be_one_hostname_label(apigw_v1, custom_id):
+    """The pinned id becomes the first label of the API's invoke hostname, so it must be one DNS label."""
+    with pytest.raises(ClientError) as exc_info:
+        apigw_v1.create_rest_api(name="v1-bad-custom-id", tags={"ms-custom-id": custom_id})
+    assert exc_info.value.response["Error"]["Code"] == "BadRequestException"

@@ -5373,3 +5373,101 @@ def test_express_gateway_service(ecs, elbv2, subnets):
         assert _code(e) == ("InvalidParameterException", f"Resource not found: {arn}")
     assert _rule_for_host(elbv2, urlparse(endpoint).hostname) is None
     assert lb["LoadBalancerArn"] not in [l["LoadBalancerArn"] for l in elbv2.describe_load_balancers()["LoadBalancers"]]
+
+
+@pytest.mark.parametrize("host_mode,net_ip,expected", [
+    (False, None, "host-gateway"),
+    (False, "172.18.0.2", "172.18.0.2"),
+    (True, None, "127.0.0.1"),
+])
+def test_ecs_container_resolves_emulated_aws_hostnames_to_ministack(host_mode, net_ip, expected):
+    """An API's AWS invoke hostname resolves to MiniStack in a task container, not to AWS."""
+    from ministack.services import apigateway_v1
+
+    status, _h, body = apigateway_v1._create_rest_api({"name": "ecs-emulated-hosts"})
+    api_id = json.loads(body)["id"]
+    try:
+        kwargs = ecs_service._build_run_kwargs(
+            {"name": "app", "image": "busybox:latest"}, {"networkMode": "host" if host_mode else "bridge"},
+            {}, {}, None if host_mode else "ministack-net", host_mode, "task1234",
+            "arn:aws:ecs:us-east-1:000000000000:task/c/task1234", net_ip,
+            "arn:aws:ecs:us-east-1:000000000000:cluster/c",
+        )
+        assert kwargs["extra_hosts"][f"{api_id}.execute-api.us-east-1.amazonaws.com"] == expected
+    finally:
+        apigateway_v1._delete_rest_api(api_id)
+
+
+# ---- Under USE_SSL a task container reaches and trusts the gateway, as a Lambda container does ----
+def _use_ssl(monkeypatch, tmp_path):
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("USE_SSL", "1")
+    monkeypatch.delenv("MINISTACK_SSL_CERT", raising=False)
+    monkeypatch.delenv("MINISTACK_SSL_KEY", raising=False)
+
+
+@pytest.mark.parametrize("use_ssl", [False, True])
+def test_ecs_task_endpoints_use_the_gateway_scheme(monkeypatch, tmp_path, use_ssl):
+    """Under USE_SSL the gateway port speaks only TLS, so an http:// endpoint cannot reach it."""
+    from ministack.services import ecs_metadata
+
+    if use_ssl:
+        _use_ssl(monkeypatch, tmp_path)
+    else:
+        monkeypatch.delenv("USE_SSL", raising=False)
+    env = {}
+    token = ecs_service._register_metadata(
+        "arn:aws:ecs:us-east-1:000000000000:task/c/task1234", "arn:aws:ecs:us-east-1:000000000000:cluster/c",
+        {"family": "f", "revision": 1}, {"name": "app", "image": "busybox:latest"}, "FARGATE", env,
+        False, "172.18.0.2")
+    try:
+        scheme = "https" if use_ssl else "http"
+        for var in ("AWS_ENDPOINT_URL", "ECS_CONTAINER_METADATA_URI_V4", "AWS_CONTAINER_CREDENTIALS_FULL_URI"):
+            assert env[var].startswith(f"{scheme}://172.18.0.2:"), var
+    finally:
+        ecs_metadata.unregister_token(token)
+
+
+def test_ecs_trust_files_are_copied_in_before_the_container_starts(docker_worker):
+    client, created = docker_worker
+    order = []
+    original = client.containers.create
+
+    def create(**kwargs):
+        container = original(**kwargs)
+        container.put_archive = lambda path, data: order.append(("copy", path))
+        container.start = lambda: order.append(("start",))
+        return container
+
+    client.containers.create = create
+    ecs_service._run_docker_container(
+        client, {"image": "example.invalid/app:latest"}, {"detach": True},
+        copies=[("/var/ministack/ca-bundle.pem", __file__)])
+    assert order == [("copy", "/"), ("start",)]
+
+
+def test_ecs_task_container_trusts_the_gateway_under_use_ssl(service, pending_launcher, docker_worker,
+                                                             monkeypatch, tmp_path):
+    _use_ssl(monkeypatch, tmp_path)
+    cluster, svc = service
+    client, created = docker_worker
+    copied = []
+    original = client.containers.create
+
+    def create(**kwargs):
+        container = original(**kwargs)
+        container.put_archive = lambda path, data: copied.append(path)
+        return container
+
+    client.containers.create = create
+    _update(cluster, forceNewDeployment=True)
+    task = next(iter(_tasks(svc, deployment=ecs_service._primary_deployment(svc)).values()))
+    _start_worker(svc, task, client)
+    env = created[-1]["environment"]
+    assert env["AWS_ENDPOINT_URL"].startswith("https://")
+    assert env["NODE_EXTRA_CA_CERTS"] == "/var/ministack/ministack-ca.pem"
+    for var in ("AWS_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"):
+        assert env[var] == "/var/ministack/ca-bundle.pem", var
+    assert copied, "no trust file was copied in"

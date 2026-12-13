@@ -680,6 +680,7 @@ def _fake_docker(monkeypatch, port, *, fail=False, network=None,
         pass
 
     class Container:
+        id = "fake-agentcore-container"
         status = "running"
         attrs = {"NetworkSettings": {
             "Ports": {"8080/tcp": [{"HostPort": str(port)}]},
@@ -784,7 +785,7 @@ def test_container_image_invoked_and_removed(monkeypatch):
         assert response_headers["x-amzn-bedrock-agentcore-runtime-session-id"] == "session-1"
         assert started[0][0] == "example.local/worker:1"
         assert started[0][1]["ports"] == {"8080/tcp": ("127.0.0.1", None)}
-        assert started[0][1]["environment"] == {"WORKER_MODE": "test"}
+        assert started[0][1]["environment"]["WORKER_MODE"] == "test"
         from ministack.core.container_reaper import INSTANCE_LABEL
         assert started[0][1]["labels"]["ministack"] == "agentcore"
         assert INSTANCE_LABEL in started[0][1]["labels"]
@@ -806,6 +807,68 @@ def test_container_image_invoked_and_removed(monkeypatch):
         server.server_close()
         thread.join()
     assert removed == [True, True]
+
+
+def _healthy(monkeypatch):
+    class Healthy:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+    monkeypatch.setattr(agentcore, "_local_open", lambda *_args, **_kwargs: Healthy())
+
+
+def test_container_reaches_ministack_by_endpoint_and_emulated_hostnames(monkeypatch):
+    """The runtime container gets AWS_ENDPOINT_URL, as Lambda and ECS containers do, and an
+    API's AWS invoke hostname resolves to MiniStack rather than to AWS."""
+    from conftest import GATEWAY_PORT
+
+    from ministack.services import apigateway_v1
+
+    monkeypatch.delenv("USE_SSL", raising=False)
+    monkeypatch.setattr("ministack.core.emulated_hosts._containers", {})
+    started, _ = _fake_docker(monkeypatch, 8080)
+    _healthy(monkeypatch)
+    status, _h, body = apigateway_v1._create_rest_api({"name": "agentcore-model-proxy"})
+    api_host = f"{json.loads(body)['id']}.execute-api.us-east-1.amazonaws.com"
+    runtime = _runtime("emulated_hosts_test")
+    try:
+        agentcore._container_invocations_url(agentcore._runtimes[runtime["agentRuntimeId"]])
+        kwargs = started[0][1]
+        assert kwargs["environment"]["AWS_ENDPOINT_URL"] == f"http://host.docker.internal:{GATEWAY_PORT}"
+        assert kwargs["environment"]["WORKER_MODE"] == "test"
+        assert kwargs["extra_hosts"][api_host] == "host-gateway"
+        assert kwargs["extra_hosts"]["host.docker.internal"] == "host-gateway"
+        # The runtime's stored environment is not changed.
+        assert agentcore._runtimes[runtime["agentRuntimeId"]]["environmentVariables"] == {"WORKER_MODE": "test"}
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        apigateway_v1._delete_rest_api(json.loads(body)["id"])
+
+
+def test_container_on_ministack_network_reaches_its_address(monkeypatch):
+    from conftest import GATEWAY_PORT
+
+    from ministack.services import apigateway_v1
+
+    monkeypatch.delenv("USE_SSL", raising=False)
+    monkeypatch.setattr("ministack.core.emulated_hosts._containers", {})
+    started, _ = _fake_docker(monkeypatch, 8080, network="ministack-net")
+    _healthy(monkeypatch)
+    status, _h, body = apigateway_v1._create_rest_api({"name": "agentcore-model-proxy"})
+    api_host = f"{json.loads(body)['id']}.execute-api.us-east-1.amazonaws.com"
+    runtime = _runtime("emulated_hosts_net_test")
+    try:
+        agentcore._container_invocations_url(agentcore._runtimes[runtime["agentRuntimeId"]])
+        kwargs = started[0][1]
+        # The fake reports 127.0.0.1 as MiniStack's own address on ministack-net.
+        assert kwargs["environment"]["AWS_ENDPOINT_URL"] == f"http://127.0.0.1:{GATEWAY_PORT}"
+        assert kwargs["extra_hosts"][api_host] == "127.0.0.1"
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+        apigateway_v1._delete_rest_api(json.loads(body)["id"])
 
 
 def test_container_joins_ministack_network(monkeypatch):
@@ -1380,3 +1443,35 @@ def test_agentcore_memory_arn_from_another_account_is_denied():
         assert owner.list_actors(memoryId=memory["arn"])["actorSummaries"] == []
     finally:
         control.delete_memory(memoryId=memory["id"])
+
+
+def test_container_trusts_the_gateway_under_use_ssl(monkeypatch, tmp_path):
+    """Under USE_SSL the runtime container gets an https AWS_ENDPOINT_URL and the gateway's trust files,
+    copied in world-readable, never the gateway's own 0600 certificate file."""
+    import stat
+    import tempfile
+
+    from ministack.services import lambda_svc
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("USE_SSL", "1")
+    monkeypatch.delenv("MINISTACK_SSL_CERT", raising=False)
+    monkeypatch.delenv("MINISTACK_SSL_KEY", raising=False)
+    monkeypatch.setattr("ministack.core.emulated_hosts._containers", {})
+    copied = {}
+    monkeypatch.setattr(lambda_svc, "_docker_cp_file", lambda _c, source, target: copied.__setitem__(target, source))
+    started, _ = _fake_docker(monkeypatch, 8080, network="ministack-net")
+    _healthy(monkeypatch)
+    runtime = _runtime("use_ssl_trust_test")
+    try:
+        agentcore._container_invocations_url(agentcore._runtimes[runtime["agentRuntimeId"]])
+        environment = started[0][1]["environment"]
+        assert environment["AWS_ENDPOINT_URL"].startswith("https://127.0.0.1:")
+        assert environment["NODE_EXTRA_CA_CERTS"] == "/var/ministack/ministack-ca.pem"
+        for var in ("AWS_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"):
+            assert environment[var] == "/var/ministack/ca-bundle.pem"
+        assert set(copied) == {"/var/ministack/ministack-ca.pem", "/var/ministack/ca-bundle.pem"}
+        for source in copied.values():
+            assert stat.S_IMODE(os.stat(source).st_mode) == 0o644, source
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])

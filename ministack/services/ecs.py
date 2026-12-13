@@ -45,7 +45,7 @@ import time
 import uuid
 from collections import Counter
 
-from ministack.core import container_reaper
+from ministack.core import container_reaper, emulated_hosts
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.concurrency import resource_lock, run_reentrant, spawn_background
 from ministack.core.responses import (
@@ -1836,10 +1836,14 @@ def _register_metadata(task_arn, cluster_arn, td, cdef, launch_type, env,
     else:
         host = "host.docker.internal"
     port = os.environ.get("GATEWAY_PORT") or os.environ.get("EDGE_PORT") or "4566"
-    env["ECS_CONTAINER_METADATA_URI_V4"] = f"http://{host}:{port}/v4/{token}"
-    env["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = f"http://{host}:{port}/v2/credentials/{new_uuid()}"
+    # Under USE_SSL the gateway port speaks only TLS.
+    from ministack.core import tls
+
+    scheme = "https" if tls.use_ssl_enabled() else "http"
+    env["ECS_CONTAINER_METADATA_URI_V4"] = f"{scheme}://{host}:{port}/v4/{token}"
+    env["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = f"{scheme}://{host}:{port}/v2/credentials/{new_uuid()}"
     env["AWS_CONTAINER_AUTHORIZATION_TOKEN"] = secrets.token_urlsafe(32)
-    env["AWS_ENDPOINT_URL"] = f"http://{host}:{port}"
+    env["AWS_ENDPOINT_URL"] = f"{scheme}://{host}:{port}"
     # Seeded from the record, not a literal: the task is not RUNNING yet here.
     # Later transitions are pushed by _mark_task_activating/_running/_stopped.
     desired, known, per_container = (
@@ -1972,6 +1976,8 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
             # Docker-Desktop fallback: when we couldn't discover Ministack's
             # IP on the shared network, route via host.docker.internal.
             kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
+    # The AWS names of the APIs and Function URLs MiniStack emulates resolve to it, not to AWS.
+    emulated_hosts.add_to(kwargs, _emulated_hosts_address(host_mode, ministack_net_ip), task_arn.split(":")[4])
 
     # Only when the task definition asked for one. An absent runtimePlatform
     # means no preference was expressed, and the host default is then correct.
@@ -1979,6 +1985,13 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
         kwargs["platform"] = docker_platform
 
     return kwargs
+
+
+def _emulated_hosts_address(host_mode, ministack_net_ip):
+    """Where a task container reaches MiniStack, as _register_metadata's endpoint does."""
+    if host_mode:
+        return "127.0.0.1"
+    return ministack_net_ip or emulated_hosts.HOST_GATEWAY
 
 
 _PAUSE_IMAGE = "registry.k8s.io/pause:3.10"
@@ -2003,6 +2016,8 @@ def _start_task_holder(task, td, docker_client, ecs_network, ministack_net_ip, t
     )
     if not ministack_net_ip:
         kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
+    # The task's containers share this container's hosts file.
+    emulated_hosts.add_to(kwargs, _emulated_hosts_address(False, ministack_net_ip), task_arn.split(":")[4])
     holder = docker_client.containers.run(_PAUSE_IMAGE, **kwargs)
     with resource_lock("ecs-task", task_arn):
         active = _task_is_active(task_arn, task)
@@ -2561,11 +2576,30 @@ def _load_held_image(docker_client, image, platform, principal_arn=None):
 
 def _run_docker_container(
         docker_client, cdef, run_kwargs, *, refresh_image=False, allow_cached=True,
-        cache_image=None, fallback_image=None, auth_config=None, execution_role=None):
+        cache_image=None, fallback_image=None, auth_config=None, execution_role=None, copies=None):
+    def launch(image):
+        if not copies:
+            return docker_client.containers.run(image, **run_kwargs)
+        # Files to place before the entrypoint runs (the gateway's trust files): create, copy, start.
+        from ministack.services import lambda_svc
+
+        container = docker_client.containers.create(image=image, **run_kwargs)
+        try:
+            for target, source in copies:
+                lambda_svc._docker_cp_file(container, source, target)
+            container.start()
+        except Exception:
+            try:
+                container.remove(force=True, v=True)
+            except Exception:
+                pass
+            raise
+        return container
+
     def run():
         held = _load_held_image(docker_client, cdef["image"], run_kwargs.get("platform"), execution_role)
         if held:
-            return docker_client.containers.run(held, **run_kwargs)
+            return launch(held)
         create_image = cdef["image"]
         if refresh_image:
             try:
@@ -2597,7 +2631,7 @@ def _run_docker_container(
                     break
                 else:
                     raise _ImagePullError(str(exc)) from exc
-        return docker_client.containers.run(create_image, **run_kwargs)
+        return launch(create_image)
 
     container = None
     try:
@@ -2754,10 +2788,17 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             effective_cdef, td, env, port_bindings, ecs_network,
             host_mode, task_id, task_arn, ministack_net_ip, cluster_arn,
         )
+        # Under USE_SSL the container trusts the gateway's certificate, as a Lambda or AgentCore container does.
+        from ministack.services import lambda_svc
+
+        trust_copies = []
+        lambda_svc._wire_cognito_issuer_host(run_kwargs, env, [], copies=trust_copies)
+        hosts_mapped = list(run_kwargs.get("extra_hosts") or {})
         if holder is not None:
             for key in ("network", "ports", "extra_hosts"):
                 run_kwargs.pop(key, None)
             run_kwargs["network_mode"] = f"container:{holder.id}"
+            hosts_mapped = []
 
         with resource_lock("ecs-task", task_arn):
             active = _task_is_active(task_arn, task)
@@ -2774,12 +2815,15 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             fallback_image=cdef["image"] if digest and "@" not in cdef["image"] else None,
             auth_config=_resolve_repository_credentials(cdef) if deployment else None,
             execution_role=td.get("executionRoleArn"),
+            copies=trust_copies,
         )
 
         if not _attach_started_container(
                 task, container, i, metadata_token, ecs_network):
             _cleanup_task_resources(task, docker_client, container)
             return
+        emulated_hosts.track(container, _emulated_hosts_address(host_mode, ministack_net_ip),
+                             task_arn.split(":")[4], hosts_mapped)
         _start_awslogs_forwarder(container, effective_cdef, task_id)
 
     if not _mark_task_running(task_arn, task):

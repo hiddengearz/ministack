@@ -457,3 +457,288 @@ def test_cached_ca_certificate_is_regenerated(tmp_path, monkeypatch):
     cert, _ = tls.resolve_tls_material()
     assert "CA:FALSE" in subprocess.run(["openssl", "x509", "-in", cert, "-noout", "-ext", "basicConstraints"],
                                         capture_output=True, text=True, check=True).stdout
+
+
+# ---------------------------------------------------------------------------
+# API Gateway invoke hosts and Function URL hosts: containers MiniStack starts
+# resolve them to the gateway, and dial them as https://<name>, so the gateway
+# certificate has to name them.
+# ---------------------------------------------------------------------------
+
+
+def test_generated_cert_names_the_execute_api_and_function_url_hosts(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    # A fresh directory: setting TMPDIR alone reuses the cert cached in the process's temp dir.
+    _fresh_tls(tmp_path, monkeypatch)
+    cert_path, _key = tls.resolve_tls_material()
+    assert _checkhost(cert_path, "a1b2c3d4e5.execute-api.us-east-1.amazonaws.com")
+    assert _checkhost(cert_path, "a1b2c3d4e5.execute-api.eu-central-1.amazonaws.com")
+    assert _checkhost(cert_path, "abcdefghijklmnopqrstuvwxyz012345.lambda-url.ap-southeast-2.on.aws")
+    assert not _checkhost(cert_path, "a.b.execute-api.us-east-1.amazonaws.com")
+
+
+# ---------------------------------------------------------------------------
+# The advertised MINISTACK_HOST and the S3 endpoint and bucket hosts a
+# container gets under it and under host.docker.internal. A wildcard covers
+# one label only. The default certificate is the one users are told to trust
+# host-wide, so it carries no blanket wildcard for real AWS names.
+# ---------------------------------------------------------------------------
+
+
+def test_generated_cert_names_s3_hosts_under_host_docker_internal(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    cert_path, _key = tls.resolve_tls_material()
+    for host in ("s3.us-east-1.host.docker.internal", "my-bucket.s3.us-east-1.host.docker.internal",
+                 "my-bucket.s3.eu-central-1.host.docker.internal"):
+        assert _checkhost(cert_path, host), host
+    assert not _checkhost(cert_path, "a.b.s3.us-east-1.host.docker.internal")
+
+
+def test_generated_cert_names_the_advertised_ministack_host(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    monkeypatch.setenv("MINISTACK_HOST", "ministack-spike:4566")
+    cert_path, _key = tls.resolve_tls_material()
+    for host in ("ministack-spike", "s3.us-east-1.ministack-spike", "my-bucket.s3.eu-west-1.ministack-spike"):
+        assert _checkhost(cert_path, host), host
+
+
+def test_cached_cert_is_regenerated_when_ministack_host_changes(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    monkeypatch.setenv("MINISTACK_HOST", "first-name")
+    tls.resolve_tls_material()
+    monkeypatch.setenv("MINISTACK_HOST", "second-name")
+    cert_path, _key = tls.resolve_tls_material()
+    assert _checkhost(cert_path, "second-name")
+
+
+def test_ip_ministack_host_is_named_as_an_ip_address(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    monkeypatch.setenv("MINISTACK_HOST", "192.0.2.10")
+    cert_path, _key = tls.resolve_tls_material()
+    assert "IP Address:192.0.2.10" in _san_of(cert_path)
+
+
+def test_default_cert_has_no_blanket_aws_wildcards(tmp_path, monkeypatch):
+    """Users trust this certificate host-wide; it must not verify for arbitrary AWS endpoints."""
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    cert_path, _key = tls.resolve_tls_material()
+    san = _san_of(cert_path)
+    for name in ("DNS:*.amazonaws.com", "DNS:*.us-east-1.amazonaws.com", "DNS:*.s3.us-east-1.amazonaws.com",
+                 "DNS:*.us-east-1.api.aws", "DNS:*.s3.amazonaws.com"):
+        assert name + "," not in san + ",", name
+    for host in ("sts.us-east-1.amazonaws.com", "my-bucket.s3.us-east-1.amazonaws.com", "lambda.us-west-2.api.aws",
+                 "sts.amazonaws.com"):
+        assert not _checkhost(cert_path, host), host
+
+
+def test_tls_directory_is_private_to_its_owner(tmp_path, monkeypatch):
+    import stat
+
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    cert_path, key_path = tls.resolve_tls_material()
+    assert stat.S_IMODE(os.stat(os.path.dirname(cert_path)).st_mode) == 0o700
+    assert os.stat(os.path.dirname(cert_path)).st_uid == os.getuid()
+    assert stat.S_IMODE(os.stat(key_path).st_mode) == 0o600
+
+
+def test_tls_directory_left_open_is_recreated_fresh(tmp_path, monkeypatch):
+    """Group- or world-accessible: anything inside may have been planted, so none of it is reused."""
+    import stat
+
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    tls_dir = tmp_path / "ministack-tls"
+    tls_dir.mkdir()
+    os.chmod(tls_dir, 0o777)
+    (tls_dir / "planted").write_text("x")
+    cert_path, _key = tls.resolve_tls_material()
+    assert stat.S_IMODE(os.stat(tls_dir).st_mode) == 0o700
+    assert not (tls_dir / "planted").exists()
+    assert os.path.exists(cert_path)
+
+
+def test_symlinked_certificate_is_not_used(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    cert_path, key_path = tls.resolve_tls_material()
+    elsewhere = tmp_path / "elsewhere.crt"
+    elsewhere.write_bytes(open(cert_path, "rb").read())
+    os.remove(cert_path)
+    os.symlink(elsewhere, cert_path)
+    assert tls.resolve_tls_material() == (cert_path, key_path)
+    assert not os.path.islink(cert_path)
+    assert elsewhere.exists()
+
+
+def test_certificate_not_0600_is_regenerated_with_its_key(tmp_path, monkeypatch):
+    import stat
+
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    cert_path, key_path = tls.resolve_tls_material()
+    old_key = open(key_path, "rb").read()
+    os.chmod(cert_path, 0o644)
+    tls.resolve_tls_material()
+    assert open(key_path, "rb").read() != old_key
+    for path in (cert_path, key_path):
+        assert stat.S_IMODE(os.lstat(path).st_mode) == 0o600, path
+
+
+def test_key_owned_by_another_user_is_regenerated(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    cert_path, key_path = tls.resolve_tls_material()
+    old_key = open(key_path, "rb").read()
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if str(path) == key_path:
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid + 1,
+                                   st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        return st
+
+    monkeypatch.setattr(tls.os, "lstat", lstat)
+    tls.resolve_tls_material()
+    monkeypatch.setattr(tls.os, "lstat", real_lstat)
+    assert open(key_path, "rb").read() != old_key
+
+
+def test_tls_directory_owned_by_another_user_is_refused(tmp_path, monkeypatch):
+    """A shared temp directory another user created first could hold a key that user knows."""
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    (tmp_path / "ministack-tls").mkdir()
+    monkeypatch.setattr(tls.os, "getuid", lambda: os.stat(tmp_path).st_uid + 1)
+    with pytest.raises(SystemExit):
+        tls.resolve_tls_material()
+
+
+def test_trust_files_for_containers_are_world_readable_and_the_gateway_pair_is_not(tmp_path, monkeypatch):
+    """A container that runs as a non-root user must be able to read the trust files it is
+    handed; the gateway's own certificate and key stay private to MiniStack."""
+    import stat
+    import tempfile
+
+    from ministack.core import tls
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.delenv("MINISTACK_SSL_CERT", raising=False)
+    monkeypatch.delenv("MINISTACK_SSL_KEY", raising=False)
+    cert_path, key_path = tls.resolve_tls_material()
+    public = tls.public_cert_path(cert_path)
+    assert public and public != cert_path
+    assert open(public).read() == open(cert_path).read()
+    for path in (public, tls.ca_bundle_path(cert_path), tls.java_truststore_path(cert_path)):
+        if path:
+            assert stat.S_IMODE(os.stat(path).st_mode) == 0o644, path
+    for path in (cert_path, key_path):
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600, path
+
+
+
+def _combined_pem(tmp_path):
+    """A user-supplied MINISTACK_SSL_CERT that carries its private key too, as some tools write it."""
+    cert, key = _byo_cert(tmp_path)
+    combined = tmp_path / "byo" / "combined.pem"
+    combined.parent.mkdir()
+    combined.write_bytes(open(cert, "rb").read() + open(key, "rb").read())
+    return str(combined), open(cert).read()
+
+
+def test_files_derived_from_a_combined_pem_carry_only_its_certificate(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    combined, cert_text = _combined_pem(tmp_path)
+    paths = [tls.public_cert_path(combined), tls.ca_bundle_path(combined), tls.java_truststore_path(combined)]
+    for path in paths[:2]:
+        assert path, "nothing written"
+        text = open(path).read()
+        assert "PRIVATE KEY" not in text, path
+        assert cert_text.strip() in text, path
+    for path in paths:
+        if path:
+            assert os.path.dirname(path) == tls.private_tls_dir(), path
+    assert sorted(os.listdir(tmp_path / "byo")) == ["combined.pem"]
+
+
+def test_nothing_is_derived_from_a_pem_without_a_certificate(tmp_path, monkeypatch):
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    _cert, key = _byo_cert(tmp_path)
+    assert tls.public_cert_path(key) is None
+    assert tls.ca_bundle_path(key) is None
+    assert tls.java_truststore_path(key) is None
+
+
+def test_certificates_are_extracted_without_cryptography_too(tmp_path, monkeypatch):
+    """cryptography is an optional dependency; the stdlib path must also drop the key."""
+    import sys
+
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    combined, cert_text = _combined_pem(tmp_path)
+    monkeypatch.setitem(sys.modules, "cryptography", None)
+    path = tls.public_cert_path(combined)
+    text = open(path).read()
+    assert "PRIVATE KEY" not in text and cert_text.strip() in text
+
+
+def test_generated_cert_names_ministacks_own_container_addresses(tmp_path, monkeypatch):
+    """ECS and AgentCore containers on MiniStack's network get AWS_ENDPOINT_URL with its address there."""
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    monkeypatch.setattr(tls, "_own_addresses", lambda: ["172.18.0.5"])
+    cert_path, _key = tls.resolve_tls_material()
+    assert "IP Address:172.18.0.5" in _san_of(cert_path)
+
+
+def test_own_addresses_are_read_once_so_a_network_attached_later_keeps_the_served_cert(tmp_path, monkeypatch):
+    """The gateway loads its certificate once, at start. An address MiniStack gains later (a network connected to
+    its container, such as a VPC code interpreter session's) must not change the names on the file, or the file
+    containers are given to trust stops being the certificate the gateway serves."""
+    import socket
+
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    monkeypatch.setattr(tls, "_in_container", lambda: True)
+    monkeypatch.setattr(tls, "_own_addresses_cache", None)
+    addresses = [["172.18.0.5"]]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, 0)) for a in addresses[0]])
+    cert_path, _key = tls.resolve_tls_material()
+    served = open(cert_path, "rb").read()
+    addresses[0] = ["172.18.0.5", "172.21.0.2"]
+    assert tls._own_addresses() == ["172.18.0.5"]
+    assert tls.resolve_tls_material()[0] == cert_path
+    assert open(cert_path, "rb").read() == served
+
+
+def test_own_addresses_are_none_outside_a_container(monkeypatch):
+    from ministack.core import tls
+
+    monkeypatch.setattr(tls, "_in_container", lambda: False)
+    assert tls._own_addresses() == []
