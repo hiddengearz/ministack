@@ -715,6 +715,28 @@ def test_generated_cert_names_ministacks_own_container_addresses(tmp_path, monke
     assert "IP Address:172.18.0.5" in _san_of(cert_path)
 
 
+def test_own_addresses_are_read_once_so_a_network_attached_later_keeps_the_served_cert(tmp_path, monkeypatch):
+    """The gateway loads its certificate once, at start. An address MiniStack gains later (a network connected to
+    its container, such as a VPC code interpreter session's) must not change the names on the file, or the file
+    containers are given to trust stops being the certificate the gateway serves."""
+    import socket
+
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    monkeypatch.setattr(tls, "_in_container", lambda: True)
+    monkeypatch.setattr(tls, "_own_addresses_cache", None)
+    addresses = [["172.18.0.5"]]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, 0)) for a in addresses[0]])
+    cert_path, _key = tls.resolve_tls_material()
+    served = open(cert_path, "rb").read()
+    addresses[0] = ["172.18.0.5", "172.21.0.2"]
+    assert tls._own_addresses() == ["172.18.0.5"]
+    assert tls.resolve_tls_material()[0] == cert_path
+    assert open(cert_path, "rb").read() == served
+
+
 def test_own_addresses_are_none_outside_a_container(monkeypatch):
     from ministack.core import tls
 

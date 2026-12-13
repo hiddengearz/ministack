@@ -119,18 +119,28 @@ def _in_container() -> bool:
     return os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
 
 
+_own_addresses_cache: "list[str] | None" = None
+
+
 def _own_addresses() -> "list[str]":
     """MiniStack's own IPv4 addresses when it runs in a container: ECS and AgentCore containers on its
-    network get AWS_ENDPOINT_URL with its address there."""
+    network get AWS_ENDPOINT_URL with its address there.
+
+    Read once: the gateway loads its certificate at start, so an address gained later (a network connected to
+    MiniStack's container) must not change the names the certificate file needs, or it would be regenerated and
+    stop being the certificate the gateway serves."""
+    global _own_addresses_cache
     import socket
 
     if not _in_container():
         return []
-    try:
-        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
-    except OSError:
-        return []
-    return [a for a in dict.fromkeys(info[4][0] for info in infos) if not a.startswith("127.")]
+    if _own_addresses_cache is None:
+        try:
+            infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+        except OSError:
+            return []
+        _own_addresses_cache = [a for a in dict.fromkeys(info[4][0] for info in infos) if not a.startswith("127.")]
+    return list(_own_addresses_cache)
 
 
 def _generated_cert_ips() -> "list[str]":
