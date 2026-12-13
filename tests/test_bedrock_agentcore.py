@@ -2002,8 +2002,9 @@ def _ci_error(response):
     return status, headers["x-amzn-errortype"], json.loads(payload)["message"]
 
 
-def _fake_ci_docker(monkeypatch):
-    """A Docker client that records containers, execs and archives, and runs nothing."""
+def _fake_ci_docker(monkeypatch, ministack_network=None):
+    """A Docker client that records containers, execs and archives, and runs nothing. With `ministack_network`,
+    MiniStack itself runs in a container on that network."""
     created, removed, execs, archives = [], [], [], []
 
     class Container:
@@ -2027,6 +2028,12 @@ def _fake_ci_docker(monkeypatch):
             return True
 
     class Containers:
+        def get(self, _name):
+            if not ministack_network:
+                raise RuntimeError("MiniStack is not in Docker")
+            return types.SimpleNamespace(reload=lambda: None, attrs={"NetworkSettings": {"Networks": {
+                ministack_network: {"IPAddress": "172.30.0.2"}}}})
+
         def create(self, image, **kwargs):
             container = Container({"image": image, **kwargs})
             created.append(container)
@@ -2167,6 +2174,27 @@ def test_ci_session_container_follows_the_network_mode(monkeypatch, network, exp
         kwargs = created[0].kwargs
         assert kwargs.get("network_mode") == expect.get("network_mode")
         assert "network" not in kwargs
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+@pytest.mark.parametrize("network,expect", [
+    ({"networkMode": "SANDBOX"}, {"network_mode": "none"}),
+    ({"networkMode": "VPC", "vpcConfig": {"subnets": ["subnet-1"], "securityGroups": ["sg-1"]}},
+     {"network_mode": "none"}),
+    ({"networkMode": "PUBLIC"}, {"network": "ministack-net"}),
+])
+def test_ci_session_network_when_ministack_runs_in_docker(monkeypatch, network, expect):
+    """MiniStack's own network reaches every container on it and the internet, which a SANDBOX session must not
+    (a real one could not resolve example.com) and a VPC one only as its security groups and routes allow. Neither
+    is emulated, so both get no network even when MiniStack is in Docker; only PUBLIC joins its network."""
+    created, _, _, _ = _fake_ci_docker(monkeypatch, ministack_network="ministack-net")
+    monkeypatch.delenv("DOCKER_NETWORK", raising=False)
+    cid = _ci_record(network)
+    try:
+        _ci_session(cid)
+        kwargs = created[0].kwargs
+        assert {key: kwargs[key] for key in ("network", "network_mode", "dns") if key in kwargs} == expect
     finally:
         agentcore._delete_code_interpreter(cid)
 
@@ -2430,6 +2458,19 @@ def test_ci_tools_run_in_a_real_session_container(monkeypatch):
         _, net = _ci_tool(cid, sid, "startCommandExecution", {"command": (
             "python3 -c \"import socket; socket.getaddrinfo('example.com', 443)\"")})
         assert _poll_task(cid, sid, net["structuredContent"]["taskId"])["structuredContent"]["taskStatus"] == "failed"
+        import docker
+        peer = docker.from_env().containers.run(_CI_TEST_IMAGE, ["python3", "-m", "http.server", "8080"],
+                                                detach=True, remove=True, labels={"ministack-test": "ci-peer"})
+        try:
+            peer.reload()
+            address = next(iter(peer.attrs["NetworkSettings"]["Networks"].values()))["IPAddress"]
+            _, reach = _ci_tool(cid, sid, "startCommandExecution", {"command": (
+                f"python3 -c \"import socket; socket.create_connection(('{address}', 8080), timeout=3)\"")})
+            assert _poll_task(cid, sid, reach["structuredContent"]["taskId"])["structuredContent"]["taskStatus"] == "failed"
+            # The peer itself answers from outside the session, so the refusal is the session's network.
+            assert peer.exec_run(["python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), timeout=3)"]).exit_code == 0
+        finally:
+            peer.remove(force=True)
 
         _, sleeping = _ci_tool(cid, sid, "startCommandExecution", {"command": "sleep 60; echo done"})
         task_id = sleeping["structuredContent"]["taskId"]
