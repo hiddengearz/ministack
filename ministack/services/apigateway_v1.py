@@ -90,6 +90,7 @@ Custom domains:
   the stage from the remaining request path).
 """
 
+import asyncio
 import base64
 import copy
 import datetime
@@ -122,7 +123,6 @@ from ministack.services.apigateway import (
     _b64url_decode,
     _fetch_jwks,
     _resolve_jwks_url,
-    _timeout_from_env,
     _urlopen_async,
     _verify_rs256_signature,
 )
@@ -135,7 +135,8 @@ def _now_unix():
     return int(time.time())
 
 logger = logging.getLogger("apigateway_v1")
-_PROXY_TIMEOUT_SECONDS = _timeout_from_env("MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS", 30.0)
+# timeoutInMillis when an integration carries none (AWS default).
+_DEFAULT_INTEGRATION_TIMEOUT_MILLIS = 29000
 
 # ---- Module-level state ----
 # Per-resource state is scoped by account and region so same identifiers in
@@ -3698,15 +3699,31 @@ async def _invoke_http_proxy_v1(integration, path, method, headers, body, query_
     for k, v in headers.items():
         if k.lower() not in ("host", "content-length"):
             req.add_header(k, v)
+    # The integration's timeoutInMillis bounds the whole backend call, not
+    # each socket read, so a backend that trickles bytes still times out.
+    timeout_seconds = _integration_timeout_seconds(integration)
     try:
-        status, resp_headers_raw, resp_body = await _urlopen_async(req, _PROXY_TIMEOUT_SECONDS)
+        status, resp_headers_raw, resp_body = await asyncio.wait_for(
+            _urlopen_async(req, timeout_seconds), timeout_seconds)
         resp_headers = {"Content-Type": resp_headers_raw.get("Content-Type", "application/json")}
         return status, resp_headers, resp_body
     except urllib.error.HTTPError as e:
         return e.code, {"Content-Type": "application/json"}, e.read()
-    except Exception:
+    except Exception as e:
+        if isinstance(e, (asyncio.TimeoutError, TimeoutError)) or isinstance(
+                getattr(e, "reason", None), TimeoutError):
+            return _gw_error("INTEGRATION_TIMEOUT", "Endpoint request timed out")
         # An unresolvable or unreachable backend.
         return _gw_error("API_CONFIGURATION_ERROR", "Internal server error")
+
+
+def _integration_timeout_seconds(integration):
+    """timeoutInMillis in seconds; UpdateIntegration stores the patch value as a string."""
+    try:
+        millis = int(integration.get("timeoutInMillis") or _DEFAULT_INTEGRATION_TIMEOUT_MILLIS)
+    except (TypeError, ValueError):
+        millis = _DEFAULT_INTEGRATION_TIMEOUT_MILLIS
+    return (millis if millis > 0 else _DEFAULT_INTEGRATION_TIMEOUT_MILLIS) / 1000
 
 
 def _invoke_mock_v1(integration):
