@@ -2033,6 +2033,27 @@ def _fake_ci_docker(monkeypatch, ministack_network=None):
     """A Docker client that records containers, execs and archives, and runs nothing. With `ministack_network`,
     MiniStack itself runs in a container on that network."""
     created, removed, execs, archives = [], [], [], []
+    networks = []
+    me = types.SimpleNamespace(id="ministack-self", reload=lambda: None, attrs={"NetworkSettings": {"Networks": {
+        ministack_network: {"IPAddress": "172.30.0.2"}}}})
+
+    class Network:
+        def __init__(self, name, kwargs):
+            self.name, self.kwargs, self.connected, self.disconnected, self.removed = name, kwargs, [], [], False
+
+        def connect(self, container, **kwargs):
+            self.connected.append((getattr(container, "id", container), kwargs))
+
+        def disconnect(self, container, **kwargs):
+            self.disconnected.append(getattr(container, "id", container))
+
+        def remove(self):
+            self.removed = True
+
+    def create_network(name, **kwargs):
+        network = Network(name, kwargs)
+        networks.append(network)
+        return network
 
     class Container:
         status = "running"
@@ -2058,8 +2079,7 @@ def _fake_ci_docker(monkeypatch, ministack_network=None):
         def get(self, _name):
             if not ministack_network:
                 raise RuntimeError("MiniStack is not in Docker")
-            return types.SimpleNamespace(reload=lambda: None, attrs={"NetworkSettings": {"Networks": {
-                ministack_network: {"IPAddress": "172.30.0.2"}}}})
+            return me
 
         def create(self, image, **kwargs):
             container = Container({"image": image, **kwargs})
@@ -2082,7 +2102,9 @@ def _fake_ci_docker(monkeypatch, ministack_network=None):
             return {"ExitCode": 0, "Running": False}
 
     client = types.SimpleNamespace(containers=Containers(), api=Api(), ping=lambda: True,
-                                   images=types.SimpleNamespace(pull=lambda image: None))
+                                   images=types.SimpleNamespace(pull=lambda image: None),
+                                   networks=types.SimpleNamespace(create=create_network))
+    _fake_ci_docker.networks = networks
     monkeypatch.setitem(sys.modules, "docker", types.SimpleNamespace(
         errors=types.SimpleNamespace(ImageNotFound=type("ImageNotFound", (Exception,), {})),
         from_env=lambda **_kwargs: client))
@@ -2207,14 +2229,12 @@ def test_ci_session_container_follows_the_network_mode(monkeypatch, network, exp
 
 @pytest.mark.parametrize("network,expect", [
     ({"networkMode": "SANDBOX"}, {"network_mode": "none"}),
-    ({"networkMode": "VPC", "vpcConfig": {"subnets": ["subnet-1"], "securityGroups": ["sg-1"]}},
-     {"network_mode": "none"}),
     ({"networkMode": "PUBLIC"}, {"network": "ministack-net"}),
 ])
 def test_ci_session_network_when_ministack_runs_in_docker(monkeypatch, network, expect):
     """MiniStack's own network reaches every container on it and the internet, which a SANDBOX session must not
-    (a real one could not resolve example.com) and a VPC one only as its security groups and routes allow. Neither
-    is emulated, so both get no network even when MiniStack is in Docker; only PUBLIC joins its network."""
+    (a real one could not resolve example.com): it gets no network even when MiniStack is in Docker. Only PUBLIC
+    joins MiniStack's network."""
     created, _, _, _ = _fake_ci_docker(monkeypatch, ministack_network="ministack-net")
     monkeypatch.delenv("DOCKER_NETWORK", raising=False)
     cid = _ci_record(network)
@@ -2224,6 +2244,52 @@ def test_ci_session_network_when_ministack_runs_in_docker(monkeypatch, network, 
         assert {key: kwargs[key] for key in ("network", "network_mode", "dns") if key in kwargs} == expect
     finally:
         agentcore._delete_code_interpreter(cid)
+
+
+_CI_VPC = {"networkMode": "VPC", "vpcConfig": {"subnets": ["subnet-1"], "securityGroups": ["sg-1"]}}
+
+
+def test_ci_vpc_session_gets_an_internal_network_shared_only_with_ministack(monkeypatch):
+    """On AWS a VPC session reaches S3 through the customer's VPC (an endpoint or a NAT). Here its own internal
+    network holds only it and MiniStack, under MiniStack's advertised host name; the network goes with the session."""
+    created, removed, _, _ = _fake_ci_docker(monkeypatch, ministack_network="ministack-net")
+    monkeypatch.setenv("HOSTNAME", "ministack-self")
+    monkeypatch.setenv("MINISTACK_HOST", "ministack")
+    cid = _ci_record(_CI_VPC)
+    try:
+        sid = _ci_session(cid)
+        [network] = _fake_ci_docker.networks
+        assert network.name == f"ministack-ci-{sid.lower()}"
+        assert network.kwargs["internal"] is True and network.kwargs["driver"] == "bridge"
+        assert network.kwargs["labels"]["ministack.agentcore.code-interpreter-session"] == sid
+        assert network.connected == [("ministack-self", {"aliases": ["ministack"]})]
+        kwargs = created[0].kwargs
+        assert kwargs["network"] == network.name and "network_mode" not in kwargs
+        assert _ci_stop(cid, sid)[0] == 200
+        assert removed == [created[0].id]
+        assert network.disconnected == ["ministack-self"] and network.removed
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+def test_ci_vpc_session_has_no_network_when_ministack_runs_on_the_host(monkeypatch):
+    created, _, _, _ = _fake_ci_docker(monkeypatch)
+    cid = _ci_record(_CI_VPC)
+    try:
+        _ci_session(cid)
+        assert created[0].kwargs["network_mode"] == "none" and _fake_ci_docker.networks == []
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+def test_ci_vpc_network_goes_when_the_interpreter_is_deleted(monkeypatch):
+    _fake_ci_docker(monkeypatch, ministack_network="ministack-net")
+    monkeypatch.setenv("HOSTNAME", "ministack-self")
+    cid = _ci_record(_CI_VPC)
+    _ci_session(cid)
+    agentcore._delete_code_interpreter(cid)
+    [network] = _fake_ci_docker.networks
+    assert network.removed
 
 
 def test_ci_public_session_joins_docker_network(monkeypatch):
@@ -2434,6 +2500,51 @@ def _docker_available():
 
 
 _CI_TEST_IMAGE = "public.ecr.aws/docker/library/python:3.13-slim"
+
+
+@pytest.mark.data_plane
+@pytest.mark.skipif(not _docker_available(), reason="needs a Docker daemon")
+def test_ci_vpc_session_reaches_only_ministack_by_name(monkeypatch):
+    """A container stands in for MiniStack (HOSTNAME names it, as inside MiniStack's own container). A VPC session
+    reaches it as `ministack`, and neither a public host nor a container beside it."""
+    import docker
+    client = docker.from_env()
+    serve = ["python3", "-m", "http.server", "4566"]
+    standin = client.containers.run(_CI_TEST_IMAGE, serve, detach=True, remove=True,
+                                    labels={"ministack-test": "ci-standin"})
+    peer = client.containers.run(_CI_TEST_IMAGE, serve, detach=True, remove=True,
+                                 labels={"ministack-test": "ci-peer"})
+    monkeypatch.setenv("AGENTCORE_CODE_INTERPRETER_IMAGE", _CI_TEST_IMAGE)
+    monkeypatch.setenv("HOSTNAME", standin.id)
+    monkeypatch.setenv("MINISTACK_HOST", "ministack")
+    monkeypatch.setattr(agentcore, "_docker", None)
+    cid = _ci_record(_CI_VPC)
+    try:
+        peer.reload()
+        peer_address = next(iter(peer.attrs["NetworkSettings"]["Networks"].values()))["IPAddress"]
+        sid = _ci_session(cid)
+
+        def outcome(code):
+            _, started = _ci_tool(cid, sid, "startCommandExecution", {"command": f'python3 -c "{code}"'})
+            return _poll_task(cid, sid, started["structuredContent"]["taskId"])["structuredContent"]["taskStatus"]
+
+        for _ in range(20):  # the stand-in's server may still be starting
+            if outcome("import urllib.request; urllib.request.urlopen('http://ministack:4566/', timeout=3)") == "completed":
+                break
+            time.sleep(0.5)
+        else:
+            raise AssertionError("the VPC session did not reach MiniStack by name")
+        assert outcome("import socket; socket.getaddrinfo('example.com', 443)") == "failed"
+        assert outcome(f"import socket; socket.create_connection(('{peer_address}', 4566), timeout=3)") == "failed"
+        network = f"ministack-ci-{sid.lower()}"
+        assert _ci_stop(cid, sid)[0] == 200
+        assert client.networks.list(names=[network]) == []
+        standin.reload()
+        assert network not in standin.attrs["NetworkSettings"]["Networks"]
+    finally:
+        agentcore._delete_code_interpreter(cid)
+        standin.remove(force=True)
+        peer.remove(force=True)
 
 
 def _poll_task(cid, sid, task_id, limit=60):

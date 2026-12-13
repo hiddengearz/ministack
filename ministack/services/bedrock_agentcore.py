@@ -152,7 +152,7 @@ def _restore_code_interpreter_sessions(saved):
     """A session's container does not outlive the process, so a restored session is over."""
     with _container_lock:
         for container in _ci_containers.values():
-            _remove_container(container)
+            _ci_remove(container)
         _ci_containers.clear()
         _ci_tasks.clear()
         _ci_sessions.clear()
@@ -187,8 +187,10 @@ def _migrate_legacy_arns():
 
 def reset():
     with _container_lock:
-        for container in list(_containers.values()) + list(_ci_containers.values()):
+        for container in _containers.values():
             _remove_container(container)
+        for container in _ci_containers.values():
+            _ci_remove(container)
         _containers.clear()
         _ci_containers.clear()
         _ci_tasks.clear()
@@ -2484,6 +2486,8 @@ def _stop_runtime_session(runtime_arn, headers, body, query_params=None):
 # only carries what commands there rely on: a shell, Python 3 and Node.js. The session's user, working
 # directory, terminal output and every message below are what a real AWS session answered.
 
+# A host name MiniStack advertises (MINISTACK_HOST): a VPC session resolves it to MiniStack on its own network.
+_CI_ALIAS_RE = re.compile(r"(?=.*[a-z])[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
 _CI_DEFAULT_IMAGE = "public.ecr.aws/docker/library/node:24-bookworm"
 _CI_USER = "991:991"
 _CI_HOME = "/opt/amazon/genesis1p-tools/var"
@@ -2511,13 +2515,33 @@ def _ci_key(session_id):
     return get_account_id(), get_region(), session_id
 
 
+def _ci_remove_network(network):
+    """Take MiniStack off a VPC session's network, then remove it."""
+    try:
+        network.disconnect(network._ministack_member, force=True)
+    except Exception as error:
+        logger.debug("code interpreter: could not disconnect MiniStack from %s: %s", network.name, error)
+    try:
+        network.remove()
+    except Exception as error:
+        logger.warning("code interpreter: could not remove network %s: %s", network.name, error)
+
+
+def _ci_remove(container):
+    """A session's container, and its VPC network when it has one."""
+    _remove_container(container)
+    network = getattr(container, "_ministack_network", None)
+    if network is not None:
+        _ci_remove_network(network)
+
+
 def _ci_end(record, key):
     """Terminate one session: its container and its tasks go, its record stays (AWS still lists it)."""
     record["status"] = "TERMINATED"
     record["lastUpdatedAt"] = now_iso()
     container = _ci_containers.pop(key, None)
     if container is not None:
-        _remove_container(container)
+        _ci_remove(container)
     _ci_tasks.pop(key, None)
 
 
@@ -2542,7 +2566,7 @@ def _ci_forget_sessions(code_interpreter_id):
                 key = _ci_key(session_id)
                 container = _ci_containers.pop(key, None)
                 if container is not None:
-                    _remove_container(container)
+                    _ci_remove(container)
                 _ci_tasks.pop(key, None)
                 _ci_sessions.pop(session_id, None)
 
@@ -2592,20 +2616,34 @@ def _ci_start_container(interpreter, session_id):
     environment = {}
     run_kwargs = {"entrypoint": ["/bin/sh", "-c"], "command": ["while :; do sleep 3600; done"],
                   "labels": labels, "init": True, "environment": environment}
-    ministack_network = None
+    self_container = ministack_network = None
     try:
         self_container = client.containers.get(os.environ.get("HOSTNAME", ""))
         self_container.reload()
         ministack_network = next(iter(self_container.attrs["NetworkSettings"]["Networks"]), None)
     except Exception:
-        pass  # MiniStack is running directly on the host.
-    # PUBLIC reaches the internet. A SANDBOX session reaches only Amazon S3 on AWS, and a VPC one what its security
-    # groups and routes allow; MiniStack's network would give either every container on it and the internet, so
-    # both get no network.
-    if interpreter.get("networkConfiguration", {}).get("networkMode") == "PUBLIC":
+        self_container = None  # MiniStack is running directly on the host.
+    # PUBLIC reaches the internet. A VPC session reaches S3 through the customer's VPC (an endpoint or a NAT): here
+    # its own internal network holds only it and MiniStack, under MiniStack's advertised name, and no other container
+    # or the internet. A SANDBOX session gets no network, and so does a VPC one when MiniStack runs on the host.
+    mode = interpreter.get("networkConfiguration", {}).get("networkMode")
+    session_network = None
+    if mode == "PUBLIC":
         network = os.environ.get("DOCKER_NETWORK") or ministack_network
         if network:
             run_kwargs["network"] = network
+    elif mode == "VPC" and self_container is not None:
+        host = os.environ.get("MINISTACK_HOST", "").strip().lower().rsplit(":", 1)[0]
+        aliases = ["ministack"] + ([host] if _CI_ALIAS_RE.fullmatch(host) and host not in ("ministack", "localhost") else [])
+        session_network = client.networks.create(f"ministack-ci-{session_id.lower()}", driver="bridge",
+                                                 internal=True, labels=labels)
+        session_network._ministack_member = self_container.id
+        try:
+            session_network.connect(self_container, aliases=aliases)
+        except Exception:
+            _ci_remove_network(session_network)
+            raise
+        run_kwargs["network"] = session_network.name
     else:
         run_kwargs["network_mode"] = "none"
     # Under USE_SSL the session trusts the gateway's certificate, as a Lambda container does.
@@ -2628,11 +2666,14 @@ def _ci_start_container(interpreter, session_id):
         if code != 0:
             raise RuntimeError(f"could not prepare the session directory: {output.strip()}")
         container._ministack_shell = output.strip().splitlines()[-1]
+        container._ministack_network = session_network
     except Exception:
         if container is not None:
             _remove_container(container)
         else:
             _remove_orphan_containers(client, labels)
+        if session_network is not None:
+            _ci_remove_network(session_network)
         raise
     return container
 
