@@ -2594,6 +2594,51 @@ def test_apigwv1_http_proxy_substitutes_path_params_and_forwards_query(monkeypat
         apigw_v1_mod._delete_rest_api(api_id)
 
 
+def test_apigwv1_http_proxy_maps_integration_request_headers(monkeypatch):
+    """HTTP_PROXY sends the integration's header mappings: a static 'value', a method request header, a query
+    string value. A mapped header replaces one of the same name the client sent, so a client cannot set it."""
+    import asyncio
+
+    from ministack.services import apigateway as apigw_mod
+    from ministack.services import apigateway_v1 as apigw_v1_mod
+
+    captured = {}
+
+    def _capture(req, _timeout_seconds):
+        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+        return 200, {"Content-Type": "application/json"}, b'{"ok": true}'
+
+    monkeypatch.setattr(apigw_mod, "_urlopen_sync", _capture)
+    status, _headers, body = apigw_v1_mod._create_rest_api({"name": "qa-v1-httpproxy-headers"})
+    api_id = json.loads(body)["id"]
+    try:
+        root = next(r for r in json.loads(apigw_v1_mod._get_resources(api_id, {})[2])["item"] if r["path"] == "/")
+        apigw_v1_mod._put_method(api_id, root["id"], "POST", {"authorizationType": "NONE"})
+        status, _headers, _body = apigw_v1_mod._put_integration(api_id, root["id"], "POST", {
+            "type": "HTTP_PROXY", "httpMethod": "POST", "uri": "http://upstream.test/v1",
+            "requestParameters": {
+                "integration.request.header.x-origin-verify": "'the-shared-secret'",
+                "integration.request.header.x-caller": "method.request.header.x-who",
+                "integration.request.header.x-mode": "method.request.querystring.mode",
+            },
+        })
+        assert status == 201
+        apigw_v1_mod._create_deployment(api_id, {"stageName": "test"})
+
+        status, _headers, _body = asyncio.run(apigw_v1_mod.handle_execute(
+            api_id, "test", "POST", "/",
+            {"host": "test", "x-who": "alice", "x-origin-verify": "forged", "content-type": "application/json"},
+            b"{}", {"mode": ["fast"]}))
+
+        assert status == 200
+        assert captured["headers"]["x-origin-verify"] == "the-shared-secret"
+        assert captured["headers"]["x-caller"] == "alice"
+        assert captured["headers"]["x-mode"] == "fast"
+        assert captured["headers"]["x-who"] == "alice"
+    finally:
+        apigw_v1_mod._delete_rest_api(api_id)
+
+
 def test_apigwv1_http_proxy_timeout_is_configurable(monkeypatch):
     """`_timeout_from_env` honours the env var and falls back on bad input.
     Tested directly instead of via importlib.reload so the suite-wide
