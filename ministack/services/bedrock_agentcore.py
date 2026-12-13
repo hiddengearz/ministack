@@ -11,7 +11,11 @@ Covers the two AgentCore services, which both sign as ``bedrock-agentcore``:
     ListAgentRuntimeEndpoints, UpdateAgentRuntimeEndpoint,
     DeleteAgentRuntimeEndpoint, PutResourcePolicy, GetResourcePolicy,
     DeleteResourcePolicy.
-  * ``bedrock-agentcore`` (rest-json) — data plane: InvokeAgentRuntime and
+  * ``bedrock-agentcore`` (rest-json) — data plane: InvokeAgentRuntime,
+    Code Interpreter sessions (StartCodeInterpreterSession,
+    GetCodeInterpreterSession, ListCodeInterpreterSessions,
+    StopCodeInterpreterSession, InvokeCodeInterpreter with writeFiles,
+    startCommandExecution, getTask and stopTask), and
     the short-term/long-term Memory data plane: CreateEvent, GetEvent,
     ListEvents, DeleteEvent, ListActors, ListSessions,
     BatchCreateMemoryRecords, BatchUpdateMemoryRecords,
@@ -57,6 +61,7 @@ from ministack.core.iam_actions import agentcore_qualifier, agentcore_runtime_ro
 from ministack.core.responses import (
     AccountRegionScopedDict,
     StreamingResponse,
+    apply_image_prefix,
     error_response_json,
     get_account_id,
     get_region,
@@ -80,12 +85,16 @@ _memories = AccountRegionScopedDict()    # memoryId -> memory record
 _memory_events = AccountRegionScopedDict()   # memoryId -> {actorId -> {sessionId -> session}}
 _memory_records = AccountRegionScopedDict()  # memoryId -> {memoryRecordId -> record}
 _containers = {}  # (account, region, runtime id, version, session id or "") -> Docker container
+_ci_sessions = AccountRegionScopedDict()  # code interpreter sessionId -> session record
+_ci_containers = {}  # (account, region, code interpreter session id) -> Docker container
+_ci_tasks = {}  # (account, region, code interpreter session id) -> {taskId -> command task}
 _container_lock = threading.RLock()
 
 
 def _live_container_ids():
-    """Running runtimes; any other stopped agentcore container is the reaper's."""
-    return {getattr(c, "id", None) for c in list(_containers.values())} - {None}
+    """Running runtimes and code interpreter sessions; any other stopped agentcore container is the reaper's."""
+    containers = list(_containers.values()) + list(_ci_containers.values())
+    return {getattr(c, "id", None) for c in containers} - {None}
 
 
 container_reaper.register_live_ids("agentcore", _live_container_ids)
@@ -104,6 +113,7 @@ def get_state():
         "memories": _memories,
         "memoryEvents": _memory_events,
         "memoryRecords": _memory_records,
+        "codeInterpreterSessions": _ci_sessions,
     })
 
 
@@ -128,6 +138,7 @@ def _restore_state(data):
     _memories.update(data.get("memories", {}))
     _memory_events.update(data.get("memoryEvents", {}))
     _memory_records.update(data.get("memoryRecords", {}))
+    _restore_code_interpreter_sessions(data.get("codeInterpreterSessions", {}))
     _migrate_legacy_arns()
     # Backfill one snapshot for state written before version history existed.
     for runtime in _runtimes._data.values():
@@ -135,6 +146,21 @@ def _restore_state(data):
             runtime["_versions"] = {
                 runtime.get("agentRuntimeVersion", "1"): _version_snapshot(runtime)
             }
+
+
+def _restore_code_interpreter_sessions(saved):
+    """A session's container does not outlive the process, so a restored session is over."""
+    with _container_lock:
+        for container in _ci_containers.values():
+            _remove_container(container)
+        _ci_containers.clear()
+        _ci_tasks.clear()
+        _ci_sessions.clear()
+        _ci_sessions.update(saved)
+        for record in _ci_sessions.all_values():
+            if record.get("status") == "READY":
+                record["status"] = "TERMINATED"
+                record["lastUpdatedAt"] = now_iso()
 
 
 def _migrate_legacy_arns():
@@ -161,9 +187,12 @@ def _migrate_legacy_arns():
 
 def reset():
     with _container_lock:
-        for container in _containers.values():
+        for container in list(_containers.values()) + list(_ci_containers.values()):
             _remove_container(container)
         _containers.clear()
+        _ci_containers.clear()
+        _ci_tasks.clear()
+    _ci_sessions.clear()
     _runtimes.clear()
     _endpoints.clear()
     _resource_policies.clear()
@@ -1544,8 +1573,7 @@ def _delete_agent_runtime(runtime_id):
 
 
 # ---------------------------------------------------------------------------
-# Control plane — Code Interpreter (custom). The sandbox data plane
-# (StartCodeInterpreterSession / InvokeCodeInterpreter) is not emulated.
+# Control plane — Code Interpreter (custom). Its sessions are further down.
 # ---------------------------------------------------------------------------
 
 _CODE_INTERPRETER_NETWORK_MODES = ("PUBLIC", "SANDBOX", "VPC")
@@ -1656,6 +1684,7 @@ def _delete_code_interpreter(code_interpreter_id):
         return error
     if _code_interpreters.get(code_interpreter_id) is None:
         return _code_interpreter_not_found(code_interpreter_id)
+    _ci_forget_sessions(code_interpreter_id)
     _code_interpreters.pop(code_interpreter_id, None)
     return json_response({
         "codeInterpreterId": code_interpreter_id,
@@ -2418,6 +2447,457 @@ def _stop_runtime_session(runtime_arn, headers, body, query_params=None):
 
 
 # ---------------------------------------------------------------------------
+# Data plane — Code Interpreter sessions on custom code interpreters
+# ---------------------------------------------------------------------------
+# AWS runs each session in its own microVM; here each session is one Docker container of
+# AGENTCORE_CODE_INTERPRETER_IMAGE. AWS publishes no image of its managed environment, so the default
+# only carries what commands there rely on: a shell, Python 3 and Node.js. The session's user, working
+# directory, terminal output and every message below are what a real AWS session answered.
+
+_CI_DEFAULT_IMAGE = "public.ecr.aws/docker/library/node:24-bookworm"
+_CI_USER = "991:991"
+_CI_HOME = "/opt/amazon/genesis1p-tools/var"
+_CI_DEFAULT_TIMEOUT = 900
+_CI_TIMEOUT_RANGE = (1, 28800)
+_CI_NAME_LENGTH = (1, 100)
+_CI_SESSION_ID_RE = re.compile(r"[0-9a-zA-Z]{1,40}")
+_CI_CLIENT_TOKEN_RE = re.compile(r"[a-zA-Z0-9](-*[a-zA-Z0-9]){0,256}")
+_CI_TOOLS = ("executeCode", "executeCommand", "readFiles", "listFiles", "removeFiles", "writeFiles",
+             "startCommandExecution", "getTask", "stopTask")
+_CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def _ci_clock():
+    return time.time()
+
+
+def _ci_session_id():
+    """26 characters of Crockford base32 (a millisecond timestamp, then 80 random bits), the form AWS answers."""
+    value = (int(_ci_clock() * 1000) << 80) | secrets.randbits(80)
+    return "".join(_CROCKFORD[(value >> shift) & 31] for shift in range(125, -1, -5))
+
+
+def _ci_key(session_id):
+    return get_account_id(), get_region(), session_id
+
+
+def _ci_end(record, key):
+    """Terminate one session: its container and its tasks go, its record stays (AWS still lists it)."""
+    record["status"] = "TERMINATED"
+    record["lastUpdatedAt"] = now_iso()
+    container = _ci_containers.pop(key, None)
+    if container is not None:
+        _remove_container(container)
+    _ci_tasks.pop(key, None)
+
+
+def _ci_expire():
+    """sessionTimeoutSeconds is a time-to-live from the start, whatever the activity. Runs on each session call."""
+    now = _ci_clock()
+    with _container_lock:
+        for key, record in _ci_sessions.all_items():
+            if record["status"] == "READY" and now >= record["_expiresAt"]:
+                _ci_end(record, key)
+
+
+def _ci_forget_sessions(code_interpreter_id):
+    with _container_lock:
+        for session_id, record in _ci_sessions.items():
+            if record["codeInterpreterIdentifier"] == code_interpreter_id:
+                key = _ci_key(session_id)
+                container = _ci_containers.pop(key, None)
+                if container is not None:
+                    _remove_container(container)
+                _ci_tasks.pop(key, None)
+                _ci_sessions.pop(session_id, None)
+
+
+def _ci_interpreter(code_interpreter_id):
+    error = _check_code_interpreter_id(code_interpreter_id)
+    if error:
+        return None, error
+    record = _code_interpreters.get(code_interpreter_id)
+    if record is None:
+        return None, _code_interpreter_not_found(code_interpreter_id)
+    return record, None
+
+
+def _ci_session_arg(query_params):
+    session_id = _agentcore_query_value(query_params, "sessionId")
+    if not isinstance(session_id, str) or not _CI_SESSION_ID_RE.fullmatch(session_id):
+        return None, _validation(
+            f"1 validation error detected: Value '{session_id}' at 'sessionId' failed to satisfy constraint: "
+            f"Member must satisfy regular expression pattern: {_CI_SESSION_ID_RE.pattern}")
+    return session_id, None
+
+
+def _ci_session_for(code_interpreter_id, session_id):
+    record = _ci_sessions.get(session_id)
+    return record if record and record["codeInterpreterIdentifier"] == code_interpreter_id else None
+
+
+def _ci_root_exec(client, container, script):
+    exec_id = client.api.exec_create(container.id, ["/bin/sh", "-c", script], user="0")["Id"]
+    output = client.api.exec_start(exec_id) or b""
+    return client.api.exec_inspect(exec_id).get("ExitCode"), output.decode("utf-8", "replace")
+
+
+def _ci_start_container(interpreter, session_id):
+    client = _docker_client()
+    if client is None:
+        raise RuntimeError("code interpreter sessions run in Docker containers, which need Docker access")
+    import docker
+
+    image = apply_image_prefix(os.environ.get("AGENTCORE_CODE_INTERPRETER_IMAGE") or _CI_DEFAULT_IMAGE)
+    labels = container_reaper.own_labels("agentcore", **{
+        "ministack.agentcore.code-interpreter": interpreter["codeInterpreterId"],
+        "ministack.agentcore.code-interpreter-session": session_id,
+        "ministack.agentcore.account": get_account_id(),
+        "ministack.agentcore.region": get_region()})
+    run_kwargs = {"entrypoint": ["/bin/sh", "-c"], "command": ["while :; do sleep 3600; done"],
+                  "labels": labels, "init": True}
+    # SANDBOX reaches only Amazon S3 on AWS and VPC only what its security groups allow; neither can be
+    # reproduced on a Docker network, so both get none. PUBLIC reaches the internet.
+    if interpreter.get("networkConfiguration", {}).get("networkMode") == "PUBLIC":
+        if os.environ.get("DOCKER_NETWORK"):
+            run_kwargs["network"] = os.environ["DOCKER_NETWORK"]
+    else:
+        run_kwargs["network_mode"] = "none"
+    container = None
+    try:
+        try:
+            container = client.containers.create(image, **run_kwargs)
+        except docker.errors.ImageNotFound:
+            client.images.pull(image)
+            container = client.containers.create(image, **run_kwargs)
+        container.start()
+        code, output = _ci_root_exec(client, container, (
+            f"mkdir -p {_CI_HOME} && chown {_CI_USER} {_CI_HOME} && "
+            "if [ -x /bin/bash ]; then echo /bin/bash; else echo /bin/sh; fi"))
+        if code != 0:
+            raise RuntimeError(f"could not prepare the session directory: {output.strip()}")
+        container._ministack_shell = output.strip().splitlines()[-1]
+    except Exception:
+        if container is not None:
+            _remove_container(container)
+        else:
+            _remove_orphan_containers(client, labels)
+        raise
+    return container
+
+
+def _ci_started(record):
+    return {key: record[key] for key in ("codeInterpreterIdentifier", "sessionId", "createdAt")}
+
+
+def _start_code_interpreter_session(code_interpreter_id, body):
+    interpreter, error = _ci_interpreter(code_interpreter_id)
+    if error:
+        return error
+    data = _parse_body(body)
+    name = data.get("name")
+    low, high = _CI_NAME_LENGTH
+    if name is not None and (not isinstance(name, str) or not low <= len(name) <= high):
+        return _validation(f"1 validation error detected: Value at 'name' failed to satisfy constraint: "
+                           f"Member must have length between {low} and {high}")
+    timeout = data.get("sessionTimeoutSeconds", _CI_DEFAULT_TIMEOUT)
+    low, high = _CI_TIMEOUT_RANGE
+    if isinstance(timeout, bool) or not isinstance(timeout, int) or not low <= timeout <= high:
+        return _validation(f"1 validation error detected: Value '{timeout}' at 'sessionTimeoutSeconds' failed to "
+                           f"satisfy constraint: Member must have value between {low} and {high}")
+    token = data.get("clientToken")
+    if token is not None and (not isinstance(token, str) or not 33 <= len(token) <= 256
+                              or not _CI_CLIENT_TOKEN_RE.fullmatch(token)):
+        return _validation("1 validation error detected: Value at 'clientToken' failed to satisfy constraint: "
+                           "Member must have length between 33 and 256")
+    request = json.dumps({"codeInterpreterIdentifier": code_interpreter_id, "name": name,
+                          "sessionTimeoutSeconds": timeout, "certificates": data.get("certificates"),
+                          "filesystemConfigurations": data.get("filesystemConfigurations")}, sort_keys=True)
+    with _container_lock:
+        _ci_expire()
+        if token is not None:
+            for existing in _ci_sessions.values():
+                if existing.get("_clientToken") == token:
+                    if existing["_request"] != request:
+                        return _conflict("Same client token used with different request parameters for "
+                                         f"resource id: {existing['sessionId']}")
+                    return json_response(_ci_started(existing))
+        session_id = _ci_session_id()
+        try:
+            container = _ci_start_container(interpreter, session_id)
+        except Exception as error:
+            logger.warning("Code interpreter session could not start: %s", error)
+            return error_response_json("InternalServerException",
+                                       f"Could not start the code interpreter session: {error}", 500)
+        now = now_iso()
+        record = {
+            "codeInterpreterIdentifier": code_interpreter_id,
+            "sessionId": session_id,
+            **({"name": name} if name is not None else {}),
+            "createdAt": now,
+            "lastUpdatedAt": now,
+            "sessionTimeoutSeconds": timeout,
+            "status": "READY",
+            **{field: copy.deepcopy(data[field]) for field in ("certificates", "filesystemConfigurations")
+               if data.get(field)},
+            "_expiresAt": _ci_clock() + timeout,
+            "_clientToken": token,
+            "_request": request,
+        }
+        _ci_sessions[session_id] = record
+        _ci_containers[_ci_key(session_id)] = container
+        _ci_tasks[_ci_key(session_id)] = {}
+    return json_response(_ci_started(record))
+
+
+def _get_code_interpreter_session(code_interpreter_id, query_params):
+    _, error = _ci_interpreter(code_interpreter_id)
+    if error:
+        return error
+    session_id, error = _ci_session_arg(query_params)
+    if error:
+        return error
+    _ci_expire()
+    record = _ci_session_for(code_interpreter_id, session_id)
+    if record is None:
+        return _not_found(f"Session not found: {session_id}")
+    return json_response({key: value for key, value in record.items()
+                          if not key.startswith("_") and key != "lastUpdatedAt"})
+
+
+def _list_code_interpreter_sessions(code_interpreter_id, body):
+    _, error = _ci_interpreter(code_interpreter_id)
+    if error:
+        return error
+    data = _parse_body(body)
+    status = data.get("status")
+    if status not in (None, "READY", "TERMINATED"):
+        return _validation("status must be READY or TERMINATED")
+    _ci_expire()
+    items = [{
+        key: record[key] for key in ("codeInterpreterIdentifier", "sessionId", "name", "status",
+                                     "createdAt", "lastUpdatedAt") if key in record
+    } for record in _ci_sessions.values()
+        if record["codeInterpreterIdentifier"] == code_interpreter_id and status in (None, record["status"])]
+    page, error = _paginate_agentcore_results(
+        items, {key: data[key] for key in ("maxResults", "nextToken") if key in data})
+    if error:
+        return error
+    return json_response({"items": page["items"],
+                          **({"nextToken": page["nextToken"]} if "nextToken" in page else {})})
+
+
+def _stop_code_interpreter_session(code_interpreter_id, query_params):
+    _, error = _ci_interpreter(code_interpreter_id)
+    if error:
+        return error
+    session_id, error = _ci_session_arg(query_params)
+    if error:
+        return error
+    with _container_lock:
+        _ci_expire()
+        record = _ci_session_for(code_interpreter_id, session_id)
+        if record is None:
+            return _not_found(f"Session not found: {session_id}")
+        if record["status"] != "READY":
+            return _conflict(f"Session already terminated: {session_id}")
+        _ci_end(record, _ci_key(session_id))
+    return json_response({"codeInterpreterIdentifier": code_interpreter_id, "sessionId": session_id,
+                          "lastUpdatedAt": record["lastUpdatedAt"]})
+
+
+def _ci_result(text, structured=None, is_error=False):
+    result = {"content": [{"type": "text", "text": text}]}
+    if structured is not None:
+        result["structuredContent"] = structured
+    result["isError"] = is_error
+    return result
+
+
+def _ci_archive(files):
+    """A tar of the files under the session directory, parents included, owned by the session's user."""
+    import io
+    import posixpath
+    import tarfile
+
+    uid, gid = (int(part) for part in _CI_USER.split(":"))
+    buffer = io.BytesIO()
+    now = int(time.time())
+    directories = sorted({parent for path, _ in files for parent in _ci_parents(posixpath.dirname(path))})
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        for directory in directories:
+            info = tarfile.TarInfo(directory)
+            info.type, info.mode, info.uid, info.gid, info.mtime = tarfile.DIRTYPE, 0o755, uid, gid, now
+            tar.addfile(info)
+        for path, data in files:
+            info = tarfile.TarInfo(path)
+            info.size, info.mode, info.uid, info.gid, info.mtime = len(data), 0o644, uid, gid, now
+            tar.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def _ci_parents(directory):
+    parts = [part for part in directory.split("/") if part]
+    return ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+
+
+def _ci_write_files(container, arguments):
+    import posixpath
+
+    content = arguments.get("content")
+    if not isinstance(content, list):
+        return _validation("content field is required in argument.")
+    files = []
+    for block in content:
+        path = block.get("path") if isinstance(block, dict) else None
+        normal = posixpath.normpath(path) if isinstance(path, str) and path else ""
+        if (not normal or posixpath.isabs(path) or normal in (".", "..") or normal.startswith("../")):
+            return _ci_result("Error executing tool write_files: Invalid file path: potential path traversal "
+                              "detected", is_error=True)
+        try:
+            data = (base64.b64decode(block["blob"], validate=True) if "blob" in block
+                    else str(block.get("text", "")).encode("utf-8"))
+        except (ValueError, TypeError) as error:
+            return _ci_result(f"Error executing tool write_files: {error}", is_error=True)
+        files.append((normal, data))
+    try:
+        container.put_archive(_CI_HOME, _ci_archive(files))
+    except Exception as error:
+        return _ci_result(f"Error executing tool write_files: {error}", is_error=True)
+    return _ci_result(f"Successfully wrote all {len(files)} files")
+
+
+def _ci_run_task(api, exec_id, task):
+    """Collect a command's terminal output, then settle the task unless stopTask already cancelled it."""
+    started = time.monotonic()
+    with _container_lock:
+        if task["status"] == "submitted":
+            task["status"] = "working"
+    chunks = []
+    exit_code = None
+    try:
+        for chunk in api.exec_start(exec_id, stream=True, tty=True):
+            chunks.append(chunk)
+        for _ in range(50):
+            inspected = api.exec_inspect(exec_id)
+            if not inspected.get("Running"):
+                exit_code = inspected.get("ExitCode")
+                break
+            time.sleep(0.1)
+    except Exception as error:
+        logger.warning("Code interpreter command failed: %s", error)
+        chunks.append(str(error).encode())
+    with _container_lock:
+        if task["status"] == "canceled":
+            return
+        task["output"] = b"".join(chunks).decode("utf-8", "replace")
+        task["exitCode"] = exit_code
+        task["executionTime"] = time.monotonic() - started
+        task["status"] = "completed" if exit_code == 0 else "failed"
+
+
+def _ci_start_command(container, tasks, arguments):
+    command = arguments.get("command")
+    if not isinstance(command, str) or not command:
+        return _ci_result("Error executing tool start_command_execution: Command is required", is_error=True)
+    api = _docker_client().api
+    token = new_uuid()
+    try:
+        # A terminal, as on AWS: output arrives with CRLF line ends and stderr interleaved with stdout.
+        exec_id = api.exec_create(
+            container.id, [container._ministack_shell, "-c", command], tty=True, user=_CI_USER,
+            workdir=_CI_HOME, environment={"HOME": _CI_HOME, _EXEC_TOKEN_VAR: token})["Id"]
+    except Exception as error:
+        return _ci_result(f"Error executing tool start_command_execution: {error}", is_error=True)
+    task_id = new_uuid()
+    task = {"status": "submitted", "token": token}
+    with _container_lock:
+        tasks[task_id] = task
+    threading.Thread(target=_ci_run_task, args=(api, exec_id, task), daemon=True).start()
+    return _ci_result("Successfully started a command execution task",
+                      {"taskId": task_id, "taskStatus": "submitted", "stdout": "", "stderr": ""})
+
+
+def _ci_get_task(tasks, arguments):
+    task_id = arguments.get("taskId", "")
+    with _container_lock:
+        task = dict(tasks.get(task_id) or {})
+    if not task:
+        return _ci_result(f"Error executing tool get_task: Task not found: {task_id}", is_error=True)
+    status = task["status"]
+    if status not in ("completed", "failed"):
+        return _ci_result(f"Task is {status}", {"taskStatus": status, "stdout": "", "stderr": ""})
+    # AWS answers a failed command's output as stderr and a successful one's as stdout.
+    output = task["output"]
+    return _ci_result(output, {
+        "taskStatus": status,
+        "stdout": output if status == "completed" else "",
+        "stderr": output if status == "failed" else "",
+        "exitCode": task["exitCode"],
+        "executionTime": task["executionTime"],
+    }, is_error=status == "failed")
+
+
+def _ci_stop_task(container, tasks, arguments):
+    task_id = arguments.get("taskId", "")
+    with _container_lock:
+        task = tasks.get(task_id)
+        if task is None:
+            return _ci_result(f"Error executing tool stop_task: Task not found: {task_id}", is_error=True)
+        if task["status"] not in ("submitted", "working"):
+            return _ci_result("Error executing tool stop_task: Task cannot be canceled "
+                              f"(current status: TaskStatus.{task['status'].upper()})", is_error=True)
+        task["status"] = "canceled"
+    try:
+        api = _docker_client().api
+        # As the session's user: root without CAP_SYS_PTRACE cannot read another user's /proc/<pid>/environ.
+        kill = api.exec_create(container.id, ["/bin/sh", "-c", _KILL_BY_TOKEN % task["token"]], user=_CI_USER)
+        api.exec_start(kill["Id"])
+    except Exception:
+        logger.exception("Could not stop a code interpreter command")
+    return _ci_result("Successfully canceled a command execution task")
+
+
+def _invoke_code_interpreter(code_interpreter_id, headers, body):
+    from ministack.services.bedrock_agent_runtime import _es_event
+
+    _, error = _ci_interpreter(code_interpreter_id)
+    if error:
+        return error
+    data = _parse_body(body)
+    name = data.get("name")
+    if name not in _CI_TOOLS:
+        return _validation(f"1 validation error detected: Value '{name}' at 'name' failed to satisfy constraint: "
+                           f"Member must satisfy enum value set: [{', '.join(_CI_TOOLS)}]")
+    arguments = data.get("arguments")
+    arguments = arguments if isinstance(arguments, dict) else {}
+    session_id = headers.get("x-amzn-code-interpreter-session-id")
+    _ci_expire()
+    with _container_lock:
+        record = _ci_session_for(code_interpreter_id, session_id) if session_id else None
+        if record is None:
+            return _not_found(f"Session not found for code interpreter: {code_interpreter_id}")
+        if record["status"] != "READY":
+            return _validation(f"Code interpreter session {session_id} is not active")
+        key = _ci_key(session_id)
+        container = _ci_containers.get(key)
+        tasks = _ci_tasks.setdefault(key, {})
+    handler = {
+        "writeFiles": lambda: _ci_write_files(container, arguments),
+        "startCommandExecution": lambda: _ci_start_command(container, tasks, arguments),
+        "getTask": lambda: _ci_get_task(tasks, arguments),
+        "stopTask": lambda: _ci_stop_task(container, tasks, arguments),
+    }.get(name)
+    if handler is None:
+        return error_response_json("InvalidAction", f"Code interpreter tool {name} is not supported", 400)
+    result = handler()
+    if not isinstance(result, dict):
+        return result
+    return 200, {"Content-Type": "application/vnd.amazon.eventstream",
+                 "x-amzn-code-interpreter-session-id": session_id}, _es_event("result", result)
+
+
+# ---------------------------------------------------------------------------
 # Router — dispatch by rest-json HTTP method + path
 # ---------------------------------------------------------------------------
 
@@ -2449,6 +2929,16 @@ async def handle_request(method, path, headers, body, query_params):
         if method == "POST":
             return _list_code_interpreters(query_params)
     if inner.startswith("code-interpreters/"):
+        raw_id, _, sub = inner[len("code-interpreters/"):].partition("/")
+        session_call = {
+            ("PUT", "sessions/start"): lambda cid: _start_code_interpreter_session(cid, body),
+            ("GET", "sessions/get"): lambda cid: _get_code_interpreter_session(cid, query_params),
+            ("POST", "sessions/list"): lambda cid: _list_code_interpreter_sessions(cid, body),
+            ("PUT", "sessions/stop"): lambda cid: _stop_code_interpreter_session(cid, query_params),
+            ("POST", "tools/invoke"): lambda cid: _invoke_code_interpreter(cid, headers, body),
+        }.get((method, sub))
+        if session_call:
+            return await asyncio.to_thread(session_call, unquote(raw_id))
         code_interpreter_id = unquote(inner[len("code-interpreters/"):])
         if method == "GET":
             return _get_code_interpreter(code_interpreter_id)
