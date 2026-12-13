@@ -4,6 +4,7 @@ Covers the v1 surface: agent-runtime CRUD, runtime-endpoint CRUD,
 InvokeAgentRuntime (deterministic echo), region isolation, and validation.
 """
 import asyncio
+import base64
 import datetime
 import json
 import os
@@ -1875,6 +1876,738 @@ def test_agentcore_code_interpreter_list_paginates():
     finally:
         for cid in ids:
             ctl.delete_code_interpreter(codeInterpreterId=cid)
+
+
+# ---------------------------------------------------------------------------
+# Code Interpreter sessions: Start/Get/List/StopCodeInterpreterSession and InvokeCodeInterpreter.
+# Shapes and messages below are the ones a real AWS account (us-east-1) answered for a custom
+# SANDBOX code interpreter.
+# ---------------------------------------------------------------------------
+
+_CI_JSON = {"content-type": "application/json"}
+
+
+def _ci_record(network=None, name=None):
+    status, _, body = agentcore._create_code_interpreter(json.dumps({
+        "name": name or f"ci_{_uuid_mod.uuid4().hex[:8]}",
+        "networkConfiguration": network or {"networkMode": "SANDBOX"},
+    }).encode())
+    assert status == 202
+    return json.loads(body)["codeInterpreterId"]
+
+
+def _ci(method, path, body=None, headers=None, query=None):
+    status, response_headers, payload = asyncio.run(agentcore.handle_request(
+        method, path, headers or _CI_JSON,
+        b"" if body is None else json.dumps(body).encode(), query or {}))
+    return status, response_headers, payload
+
+
+def _ci_start(cid, **body):
+    return _ci("PUT", f"/code-interpreters/{cid}/sessions/start", {"name": "session", **body})
+
+
+def _ci_session(cid, **body):
+    status, _, payload = _ci_start(cid, **body)
+    assert status == 200, payload
+    return json.loads(payload)["sessionId"]
+
+
+def _ci_get(cid, sid):
+    return _ci("GET", f"/code-interpreters/{cid}/sessions/get", query={"sessionId": [sid]})
+
+
+def _ci_stop(cid, sid):
+    return _ci("PUT", f"/code-interpreters/{cid}/sessions/stop", {}, query={"sessionId": [sid]})
+
+
+def _ci_tool(cid, sid, name, arguments=None):
+    body = {"name": name, **({"arguments": arguments} if arguments is not None else {})}
+    status, headers, payload = _ci("POST", f"/code-interpreters/{cid}/tools/invoke", body,
+                                   {**_CI_JSON, "x-amzn-code-interpreter-session-id": sid})
+    if status != 200:
+        return status, json.loads(payload)
+    assert headers["Content-Type"] == "application/vnd.amazon.eventstream"
+    assert headers["x-amzn-code-interpreter-session-id"] == sid
+    events = _events(_run_stream(payload) if isinstance(payload, StreamingResponse) else payload)
+    assert [kind for kind, _ in events] == ["result"]
+    return status, events[0][1]
+
+
+def _ci_error(response):
+    status, headers, payload = response
+    return status, headers["x-amzn-errortype"], json.loads(payload)["message"]
+
+
+def _fake_ci_docker(monkeypatch, ministack_network=None):
+    """A Docker client that records containers, execs and archives, and runs nothing. With `ministack_network`,
+    MiniStack itself runs in a container on that network."""
+    created, removed, execs, archives = [], [], [], []
+    networks = []
+    me = types.SimpleNamespace(id="ministack-self", reload=lambda: None, attrs={"NetworkSettings": {"Networks": {
+        ministack_network: {"IPAddress": "172.30.0.2"}}}})
+
+    class Network:
+        def __init__(self, name, kwargs):
+            self.name, self.kwargs, self.connected, self.disconnected, self.removed = name, kwargs, [], [], False
+
+        def connect(self, container, **kwargs):
+            self.connected.append((getattr(container, "id", container), kwargs))
+
+        def disconnect(self, container, **kwargs):
+            self.disconnected.append(getattr(container, "id", container))
+
+        def remove(self):
+            self.removed = True
+
+    def create_network(name, **kwargs):
+        network = Network(name, kwargs)
+        networks.append(network)
+        return network
+
+    class Container:
+        status = "running"
+
+        def __init__(self, kwargs):
+            self.id = _uuid_mod.uuid4().hex
+            self.kwargs = kwargs
+
+        def start(self):
+            pass
+
+        def reload(self):
+            pass
+
+        def remove(self, force=False):
+            removed.append(self.id)
+
+        def put_archive(self, path, data):
+            archives.append((self.id, path, data))
+            return True
+
+    class Containers:
+        def get(self, _name):
+            if not ministack_network:
+                raise RuntimeError("MiniStack is not in Docker")
+            return me
+
+        def create(self, image, **kwargs):
+            container = Container({"image": image, **kwargs})
+            created.append(container)
+            return container
+
+        def list(self, **_kwargs):
+            return []
+
+    class Api:
+        def exec_create(self, container, cmd, **kwargs):
+            execs.append((container, cmd, kwargs))
+            return {"Id": f"exec-{len(execs)}"}
+
+        def exec_start(self, exec_id, stream=False, **_kwargs):
+            # The session's setup reports the shell it found; a command's output is not read here.
+            return iter(()) if stream else b"/bin/bash\n"
+
+        def exec_inspect(self, exec_id):
+            return {"ExitCode": 0, "Running": False}
+
+    client = types.SimpleNamespace(containers=Containers(), api=Api(), ping=lambda: True,
+                                   images=types.SimpleNamespace(pull=lambda image: None),
+                                   networks=types.SimpleNamespace(create=create_network))
+    _fake_ci_docker.networks = networks
+    monkeypatch.setitem(sys.modules, "docker", types.SimpleNamespace(
+        errors=types.SimpleNamespace(ImageNotFound=type("ImageNotFound", (Exception,), {})),
+        from_env=lambda **_kwargs: client))
+    monkeypatch.setattr(agentcore, "_docker", None)
+    return created, removed, execs, archives
+
+
+def test_ci_session_lifecycle_matches_aws_shapes(monkeypatch):
+    created, removed, _, _ = _fake_ci_docker(monkeypatch)
+    cid = _ci_record()
+    try:
+        status, _, payload = _ci_start(cid, name="ministack-session", sessionTimeoutSeconds=900)
+        assert status == 200
+        started = json.loads(payload)
+        assert set(started) == {"codeInterpreterIdentifier", "sessionId", "createdAt"}
+        assert started["codeInterpreterIdentifier"] == cid
+        sid = started["sessionId"]
+        assert re.fullmatch(r"[0-9A-Z]{26}", sid)
+        assert len(created) == 1
+
+        status, _, payload = _ci_get(cid, sid)
+        assert status == 200
+        assert json.loads(payload) == {
+            "codeInterpreterIdentifier": cid, "sessionId": sid, "name": "ministack-session",
+            "createdAt": started["createdAt"], "sessionTimeoutSeconds": 900, "status": "READY"}
+
+        status, _, payload = _ci("POST", f"/code-interpreters/{cid}/sessions/list", {})
+        assert status == 200
+        items = json.loads(payload)["items"]
+        assert items == [{"codeInterpreterIdentifier": cid, "sessionId": sid, "name": "ministack-session",
+                          "status": "READY", "createdAt": started["createdAt"],
+                          "lastUpdatedAt": started["createdAt"]}]
+
+        status, _, payload = _ci_stop(cid, sid)
+        assert status == 200
+        stopped = json.loads(payload)
+        assert set(stopped) == {"codeInterpreterIdentifier", "sessionId", "lastUpdatedAt"}
+        assert removed == [created[0].id]
+        assert json.loads(_ci_get(cid, sid)[2])["status"] == "TERMINATED"
+
+        assert _ci_error(_ci_stop(cid, sid)) == (409, "ConflictException", f"Session already terminated: {sid}")
+        assert _ci_tool(cid, sid, "getTask", {"taskId": "x"}) == (400, {
+            "__type": "ValidationException", "message": f"Code interpreter session {sid} is not active"})
+
+        def listed(status_filter):
+            return [i["sessionId"] for i in json.loads(_ci(
+                "POST", f"/code-interpreters/{cid}/sessions/list", {"status": status_filter})[2])["items"]]
+        assert listed("READY") == [] and listed("TERMINATED") == [sid]
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+def test_ci_session_timeout_defaults_to_900_seconds_and_ends_the_session(monkeypatch):
+    created, removed, _, _ = _fake_ci_docker(monkeypatch)
+    now = [1_000_000.0]
+    monkeypatch.setattr(agentcore, "_ci_clock", lambda: now[0])
+    cid = _ci_record()
+    try:
+        sid = _ci_session(cid)
+        assert json.loads(_ci_get(cid, sid)[2])["sessionTimeoutSeconds"] == 900
+        now[0] += 899
+        assert json.loads(_ci_get(cid, sid)[2])["status"] == "READY"
+        now[0] += 2
+        assert json.loads(_ci_get(cid, sid)[2])["status"] == "TERMINATED"
+        assert removed == [created[0].id]
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+def test_ci_expired_session_ends_on_any_agentcore_call(monkeypatch):
+    created, removed, _, _ = _fake_ci_docker(monkeypatch)
+    now = [1_000_000.0]
+    monkeypatch.setattr(agentcore, "_ci_clock", lambda: now[0])
+    cid = _ci_record()
+    try:
+        _ci_session(cid, sessionTimeoutSeconds=60)
+        now[0] += 61
+        assert _ci("POST", "/runtimes", {})[0] == 200
+        assert removed == [created[0].id]
+        assert created[0].id not in agentcore._live_container_ids()
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+def test_ci_client_token_returns_the_same_session(monkeypatch):
+    created, _, _, _ = _fake_ci_docker(monkeypatch)
+    cid = _ci_record()
+    token = "a" * 47
+    try:
+        sid = _ci_session(cid, clientToken=token)
+        assert _ci_session(cid, clientToken=token) == sid
+        assert len(created) == 1
+        assert _ci_error(_ci_start(cid, name="other", clientToken=token)) == (
+            409, "ConflictException",
+            f"Same client token used with different request parameters for resource id: {sid}")
+        _ci_stop(cid, sid)
+        # A stopped session still answers its token, as AWS does.
+        assert _ci_session(cid, clientToken=token) == sid
+        assert len(created) == 1
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+@pytest.mark.parametrize("network,expect", [
+    ({"networkMode": "SANDBOX"}, {"network_mode": "none"}),
+    ({"networkMode": "VPC", "vpcConfig": {"subnets": ["subnet-1"], "securityGroups": ["sg-1"]}},
+     {"network_mode": "none"}),
+    ({"networkMode": "PUBLIC"}, {}),
+])
+def test_ci_session_container_follows_the_network_mode(monkeypatch, network, expect):
+    created, _, _, _ = _fake_ci_docker(monkeypatch)
+    monkeypatch.delenv("DOCKER_NETWORK", raising=False)
+    cid = _ci_record(network)
+    try:
+        _ci_session(cid)
+        kwargs = created[0].kwargs
+        assert kwargs.get("network_mode") == expect.get("network_mode")
+        assert "network" not in kwargs
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+@pytest.mark.parametrize("network,expect", [
+    ({"networkMode": "SANDBOX"}, {"network_mode": "none"}),
+    ({"networkMode": "PUBLIC"}, {"network": "ministack-net"}),
+])
+def test_ci_session_network_when_ministack_runs_in_docker(monkeypatch, network, expect):
+    """MiniStack's own network reaches every container on it and the internet, which a SANDBOX session must not
+    (a real one could not resolve example.com): it gets no network even when MiniStack is in Docker. Only PUBLIC
+    joins MiniStack's network."""
+    created, _, _, _ = _fake_ci_docker(monkeypatch, ministack_network="ministack-net")
+    monkeypatch.delenv("DOCKER_NETWORK", raising=False)
+    cid = _ci_record(network)
+    try:
+        _ci_session(cid)
+        kwargs = created[0].kwargs
+        assert {key: kwargs[key] for key in ("network", "network_mode", "dns") if key in kwargs} == expect
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+_CI_VPC = {"networkMode": "VPC", "vpcConfig": {"subnets": ["subnet-1"], "securityGroups": ["sg-1"]}}
+
+
+def test_ci_vpc_session_gets_an_internal_network_shared_only_with_ministack(monkeypatch):
+    """On AWS a VPC session reaches S3 through the customer's VPC (an endpoint or a NAT). Here its own internal
+    network holds only it and MiniStack, under MiniStack's advertised host name; the network goes with the session."""
+    created, removed, _, _ = _fake_ci_docker(monkeypatch, ministack_network="ministack-net")
+    monkeypatch.setenv("HOSTNAME", "ministack-self")
+    monkeypatch.setenv("MINISTACK_HOST", "ministack")
+    cid = _ci_record(_CI_VPC)
+    try:
+        sid = _ci_session(cid)
+        [network] = _fake_ci_docker.networks
+        assert network.name == f"ministack-ci-{sid.lower()}"
+        assert network.kwargs["internal"] is True and network.kwargs["driver"] == "bridge"
+        assert network.kwargs["labels"]["ministack.agentcore.code-interpreter-session"] == sid
+        assert network.connected == [("ministack-self", {"aliases": ["ministack"]})]
+        kwargs = created[0].kwargs
+        assert kwargs["network"] == network.name and "network_mode" not in kwargs
+        assert _ci_stop(cid, sid)[0] == 200
+        assert removed == [created[0].id]
+        assert network.disconnected == ["ministack-self"] and network.removed
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+def test_ci_vpc_session_has_no_network_when_ministack_runs_on_the_host(monkeypatch):
+    created, _, _, _ = _fake_ci_docker(monkeypatch)
+    cid = _ci_record(_CI_VPC)
+    try:
+        _ci_session(cid)
+        assert created[0].kwargs["network_mode"] == "none" and _fake_ci_docker.networks == []
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+def test_ci_vpc_network_goes_when_the_interpreter_is_deleted(monkeypatch):
+    _fake_ci_docker(monkeypatch, ministack_network="ministack-net")
+    monkeypatch.setenv("HOSTNAME", "ministack-self")
+    cid = _ci_record(_CI_VPC)
+    _ci_session(cid)
+    agentcore._delete_code_interpreter(cid)
+    [network] = _fake_ci_docker.networks
+    assert network.removed
+
+
+def test_ci_public_session_joins_docker_network(monkeypatch):
+    created, _, _, _ = _fake_ci_docker(monkeypatch)
+    monkeypatch.setenv("DOCKER_NETWORK", "ministack-net")
+    cid = _ci_record({"networkMode": "PUBLIC"})
+    try:
+        _ci_session(cid)
+        assert created[0].kwargs["network"] == "ministack-net"
+        assert "network_mode" not in created[0].kwargs
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+def test_ci_session_container_image_user_and_labels(monkeypatch):
+    created, _, execs, _ = _fake_ci_docker(monkeypatch)
+    monkeypatch.setenv("AGENTCORE_CODE_INTERPRETER_IMAGE", "example.local/interpreter:1")
+    monkeypatch.setenv("MINISTACK_IMAGE_PREFIX", "mirror.local")
+    cid = _ci_record()
+    try:
+        sid = _ci_session(cid)
+        kwargs = created[0].kwargs
+        assert kwargs["image"] == "mirror.local/example.local/interpreter:1"
+        assert kwargs["labels"]["ministack"] == "agentcore"
+        assert kwargs["labels"]["ministack.agentcore.code-interpreter"] == cid
+        assert kwargs["labels"]["ministack.agentcore.code-interpreter-session"] == sid
+        _ci_tool(cid, sid, "startCommandExecution", {"command": "echo hi"})
+        command = execs[-1]
+        assert command[0] == created[0].id
+        assert command[1] == ["/bin/bash", "-c", "echo hi"]
+        assert command[2]["user"] == "991:991"
+        assert command[2]["workdir"] == "/opt/amazon/genesis1p-tools/var"
+        assert command[2]["environment"]["HOME"] == "/opt/amazon/genesis1p-tools/var"
+        assert command[2]["tty"] is True
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+def test_ci_default_image(monkeypatch):
+    created, _, _, _ = _fake_ci_docker(monkeypatch)
+    monkeypatch.delenv("AGENTCORE_CODE_INTERPRETER_IMAGE", raising=False)
+    monkeypatch.delenv("MINISTACK_IMAGE_PREFIX", raising=False)
+    cid = _ci_record()
+    try:
+        _ci_session(cid)
+        assert created[0].kwargs["image"] == "public.ecr.aws/docker/library/node:24-bookworm"
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+def test_ci_write_files_sends_an_archive_owned_by_the_session_user(monkeypatch):
+    import io
+    import tarfile
+    _, _, _, archives = _fake_ci_docker(monkeypatch)
+    cid = _ci_record()
+    try:
+        sid = _ci_session(cid)
+        status, result = _ci_tool(cid, sid, "writeFiles", {"content": [
+            {"path": ".tu/run/a.txt", "blob": base64.b64encode(b"from blob\n").decode()},
+            {"path": "b.txt", "text": "from text\n"}]})
+        assert status == 200
+        assert result == {"content": [{"type": "text", "text": "Successfully wrote all 2 files"}],
+                          "isError": False}
+        _, path, data = archives[-1]
+        assert path == "/opt/amazon/genesis1p-tools/var"
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            members = {m.name: m for m in tar.getmembers()}
+            assert tar.extractfile(members[".tu/run/a.txt"]).read() == b"from blob\n"
+            assert tar.extractfile(members["b.txt"]).read() == b"from text\n"
+            assert members[".tu"].isdir() and members[".tu/run"].isdir()
+            assert {(m.uid, m.gid) for m in members.values()} == {(991, 991)}
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+@pytest.mark.parametrize("path", ["/tmp/abs.txt", "../escape.txt", "a/../../escape.txt"])
+def test_ci_write_files_refuses_paths_outside_the_working_directory(monkeypatch, path):
+    _, _, _, archives = _fake_ci_docker(monkeypatch)
+    cid = _ci_record()
+    try:
+        sid = _ci_session(cid)
+        status, result = _ci_tool(cid, sid, "writeFiles", {"content": [{"path": path, "text": "x"}]})
+        assert status == 200
+        assert result == {"content": [{"type": "text", "text": (
+            "Error executing tool write_files: Invalid file path: potential path traversal detected")}],
+            "isError": True}
+        assert archives == []
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+def test_ci_tool_errors_match_aws(monkeypatch):
+    _fake_ci_docker(monkeypatch)
+    cid = _ci_record()
+    try:
+        sid = _ci_session(cid)
+        assert _ci_tool(cid, sid, "writeFiles", {}) == (400, {
+            "__type": "ValidationException", "message": "content field is required in argument."})
+        assert _ci_tool(cid, sid, "startCommandExecution", {"command": ""}) == (200, {
+            "content": [{"type": "text", "text": "Error executing tool start_command_execution: Command is required"}],
+            "isError": True})
+        task = "00000000-0000-0000-0000-000000000000"
+        for name, tool in (("getTask", "get_task"), ("stopTask", "stop_task")):
+            assert _ci_tool(cid, sid, name, {"taskId": task}) == (200, {
+                "content": [{"type": "text", "text": f"Error executing tool {tool}: Task not found: {task}"}],
+                "isError": True})
+        status, body = _ci_tool(cid, sid, "notATool", {})
+        assert status == 400 and body["__type"] == "ValidationException"
+        assert _ci_tool(cid, "0" * 26, "getTask", {"taskId": task}) == (404, {
+            "__type": "ResourceNotFoundException",
+            "message": f"Session not found for code interpreter: {cid}"})
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+def test_ci_unknown_session_and_interpreter_are_not_found(monkeypatch):
+    _fake_ci_docker(monkeypatch)
+    cid = _ci_record()
+    try:
+        missing = "0" * 26
+        assert _ci_error(_ci_get(cid, missing)) == (404, "ResourceNotFoundException", f"Session not found: {missing}")
+        assert _ci_error(_ci_stop(cid, missing))[:2] == (404, "ResourceNotFoundException")
+    finally:
+        agentcore._delete_code_interpreter(cid)
+    for response in (_ci_start(cid), _ci_get(cid, "0" * 26),
+                     _ci("POST", f"/code-interpreters/{cid}/sessions/list", {})):
+        assert _ci_error(response)[:2] == (404, "ResourceNotFoundException")
+
+
+@pytest.mark.parametrize("body,field", [
+    ({"sessionTimeoutSeconds": 0}, "sessionTimeoutSeconds"),
+    ({"sessionTimeoutSeconds": 28801}, "sessionTimeoutSeconds"),
+    ({"name": "x" * 101}, "name"),
+    ({"name": ""}, "name"),
+    ({"clientToken": "short"}, "clientToken"),
+])
+def test_ci_start_validates_input(monkeypatch, body, field):
+    created, _, _, _ = _fake_ci_docker(monkeypatch)
+    cid = _ci_record()
+    try:
+        status, error, message = _ci_error(_ci("PUT", f"/code-interpreters/{cid}/sessions/start", body))
+        assert (status, error) == (400, "ValidationException") and field in message
+        assert created == []
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+def test_ci_session_id_pattern_is_validated(monkeypatch):
+    _fake_ci_docker(monkeypatch)
+    cid = _ci_record()
+    try:
+        assert _ci_error(_ci_get(cid, "not-a-session"))[:2] == (400, "ValidationException")
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+def test_ci_restored_sessions_are_terminated(monkeypatch):
+    _fake_ci_docker(monkeypatch)
+    cid = _ci_record()
+    try:
+        sid = _ci_session(cid)
+        state = agentcore.get_state()
+        agentcore.load_persisted_state(state)
+        # The container did not survive the restart, so neither did the session.
+        assert json.loads(_ci_get(cid, sid)[2])["status"] == "TERMINATED"
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+def test_ci_deleting_the_interpreter_ends_its_sessions(monkeypatch):
+    created, removed, _, _ = _fake_ci_docker(monkeypatch)
+    cid = _ci_record()
+    _ci_session(cid)
+    agentcore._delete_code_interpreter(cid)
+    assert removed == [created[0].id]
+    assert created[0].id not in agentcore._live_container_ids()
+
+
+def test_ci_session_containers_are_live_for_the_reaper(monkeypatch):
+    created, _, _, _ = _fake_ci_docker(monkeypatch)
+    cid = _ci_record()
+    try:
+        _ci_session(cid)
+        assert created[0].id in agentcore._live_container_ids()
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+def test_ci_start_without_docker_is_an_internal_error(monkeypatch):
+    monkeypatch.setitem(sys.modules, "docker", None)
+    monkeypatch.setattr(agentcore, "_docker", None)
+    cid = _ci_record()
+    try:
+        assert _ci_error(_ci_start(cid))[:2] == (500, "InternalServerException")
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+# --- the same tools against a real container (needs Docker) ---
+
+def _docker_available():
+    try:
+        import docker
+        docker.from_env(timeout=5).ping()
+        return True
+    except Exception:
+        return False
+
+
+_CI_TEST_IMAGE = "public.ecr.aws/docker/library/python:3.13-slim"
+
+
+@pytest.mark.data_plane
+@pytest.mark.skipif(not _docker_available(), reason="needs a Docker daemon")
+def test_ci_vpc_session_reaches_only_ministack_by_name(monkeypatch):
+    """A container stands in for MiniStack (HOSTNAME names it, as inside MiniStack's own container). A VPC session
+    reaches it as `ministack`, and neither a public host nor a container beside it."""
+    import docker
+    client = docker.from_env()
+    serve = ["python3", "-m", "http.server", "4566"]
+    standin = client.containers.run(_CI_TEST_IMAGE, serve, detach=True, remove=True,
+                                    labels={"ministack-test": "ci-standin"})
+    peer = client.containers.run(_CI_TEST_IMAGE, serve, detach=True, remove=True,
+                                 labels={"ministack-test": "ci-peer"})
+    monkeypatch.setenv("AGENTCORE_CODE_INTERPRETER_IMAGE", _CI_TEST_IMAGE)
+    monkeypatch.setenv("HOSTNAME", standin.id)
+    monkeypatch.setenv("MINISTACK_HOST", "ministack")
+    monkeypatch.setattr(agentcore, "_docker", None)
+    cid = _ci_record(_CI_VPC)
+    try:
+        peer.reload()
+        peer_address = next(iter(peer.attrs["NetworkSettings"]["Networks"].values()))["IPAddress"]
+        sid = _ci_session(cid)
+
+        def outcome(code):
+            _, started = _ci_tool(cid, sid, "startCommandExecution", {"command": f'python3 -c "{code}"'})
+            return _poll_task(cid, sid, started["structuredContent"]["taskId"])["structuredContent"]["taskStatus"]
+
+        for _ in range(20):  # the stand-in's server may still be starting
+            if outcome("import urllib.request; urllib.request.urlopen('http://ministack:4566/', timeout=3)") == "completed":
+                break
+            time.sleep(0.5)
+        else:
+            raise AssertionError("the VPC session did not reach MiniStack by name")
+        assert outcome("import socket; socket.getaddrinfo('example.com', 443)") == "failed"
+        assert outcome(f"import socket; socket.create_connection(('{peer_address}', 4566), timeout=3)") == "failed"
+        network = f"ministack-ci-{sid.lower()}"
+        assert _ci_stop(cid, sid)[0] == 200
+        assert client.networks.list(names=[network]) == []
+        standin.reload()
+        assert network not in standin.attrs["NetworkSettings"]["Networks"]
+    finally:
+        agentcore._delete_code_interpreter(cid)
+        standin.remove(force=True)
+        peer.remove(force=True)
+
+
+def _poll_task(cid, sid, task_id, limit=60):
+    for _ in range(limit):
+        status, result = _ci_tool(cid, sid, "getTask", {"taskId": task_id})
+        assert status == 200
+        if result.get("structuredContent", {}).get("taskStatus") not in ("submitted", "working"):
+            return result
+        time.sleep(0.5)
+    raise AssertionError("task did not finish")
+
+
+@pytest.mark.data_plane
+@pytest.mark.skipif(not _docker_available(), reason="needs a Docker daemon")
+def test_ci_tools_run_in_a_real_session_container(monkeypatch):
+    monkeypatch.setenv("AGENTCORE_CODE_INTERPRETER_IMAGE", _CI_TEST_IMAGE)
+    monkeypatch.setattr(agentcore, "_docker", None)
+    cid = _ci_record()
+    try:
+        sid = _ci_session(cid)
+        status, result = _ci_tool(cid, sid, "writeFiles", {"content": [
+            {"path": ".tu/capture/a.txt", "blob": base64.b64encode(b"hello from blob\n").decode()},
+            {"path": "b.txt", "text": "hello from text\n"}]})
+        assert result["isError"] is False
+
+        status, started = _ci_tool(cid, sid, "startCommandExecution", {"command": (
+            "cat .tu/capture/a.txt b.txt; pwd; id -u; echo HOME=$HOME; echo a | tr a b; echo err >&2; "
+            "touch .tu/capture/new && echo writable")})
+        assert started["content"] == [{"type": "text", "text": "Successfully started a command execution task"}]
+        task = started["structuredContent"]
+        assert task["taskStatus"] == "submitted" and task["stdout"] == "" and task["stderr"] == ""
+        done = _poll_task(cid, sid, task["taskId"])
+        expected = ("hello from blob\r\nhello from text\r\n/opt/amazon/genesis1p-tools/var\r\n991\r\n"
+                    "HOME=/opt/amazon/genesis1p-tools/var\r\nb\r\nerr\r\nwritable\r\n")
+        assert done["content"] == [{"type": "text", "text": expected}]
+        assert done["isError"] is False
+        structured = done["structuredContent"]
+        assert (structured["taskStatus"], structured["stdout"], structured["stderr"], structured["exitCode"]) == (
+            "completed", expected, "", 0)
+        assert isinstance(structured["executionTime"], float)
+
+        _, failing = _ci_tool(cid, sid, "startCommandExecution", {"command": "echo out; exit 3"})
+        failed = _poll_task(cid, sid, failing["structuredContent"]["taskId"])
+        assert failed["isError"] is True
+        assert (failed["structuredContent"]["taskStatus"], failed["structuredContent"]["stdout"],
+                failed["structuredContent"]["stderr"], failed["structuredContent"]["exitCode"]) == (
+            "failed", "", "out\r\n", 3)
+
+        _, net = _ci_tool(cid, sid, "startCommandExecution", {"command": (
+            "python3 -c \"import socket; socket.getaddrinfo('example.com', 443)\"")})
+        assert _poll_task(cid, sid, net["structuredContent"]["taskId"])["structuredContent"]["taskStatus"] == "failed"
+        import docker
+        peer = docker.from_env().containers.run(_CI_TEST_IMAGE, ["python3", "-m", "http.server", "8080"],
+                                                detach=True, remove=True, labels={"ministack-test": "ci-peer"})
+        try:
+            peer.reload()
+            address = next(iter(peer.attrs["NetworkSettings"]["Networks"].values()))["IPAddress"]
+            _, reach = _ci_tool(cid, sid, "startCommandExecution", {"command": (
+                f"python3 -c \"import socket; socket.create_connection(('{address}', 8080), timeout=3)\"")})
+            assert _poll_task(cid, sid, reach["structuredContent"]["taskId"])["structuredContent"]["taskStatus"] == "failed"
+            # The peer itself answers from outside the session, so the refusal is the session's network.
+            assert peer.exec_run(["python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), timeout=3)"]).exit_code == 0
+        finally:
+            peer.remove(force=True)
+
+        _, sleeping = _ci_tool(cid, sid, "startCommandExecution", {"command": "sleep 60; echo done"})
+        task_id = sleeping["structuredContent"]["taskId"]
+        time.sleep(0.5)
+        _, working = _ci_tool(cid, sid, "getTask", {"taskId": task_id})
+        assert working == {"content": [{"type": "text", "text": "Task is working"}],
+                           "structuredContent": {"taskStatus": "working", "stdout": "", "stderr": ""},
+                           "isError": False}
+        _, stopped = _ci_tool(cid, sid, "stopTask", {"taskId": task_id})
+        assert stopped == {"content": [{"type": "text", "text": "Successfully canceled a command execution task"}],
+                           "isError": False}
+        _, canceled = _ci_tool(cid, sid, "getTask", {"taskId": task_id})
+        assert canceled == {"content": [{"type": "text", "text": "Task is canceled"}],
+                            "structuredContent": {"taskStatus": "canceled", "stdout": "", "stderr": ""},
+                            "isError": False}
+        _, again = _ci_tool(cid, sid, "stopTask", {"taskId": task_id})
+        assert again == {"content": [{"type": "text", "text": (
+            "Error executing tool stop_task: Task cannot be canceled (current status: TaskStatus.CANCELED)")}],
+            "isError": True}
+        # The cancelled command's processes are gone (the bracket keeps this command from matching itself).
+        _, check = _ci_tool(cid, sid, "startCommandExecution", {"command": (
+            "for f in /proc/[0-9]*/cmdline; do tr '\\0' ' ' < $f; echo; done 2>/dev/null | grep -c 'sle[e]p 60'")})
+        assert _poll_task(cid, sid, check["structuredContent"]["taskId"])["content"][0]["text"] == "0\r\n"
+        assert _ci_stop(cid, sid)[0] == 200
+    finally:
+        agentcore._delete_code_interpreter(cid)
+
+
+@pytest.mark.data_plane
+def test_ci_sdk_round_trip():
+    """The SDK parses the session calls and the InvokeCodeInterpreter event stream."""
+    ctl = _client("bedrock-agentcore-control")
+    data = _client("bedrock-agentcore")
+    cid = _create_ci(ctl, f"ci_{_uuid_mod.uuid4().hex[:8]}")["codeInterpreterId"]
+    try:
+        started = data.start_code_interpreter_session(
+            codeInterpreterIdentifier=cid, name="sdk", sessionTimeoutSeconds=300)
+        sid = started["sessionId"]
+        assert isinstance(started["createdAt"], datetime.datetime)
+
+        def tool(name, arguments):
+            response = data.invoke_code_interpreter(
+                codeInterpreterIdentifier=cid, sessionId=sid, name=name, arguments=arguments)
+            assert response["sessionId"] == sid
+            events = list(response["stream"])
+            assert len(events) == 1
+            return events[0]["result"]
+
+        assert tool("writeFiles", {"content": [{"path": "in.txt", "blob": b"sdk\n"}]})["isError"] is False
+        task_id = tool("startCommandExecution", {"command": "cat in.txt"})["structuredContent"]["taskId"]
+        for _ in range(120):
+            result = tool("getTask", {"taskId": task_id})
+            if result["structuredContent"]["taskStatus"] not in ("submitted", "working"):
+                break
+            time.sleep(0.5)
+        assert result["structuredContent"]["taskStatus"] == "completed"
+        assert result["structuredContent"]["stdout"] == "sdk\r\n"
+
+        got = data.get_code_interpreter_session(codeInterpreterIdentifier=cid, sessionId=sid)
+        assert got["status"] == "READY" and got["sessionTimeoutSeconds"] == 300
+        listed = data.list_code_interpreter_sessions(codeInterpreterIdentifier=cid)["items"]
+        assert [i["sessionId"] for i in listed] == [sid]
+        stopped = data.stop_code_interpreter_session(codeInterpreterIdentifier=cid, sessionId=sid)
+        assert isinstance(stopped["lastUpdatedAt"], datetime.datetime)
+        assert data.get_code_interpreter_session(
+            codeInterpreterIdentifier=cid, sessionId=sid)["status"] == "TERMINATED"
+    finally:
+        ctl.delete_code_interpreter(codeInterpreterId=cid)
+
+
+def test_ci_sdk_errors():
+    ctl = _client("bedrock-agentcore-control")
+    data = _client("bedrock-agentcore")
+    cid = _create_ci(ctl, f"ci_{_uuid_mod.uuid4().hex[:8]}")["codeInterpreterId"]
+    try:
+        with pytest.raises(ClientError) as exc:
+            data.get_code_interpreter_session(codeInterpreterIdentifier=cid, sessionId="0" * 26)
+        assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+        assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+        with pytest.raises(ClientError) as exc:
+            data.invoke_code_interpreter(codeInterpreterIdentifier=cid, sessionId="0" * 26,
+                                         name="getTask", arguments={"taskId": "x"})
+        assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+        assert data.list_code_interpreter_sessions(codeInterpreterIdentifier=cid)["items"] == []
+    finally:
+        ctl.delete_code_interpreter(codeInterpreterId=cid)
+    with pytest.raises(ClientError) as exc:
+        data.start_code_interpreter_session(codeInterpreterIdentifier=cid, name="gone")
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
 
 
 # ---------------------------------------------------------------------------
