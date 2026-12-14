@@ -1850,8 +1850,14 @@ async def _invoke_http_proxy(integration, path, method, headers, body, query_par
     url = target._replace(path=path if path is not None else target.path, query=query).geturl()
 
     try:
+        timeout_ms = int(integration.get("timeoutInMillis") or 0)
+    except (TypeError, ValueError):
+        timeout_ms = 0
+    timeout = min(timeout_ms / 1000, _PROXY_TIMEOUT_SECONDS) if timeout_ms > 0 else _PROXY_TIMEOUT_SECONDS
+    try:
         req, context = _http_proxy_request(url, body, method, headers)
-        status, resp_headers_raw, resp_body = await _urlopen_async(req, _PROXY_TIMEOUT_SECONDS, context)
+        status, resp_headers_raw, resp_body = await asyncio.wait_for(
+            _urlopen_async(req, timeout, context), timeout)
         resp_headers = {
             name: value for name, value in resp_headers_raw.items()
             if name.lower() not in ("connection", "transfer-encoding", "content-length", "server", "date")
@@ -1860,6 +1866,8 @@ async def _invoke_http_proxy(integration, path, method, headers, body, query_par
     except urllib.error.HTTPError as e:
         return e.code, {"Content-Type": "application/json"}, e.read()
     except Exception as ex:
+        if isinstance(ex, TimeoutError) or isinstance(getattr(ex, "reason", None), TimeoutError):
+            return 503, {"Content-Type": "application/json"}, b'{"message":"Service Unavailable"}'
         return 502, {"Content-Type": "application/json"}, json.dumps({"message": str(ex)}).encode()
 
 

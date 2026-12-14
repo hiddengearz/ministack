@@ -236,6 +236,7 @@ _GATEWAY_RESPONSE_ERROR_TYPES = {
     "AUTHORIZER_FAILURE": "AuthorizerConfigurationException",
     "AUTHORIZER_CONFIGURATION_ERROR": "AuthorizerConfigurationException",
     "API_CONFIGURATION_ERROR": "InternalServerErrorException",
+    "INTEGRATION_TIMEOUT": "InternalServerErrorException",
     "BAD_REQUEST_PARAMETERS": "BadRequestException",
     "BAD_REQUEST_BODY": "BadRequestException",
     "DEFAULT_5XX": "InternalServerErrorException",
@@ -1605,12 +1606,14 @@ def _gateway_error_response(error, request):
     if error_type:
         headers["x-amzn-ErrorType"] = error_type
     headers["x-amzn-requestid"] = request["request_id"]
+    if response_type == "INTEGRATION_TIMEOUT":
+        headers["x-amz-apigw-id"] = secrets.token_urlsafe(9)
 
     message = error.message
     message_string = "null" if message is None else json.dumps(message)
     rendered_type = response_type
     if response_type in ("API_CONFIGURATION_ERROR", "AUTHORIZER_CONFIGURATION_ERROR",
-                         "BAD_REQUEST_BODY", "BAD_REQUEST_PARAMETERS", "DEFAULT_5XX"):
+                         "BAD_REQUEST_BODY", "BAD_REQUEST_PARAMETERS", "DEFAULT_5XX", "INTEGRATION_TIMEOUT"):
         # AWS renders the messageString of these types with a leading space (measured).
         message_string = " " + message_string
     if response_type == "AUTHORIZER_CONFIGURATION_ERROR":
