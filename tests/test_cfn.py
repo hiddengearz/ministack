@@ -27654,10 +27654,11 @@ def test_cfn_lambda_function_durable_config_is_stored_and_read_back(cfn, lam):
         assert lam.get_function_configuration(FunctionName=name)["DurableConfig"] == durable
         assert lam.get_function(FunctionName=name)["Configuration"]["DurableConfig"] == durable
         endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/")
-        for fn, durable_run in ((name, True), (plain, False)):
+        for fn, durable_run in ((name + ":$LATEST", True), (plain, False)):
             req = urllib.request.Request(
                 f"{endpoint}/2015-03-31/functions/{fn}/invocations", method="POST",
-                data=b"{}", headers={"Content-Type": "application/json"})
+                data=b"{}", headers={"Content-Type": "application/json",
+                                   "X-Amz-Invocation-Type": "Event" if durable_run else "RequestResponse"})
             with urllib.request.urlopen(req) as resp:
                 arn = resp.headers.get("X-Amz-Durable-Execution-Arn")
             assert bool(arn) is durable_run, (fn, arn)
@@ -27668,8 +27669,7 @@ def test_cfn_lambda_function_durable_config_is_stored_and_read_back(cfn, lam):
 
 
 def test_cfn_lambda_function_durable_config_update_applies_the_new_value(cfn, lam):
-    """Changing DurableConfig in an update, adding it to a function that had
-    none, and removing it, each show in GetFunctionConfiguration afterwards."""
+    """Updating the durable settings is reflected in GetFunctionConfiguration."""
     name = f"cfn-fn-durable-upd-{_uuid_mod.uuid4().hex[:8]}"
     cfn.create_stack(StackName=name, TemplateBody=_cfn_durable_function_template(
         name, {"ExecutionTimeout": 60}))
@@ -27677,10 +27677,10 @@ def test_cfn_lambda_function_durable_config_update_applies_the_new_value(cfn, la
         stack = _wait_stack(cfn, name)
         assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
         assert lam.get_function_configuration(FunctionName=name)["DurableConfig"] == {
-            "ExecutionTimeout": 60}
+            "ExecutionTimeout": 60, "RetentionPeriodInDays": 14}
 
-        for durable in ({"ExecutionTimeout": 120, "RetentionPeriodInDays": 3}, None,
-                        {"ExecutionTimeout": 300}):
+        for durable in ({"ExecutionTimeout": 120, "RetentionPeriodInDays": 3},
+                        {"ExecutionTimeout": 300, "RetentionPeriodInDays": 14}):
             cfn.update_stack(StackName=name, TemplateBody=_cfn_durable_function_template(
                 name, durable))
             stack = _wait_stack(cfn, name)
@@ -41559,3 +41559,64 @@ def test_cfn_ec2_security_group_ingress_by_group_name_in_the_default_vpc(cfn, ec
         assert pair["GroupId"] == _cfn_output(cfn, stack_name, "Source")
     finally:
         _delete_cfn_test_stack(cfn, stack_name)
+
+
+@pytest.fixture
+def recorded_durable_stack(cfn):
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "captures/staging-2026-12-14/pr21-cfn-lambda-durable-config.json"
+    records = json.loads(path.read_text())
+    prefix = "rec-durable-" + _uuid_mod.uuid4().hex[:8]
+    for entry in records:
+        request = entry["request"]
+        for key in ("StackName", "TemplateBody", "FunctionName"):
+            if key in request:
+                request[key] = request[key].replace("ms-parity-rec-durable", prefix).replace(
+                    "ms-parity-rec-plain-fn", prefix + "-plain")
+    request = records[0]["request"]
+    cfn.create_stack(**request)
+    try:
+        assert _wait_stack(cfn, prefix)["StackStatus"] == "CREATE_COMPLETE"
+        yield prefix, records
+    finally:
+        _delete_cfn_test_stack(cfn, prefix)
+
+
+@pytest.mark.parametrize("entry_index", [7, 9, 11], ids=["unqualified", "latest-too-long", "version-too-long"])
+def test_recorded_durable_invoke_rejection(lam, recorded_durable_stack, entry_index):
+    _, records = recorded_durable_stack
+    entry = records[entry_index]
+    req = {**entry["request"], "Payload": b"{}"}
+    if req.get("Qualifier") == "1":
+        assert lam.publish_version(FunctionName=req["FunctionName"])["Version"] == "1"
+    with pytest.raises(ClientError) as exc:
+        lam.invoke(**req)
+    response = exc.value.response
+    assert response["ResponseMetadata"]["HTTPStatusCode"] == entry["http"]["status"]
+    assert response["ResponseMetadata"]["HTTPHeaders"]["x-amzn-errortype"] == entry["http"]["headers"]["x-amzn-errortype"]
+    assert response["Error"]["Code"] == entry["response"]["error"]["Error"]["Code"]
+    assert response["Error"]["Message"] == entry["response"]["error"]["Error"]["Message"]
+
+
+def test_recorded_durable_config_default_retention(cfn, lam, recorded_durable_stack):
+    stack, records = recorded_durable_stack
+    cfn.update_stack(**records[27]["request"])
+    assert _wait_stack(cfn, stack)["StackStatus"] == records[28]["response"]["Stacks"][0]["StackStatus"]
+    result = lam.get_function_configuration(**records[31]["request"])
+    assert result["DurableConfig"] == records[31]["response"]["DurableConfig"]
+
+
+def test_recorded_durable_config_removal_rolls_back(cfn, lam, recorded_durable_stack):
+    stack, records = recorded_durable_stack
+    cfn.update_stack(**records[12]["request"])
+    assert _wait_stack(cfn, stack)["StackStatus"] == records[13]["response"]["Stacks"][0]["StackStatus"]
+    cfn.update_stack(**records[19]["request"])
+    assert _wait_stack(cfn, stack)["StackStatus"] == records[20]["response"]["Stacks"][0]["StackStatus"]
+    expected = next(event for event in records[22]["response"]["StackEvents"]
+                    if event["LogicalResourceId"] == "Durable" and event["ResourceStatus"] == "UPDATE_FAILED")
+    failure = next(event for event in cfn.describe_stack_events(StackName=stack)["StackEvents"]
+                   if event["LogicalResourceId"] == "Durable" and event["ResourceStatus"] == "UPDATE_FAILED")
+    assert failure["ResourceStatusReason"] == expected["ResourceStatusReason"].replace("ms-parity-rec-durable", stack)
+    result = lam.get_function_configuration(**records[24]["request"])
+    assert result["DurableConfig"] == records[24]["response"]["DurableConfig"]
