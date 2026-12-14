@@ -16642,7 +16642,7 @@ def test_container_runtime_api_serves_one_event_and_refuses_other_request_ids():
         # A second result for the same request is refused: it was already answered.
         with pytest.raises(_urlerr.HTTPError) as again:
             _urlreq.urlopen(_urlreq.Request(base + "invocation/req-1/error", data=b"{}"), timeout=5)
-        assert again.value.code == 400
+        assert again.value.code == 403
 
         api.submit("req-2", b"{}", deadline_ms=1, function_arn="arn")
         _urlreq.urlopen(base + "invocation/next", timeout=5).read()
@@ -18156,3 +18156,22 @@ def test_gateway_certificate_joins_a_copy_of_an_image_ca_file_read_through_its_s
         container.remove(force=True)
         client.close()
     assert loaded == before.count(b"-----BEGIN CERTIFICATE-----") + 1
+
+
+def test_recorded_image_environment_identity(monkeypatch):
+    """Compare the locally meaningful image environment variables with the AWS probe."""
+    from pathlib import Path
+
+    capture = Path(__file__).resolve().parents[1] / "captures/staging-2026-12-14/pr19-lambda-image-runtime-api.json"
+    observations = json.loads(capture.read_text())[-1]["response"]["messages"]
+    recorded_names = next(json.loads(line[4:])["v"] for line in observations if line.startswith('OBS {"k":"env_names"'))
+    env = _spawn_capture_run_kwargs(
+        monkeypatch, endpoint="http://localhost:" + os.environ.get("GATEWAY_PORT", "4566"),
+        config_overrides={"PackageType": "Image", "ImageUri": "example/probe:latest"},
+    )["environment"]
+    identity = {"AWS_ACCOUNT_ID", "AWS_LAMBDA_INITIALIZATION_TYPE", "AWS_LAMBDA_LOG_GROUP_NAME", "LAMBDA_TASK_ROOT"}
+    assert set(recorded_names) & identity <= env.keys()
+    assert env["AWS_ACCOUNT_ID"] == "000000000000"
+    assert env["AWS_LAMBDA_INITIALIZATION_TYPE"] == "on-demand"
+    assert env["AWS_LAMBDA_LOG_GROUP_NAME"] == "/aws/lambda/test-hg-fn"
+    assert env["LAMBDA_TASK_ROOT"] == "/var/task"

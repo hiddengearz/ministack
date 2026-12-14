@@ -5259,7 +5259,14 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         "AWS_LAMBDA_FUNCTION_TIMEOUT": str(timeout),
     }
     container_env.update(execution_credentials(config))
-    if is_provided:
+    if package_type == "Image":
+        container_env.update({
+            "AWS_ACCOUNT_ID": get_account_id(),
+            "AWS_LAMBDA_INITIALIZATION_TYPE": "on-demand",
+            "AWS_LAMBDA_LOG_GROUP_NAME": (config.get("LoggingConfig") or {}).get("LogGroup")
+            or f"/aws/lambda/{config['FunctionName']}",
+        })
+    if is_provided or package_type == "Image":
         container_env["LAMBDA_TASK_ROOT"] = "/var/task"
     container_env["_HANDLER"] = handler
     # Layers are merged into /opt directly (see the spawn below), so the docker
