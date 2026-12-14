@@ -41620,3 +41620,25 @@ def test_recorded_durable_config_removal_rolls_back(cfn, lam, recorded_durable_s
     assert failure["ResourceStatusReason"] == expected["ResourceStatusReason"].replace("ms-parity-rec-durable", stack)
     result = lam.get_function_configuration(**records[24]["request"])
     assert result["DurableConfig"] == records[24]["response"]["DurableConfig"]
+
+
+def test_recorded_object_lock_configuration_without_versioning_rolls_back(cfn):
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "captures/staging-2026-12-14/pr22-cfn-s3-object-lock-config-only.json"
+    capture = json.loads(path.read_text())
+    stack = "rec-lock-config-" + _uuid_mod.uuid4().hex[:8]
+    cfn.create_stack(**{**capture[0]["request"], "StackName": stack})
+    try:
+        assert _wait_stack(cfn, stack)["StackStatus"] == capture[1]["response"]["Stacks"][0]["StackStatus"]
+        actual = next(event for event in cfn.describe_stack_events(StackName=stack)["StackEvents"]
+                      if event["ResourceStatus"] == "CREATE_FAILED")
+        expected = next(event for event in capture[3]["response"]["StackEvents"]
+                        if event["ResourceStatus"] == "CREATE_FAILED")
+        assert actual["LogicalResourceId"] == expected["LogicalResourceId"]
+        pattern = re.escape(expected["ResourceStatusReason"])
+        for value in ("<request-id>", "<extended-request-id>", "<uuid>"):
+            pattern = pattern.replace(re.escape(value), r"[^,)]+")
+        assert re.fullmatch(pattern, actual["ResourceStatusReason"])
+    finally:
+        _delete_cfn_test_stack(cfn, stack)

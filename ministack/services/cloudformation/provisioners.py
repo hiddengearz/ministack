@@ -1557,10 +1557,22 @@ def _s3_apply_object_lock(name, props):
     body = _s3_object_lock_xml(props)
     if body is None:
         return
-    _s3._bucket_versioning[name] = "Enabled"
+    if _cfn_bool(props.get("ObjectLockEnabled", False)):
+        _s3._bucket_versioning[name] = "Enabled"
+    _s3_check_object_lock_versioning(_s3._bucket_versioning.get(name))
     status, _headers, response = _s3._put_object_lock_configuration(name, body)
     if status >= 400:
         raise ValueError(f"AWS::S3::Bucket ObjectLockConfiguration rejected: {response!r}")
+
+
+def _s3_check_object_lock_versioning(status):
+    if status != "Enabled":
+        message = (
+            f"{_s3._OBJECT_LOCK_VERSIONING_REQUIRED} (Service: S3, Status Code: 409, "
+            f"Request ID: {new_uuid()}, Extended Request ID: {new_uuid()}) (SDK Attempt Count: 1)"
+        )
+        raise ValueError(f'Resource handler returned message: "{message}" '
+                         f"(RequestToken: {new_uuid()}, HandlerErrorCode: GeneralServiceException)")
 
 
 _S3_BUCKET_CONFIGURATIONS = (
@@ -1765,13 +1777,16 @@ def _s3_create(logical_id, props, stack_name):
     if _s3._bucket_owner_account(name) is not None:
         # Reached with DisableValidation: the resource handler refuses the existing name.
         raise ValueError(f"{name} already exists")
+    versioning = props.get("VersioningConfiguration", {})
+    if (not _cfn_bool(props.get("ObjectLockEnabled", False))
+            and (props.get("ObjectLockConfiguration") or {}).get("ObjectLockEnabled") == "Enabled"):
+        _s3_check_object_lock_versioning(versioning.get("Status"))
     _s3._buckets.setdefault(name, {
         "created": now_iso(),
         "objects": {},
         "region": get_region(),
         **_s3._new_bucket_public_access_block(),
     })
-    versioning = props.get("VersioningConfiguration", {})
     if versioning.get("Status") == "Enabled":
         _s3._bucket_versioning[name] = "Enabled"
     if "NotificationConfiguration" in props:
