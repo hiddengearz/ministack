@@ -7,6 +7,7 @@ the handler once (cold start) and then handles subsequent invocations without
 re-importing (warm).
 """
 
+import base64
 import hashlib
 import json
 import logging
@@ -1108,14 +1109,18 @@ function _msInstallAwsLambdaGlobal() {
 }
 
 // The writable a streaming handler gets: what it writes is collected for MiniStack's reply.
-function _msResponseStream(highWaterMark) {
+function _msResponseStream(highWaterMark, live) {
   const { Writable } = require("stream");
   const chunks = [];
   let written = false;
   const stream = new Writable({
     highWaterMark,
     write(chunk, encoding, cb) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding));
+      const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding);
+      chunks.push(data);
+      if (live && data.length) {
+        _realStdoutWrite(JSON.stringify({ status: "chunk", data: data.toString("base64") }) + "\n");
+      }
       cb();
     },
   });
@@ -1126,7 +1131,10 @@ function _msResponseStream(highWaterMark) {
       data = JSON.stringify(chunk);
     }
     if (!written && typeof stream._onBeforeFirstWrite === "function") {
-      stream._onBeforeFirstWrite((ch) => origWrite(ch));
+      const prelude = [];
+      stream._onBeforeFirstWrite((ch) => prelude.push(Buffer.from(ch)));
+      data = Buffer.concat([...prelude, Buffer.from(data, typeof encoding === "string" ? encoding : undefined)]);
+      encoding = typeof encoding === "function" ? encoding : undefined;
     }
     written = true;
     return origWrite(data, encoding, callback);
@@ -1142,8 +1150,8 @@ function _msResponseStream(highWaterMark) {
 // One streaming invocation, as the runtime's StreamingInvokeProcessor runs it: the handler must
 // return a promise, and the invocation ends when that settles and the stream has finished. A
 // failure after the first write keeps what was written; the runtime sends it with error trailers.
-async function _msInvokeStreaming(event, context) {
-  const rs = _msResponseStream(handlerFn[_MS_HANDLER_HIGHWATERMARK]);
+async function _msInvokeStreaming(event, context, live) {
+  const rs = _msResponseStream(handlerFn[_MS_HANDLER_HIGHWATERMARK], live);
   try {
     const result = handlerFn(event, rs.stream, context);
     if (typeof result !== "object" || result === null || typeof result.then !== "function") {
@@ -1153,7 +1161,12 @@ async function _msInvokeStreaming(event, context) {
     await require("stream").promises.finished(rs.stream);
   } catch (e) {
     console.error("Invoke Error", JSON.stringify(_msFormatError(e)));
-    _msFail(e, { trace: (e && e.stack) || "", stream: rs.body() });
+    const payload = _msFormatError(e);
+    const taskRoot = process.env.LAMBDA_TASK_ROOT || process.cwd();
+    payload.trace = payload.trace
+      .filter((line) => !line.includes(__filename + ":"))
+      .map((line) => line.replaceAll(taskRoot + "/", "/var/task/"));
+    _msFail(e, { payload, trace: (e && e.stack) || "", stream: rs.body() });
     return;
   }
   _realStdoutWrite(JSON.stringify({ status: "ok", result: null, stream: rs.body() }) + "\n");
@@ -1349,7 +1362,7 @@ rl.on("line", async (line) => {
       context.fail = (err) => settle(err || new Error("fail"));
 
       if (handlerFn[_MS_HANDLER_STREAMING]) {
-        await _msInvokeStreaming(event, context);
+        await _msInvokeStreaming(event, context, ctx.live_stream);
         return;
       }
       const result = handlerFn(event, context, callback);
@@ -1695,7 +1708,8 @@ class Worker:
         return "\n".join(lines)
 
     def invoke(self, event, request_id: str, *, trace_id: str | None = None,
-               depth=None, durable: dict | None = None, invoked_function_arn: str | None = None) -> dict:
+               depth=None, durable: dict | None = None, invoked_function_arn: str | None = None,
+               on_chunk=None) -> dict:
         """Run one invocation on this worker.
 
         The per-invocation values travel beside the payload, not inside it:
@@ -1727,6 +1741,7 @@ class Worker:
                     "trace_id": trace_id,
                     "depth": depth,
                     "durable": durable or {},
+                    "live_stream": on_chunk is not None,
                 },
             }
             result_box: list = []
@@ -1736,6 +1751,13 @@ class Worker:
                     self._proc.stdin.write(json.dumps(envelope) + "\n")
                     self._proc.stdin.flush()
                     response_line = self._responses.readline()
+                    while on_chunk is not None and response_line:
+                        response = json.loads(response_line)
+                        if response.get("status") != "chunk":
+                            result_box.append(response)
+                            return
+                        on_chunk(base64.b64decode(response["data"]))
+                        response_line = self._responses.readline()
                     if not response_line:
                         try:
                             returncode = self._proc.wait(timeout=5)

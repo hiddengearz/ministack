@@ -56,12 +56,13 @@ def _make_zip_js(code: str, filename: str = "index.js") -> bytes:
 
 
 @contextlib.contextmanager
-def _nodejs_lambda(lam, code, *, prefix="lam-node", runtime="nodejs20.x"):
+def _nodejs_lambda(lam, code, *, prefix="lam-node", runtime="nodejs20.x", timeout=3):
     """Create a Node.js zip Lambda for the test, delete it on exit."""
     fname = f"{prefix}-{_uuid_mod.uuid4().hex[:8]}"
     lam.create_function(
         FunctionName=fname,
         Runtime=runtime,
+        Timeout=timeout,
         Role=_LAMBDA_ROLE,
         Handler="index.handler",
         Code={"ZipFile": _make_zip_js(code, "index.js")},
@@ -12815,14 +12816,12 @@ def test_lambda_streamify_response_error_mid_stream_rides_invoke_complete(lam, e
 
 
 @pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
-def test_lambda_streamify_response_error_mid_stream_plain_invoke_is_unhandled(lam, executor):
-    """A plain Invoke reports the streaming handler's failure as an Unhandled function error."""
+def test_lambda_streamify_response_error_mid_stream_plain_invoke_keeps_payload(lam, executor):
+    """A plain Invoke returns the bytes the runtime wrote before its error."""
     with _nodejs_lambda(lam, _STREAM_FAILS_MIDWAY_JS, prefix="rs-err-inv", runtime="nodejs24.x") as fname:
         resp = lam.invoke(FunctionName=fname, Payload=b"{}")
-        assert resp.get("FunctionError") == "Unhandled"
-        payload = json.loads(resp["Payload"].read())
-        assert payload["errorType"] == "TypeError"
-        assert payload["errorMessage"] == "boom mid-stream"
+        assert "FunctionError" not in resp
+        assert resp["Payload"].read() == b"partial"
 
 
 @pytest.mark.parametrize("executor", _STREAM_EXECUTORS)
@@ -18175,3 +18174,96 @@ def test_recorded_image_environment_identity(monkeypatch):
     assert env["AWS_LAMBDA_INITIALIZATION_TYPE"] == "on-demand"
     assert env["AWS_LAMBDA_LOG_GROUP_NAME"] == "/aws/lambda/test-hg-fn"
     assert env["LAMBDA_TASK_ROOT"] == "/var/task"
+
+
+@pytest.fixture
+def recorded_stream_handler(lam):
+    from pathlib import Path
+
+    folder = Path(__file__).resolve().parents[1] / "captures/staging-2026-12-14"
+    capture = json.loads((folder / "pr23-lambda-response-streaming.json").read_text())
+    source = (folder / "sources/stream-handler.js").read_text()
+    with _nodejs_lambda(lam, source, prefix="recorded-stream", runtime="nodejs22.x", timeout=30) as name:
+        yield name, capture
+
+
+def _without_probe_clock(payload):
+    return re.sub(rb" t=\d+\n", b" t=<elapsed>\n", payload)
+
+
+@pytest.mark.parametrize("index", [5, 6, 7], ids=["prelude", "no-prelude", "error-after-write"])
+def test_recorded_function_url_streams_each_write(lam, recorded_stream_handler, index):
+    name, capture = recorded_stream_handler
+    entry = capture[index]
+    url = lam.create_function_url_config(FunctionName=name, AuthType="NONE", InvokeMode="RESPONSE_STREAM")
+    path = "/" + entry["request"]["url"].removeprefix("<function-url>")
+    try:
+        with _urlreq.urlopen(_function_url_request(_function_url_id(url["FunctionUrl"]), path=path), timeout=10) as response:
+            assert response.status == entry["http"]["status"]
+            lines, times = [], []
+            for _ in entry["response"]["chunks"]:
+                lines.append(response.readline())
+                times.append(time.monotonic())
+            assert not response.read()
+            expected_headers = {name.lower(): value for name, value in entry["http"]["headers"].items()}
+            for header in ("content-type", "transfer-encoding", "x-probe"):
+                assert response.headers.get(header) == expected_headers.get(header)
+        expected = [chunk["bytes"].encode() for chunk in entry["response"]["chunks"]]
+        assert [_without_probe_clock(line) for line in lines] == [_without_probe_clock(line) for line in expected]
+        assert all(b - a > 0.5 for a, b in zip(times, times[1:]))
+    finally:
+        lam.delete_function_url_config(FunctionName=name)
+
+
+def test_recorded_buffered_invoke_retains_stream_on_error(lam, recorded_stream_handler):
+    name, capture = recorded_stream_handler
+    entry = capture[10]
+    result = lam.invoke(FunctionName=name, Payload=b'{"mode":"fail"}')
+    assert result["StatusCode"] == entry["http"]["status"]
+    assert "FunctionError" not in result
+    headers = result["ResponseMetadata"]["HTTPHeaders"]
+    for name in ("content-type", "x-amz-executed-version", "x-amzn-remapped-content-length"):
+        assert headers[name] == entry["http"]["headers"][name]
+    assert _without_probe_clock(result["Payload"].read()) == _without_probe_clock(
+        entry["response"]["Payload"]["_stream"].encode())
+
+
+def test_recorded_invoke_with_response_stream_delivers_chunks(lam, recorded_stream_handler):
+    name, capture = recorded_stream_handler
+    entry = capture[11]
+    result = lam.invoke_with_response_stream(FunctionName=name, Payload=entry["request"]["Payload"].encode())
+    assert result["StatusCode"] == entry["http"]["status"]
+    headers = result["ResponseMetadata"]["HTTPHeaders"]
+    for name in ("content-type", "transfer-encoding", "x-amz-executed-version", "x-amzn-remapped-content-type"):
+        assert headers[name] == entry["http"]["headers"][name]
+    events, times = [], []
+    for event in result["EventStream"]:
+        events.append(event)
+        times.append(time.monotonic())
+    expected = [{item["event"]: item["value"]} for item in entry["response"]["events"]]
+    assert [list(event) for event in events] == [list(event) for event in expected]
+    for actual, recorded in zip(events[:-1], expected[:-1]):
+        assert _without_probe_clock(actual["PayloadChunk"]["Payload"]) == _without_probe_clock(
+            recorded["PayloadChunk"]["Payload"].encode())
+    assert events[-1] == expected[-1]
+    assert all(b - a > 0.5 for a, b in zip(times, times[1:]))
+
+
+def test_recorded_invoke_with_response_stream_error_details(lam, recorded_stream_handler):
+    name, capture = recorded_stream_handler
+    entry = capture[12]
+    result = lam.invoke_with_response_stream(FunctionName=name, Payload=entry["request"]["Payload"].encode())
+    payload, _, complete = _stream_events(result)
+    expected = entry["response"]["events"][-1]["value"]
+    assert payload
+    assert complete.keys() == expected.keys()
+    assert complete["ErrorCode"] == expected["ErrorCode"]
+    details = json.loads(complete["ErrorDetails"])
+    assert complete["ErrorDetails"] == json.dumps(details, separators=(",", ":"))
+    expected_details = json.loads(expected["ErrorDetails"])
+    assert details.keys() == expected_details.keys()
+    assert details["errorMessage"] == expected_details["errorMessage"]
+    assert details["errorType"] == expected_details["errorType"]
+    assert details["trace"][0] == expected_details["trace"][0]
+    recorded_file = re.search(r"/var/task/[^:]+", expected_details["trace"][1]).group()
+    assert recorded_file in details["trace"][1]
