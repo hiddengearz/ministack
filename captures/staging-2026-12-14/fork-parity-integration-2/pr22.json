@@ -1,0 +1,204 @@
+[
+ {
+  "step": "create",
+  "status": "CREATE_COMPLETE",
+  "reason": ""
+ },
+ {
+  "step": "after create",
+  "bucket": "BucketA",
+  "lock": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled"
+   }
+  },
+  "versioning": {
+   "Status": "Enabled"
+  }
+ },
+ {
+  "step": "after create",
+  "bucket": "BucketB",
+  "lock": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled",
+    "Rule": {
+     "DefaultRetention": {
+      "Mode": "GOVERNANCE",
+      "Days": 1
+     }
+    }
+   }
+  },
+  "versioning": {
+   "Status": "Enabled"
+  }
+ },
+ {
+  "step": "after create",
+  "bucket": "BucketPlain",
+  "lock": {
+   "error": {
+    "Code": "ObjectLockConfigurationNotFoundError",
+    "Message": "Object Lock configuration does not exist for this bucket",
+    "Resource": "/ms-parity-rec-lock-bucketplain-aae77df1a63d2"
+   },
+   "status": 404
+  },
+  "versioning": {}
+ },
+ {
+  "step": "B drops Rule",
+  "status": "UPDATE_COMPLETE",
+  "reason": ""
+ },
+ {
+  "step": "after B drops Rule",
+  "bucket": "BucketA",
+  "lock": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled"
+   }
+  },
+  "versioning": {
+   "Status": "Enabled"
+  }
+ },
+ {
+  "step": "after B drops Rule",
+  "bucket": "BucketB",
+  "lock": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled"
+   }
+  },
+  "versioning": {
+   "Status": "Enabled"
+  }
+ },
+ {
+  "step": "after B drops Rule",
+  "bucket": "BucketPlain",
+  "lock": {
+   "error": {
+    "Code": "ObjectLockConfigurationNotFoundError",
+    "Message": "Object Lock configuration does not exist for this bucket",
+    "Resource": "/ms-parity-rec-lock-bucketplain-aae77df1a63d2"
+   },
+   "status": 404
+  },
+  "versioning": {}
+ },
+ {
+  "step": "A drops ObjectLockEnabled",
+  "status": "UPDATE_COMPLETE",
+  "reason": ""
+ },
+ {
+  "step": "after A drops ObjectLockEnabled",
+  "bucket": "BucketA",
+  "lock": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled"
+   }
+  },
+  "versioning": {
+   "Status": "Enabled"
+  }
+ },
+ {
+  "step": "after A drops ObjectLockEnabled",
+  "bucket": "BucketB",
+  "lock": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled"
+   }
+  },
+  "versioning": {
+   "Status": "Enabled"
+  }
+ },
+ {
+  "step": "after A drops ObjectLockEnabled",
+  "bucket": "BucketPlain",
+  "lock": {
+   "error": {
+    "Code": "ObjectLockConfigurationNotFoundError",
+    "Message": "Object Lock configuration does not exist for this bucket",
+    "Resource": "/ms-parity-rec-lock-bucketplain-aae77df1a63d2"
+   },
+   "status": 404
+  },
+  "versioning": {}
+ },
+ {
+  "step": "B GOVERNANCE 2 days",
+  "status": "UPDATE_COMPLETE",
+  "reason": ""
+ },
+ {
+  "step": "after B GOVERNANCE 2 days",
+  "bucket": "BucketA",
+  "lock": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled"
+   }
+  },
+  "versioning": {
+   "Status": "Enabled"
+  }
+ },
+ {
+  "step": "after B GOVERNANCE 2 days",
+  "bucket": "BucketB",
+  "lock": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled",
+    "Rule": {
+     "DefaultRetention": {
+      "Mode": "GOVERNANCE",
+      "Days": 2
+     }
+    }
+   }
+  },
+  "versioning": {
+   "Status": "Enabled"
+  }
+ },
+ {
+  "step": "after B GOVERNANCE 2 days",
+  "bucket": "BucketPlain",
+  "lock": {
+   "error": {
+    "Code": "ObjectLockConfigurationNotFoundError",
+    "Message": "Object Lock configuration does not exist for this bucket",
+    "Resource": "/ms-parity-rec-lock-bucketplain-aae77df1a63d2"
+   },
+   "status": 404
+  },
+  "versioning": {}
+ },
+ {
+  "step": "config only (no ObjectLockEnabled)",
+  "status": "CREATE_COMPLETE",
+  "reason": ""
+ },
+ {
+  "step": "config only read",
+  "lock": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled",
+    "Rule": {
+     "DefaultRetention": {
+      "Mode": "GOVERNANCE",
+      "Days": 1
+     }
+    }
+   }
+  },
+  "versioning": {
+   "Status": "Enabled"
+  }
+ }
+]

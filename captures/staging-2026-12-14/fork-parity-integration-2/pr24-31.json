@@ -1,0 +1,270 @@
+{
+ "results": [
+  {
+   "status": 200,
+   "headers": {
+    "Content-Type": "application/json",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "Content-Length": "1094",
+    "date": "Mon, 14 Dec 2026 20:16:09 GMT"
+   },
+   "body": "{\"mode\":\"echo\",\"event\":{\"version\":\"2.0\",\"routeKey\":\"$default\",\"rawPath\":\"/\",\"rawQueryString\":\"a=1&b=two\",\"headers\":{\"accept-encoding\":\"identity\",\"user-agent\":\"python-urllib3/2.8.0\",\"x-custom\":\"abc\",\"accept\":\"application/json\",\"host\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"connection\":\"close\",\"x-amzn-tls-cipher-suite\":\"TLS_AES_128_GCM_SHA256\",\"x-amzn-tls-version\":\"TLSv1.3\",\"x-amzn-trace-id\":\"Root=1-<trace>\",\"x-forwarded-for\":\"127.0.0.1\",\"x-forwarded-port\":\"443\",\"x-forwarded-proto\":\"https\"},\"requestContext\":{\"accountId\":\"anonymous\",\"apiId\":\"<url-id>\",\"domainName\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"domainPrefix\":\"<url-id>\",\"http\":{\"method\":\"GET\",\"path\":\"/\",\"protocol\":\"HTTP/1.1\",\"sourceIp\":\"127.0.0.1\",\"userAgent\":\"python-urllib3/2.8.0\"},\"requestId\":\"<uuid>\",\"routeKey\":\"$default\",\"stage\":\"$default\",\"time\":\"14/Dec/2026:15:16:09 +0000\",\"timeEpoch\":1797279369390},\"isBase64Encoded\":false,\"queryStringParameters\":{\"a\":\"1\",\"b\":\"two\"}}}",
+   "label": "REST GET /echo with query and custom headers",
+   "seconds": 0.12
+  },
+  {
+   "status": 200,
+   "headers": {
+    "Content-Type": "application/json",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "Content-Length": "1053",
+    "date": "Mon, 14 Dec 2026 20:16:09 GMT"
+   },
+   "body": "{\"mode\":\"echo\",\"event\":{\"version\":\"2.0\",\"routeKey\":\"$default\",\"rawPath\":\"/\",\"rawQueryString\":\"fixed=1&a=1\",\"headers\":{\"accept-encoding\":\"identity\",\"user-agent\":\"python-urllib3/2.8.0\",\"host\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"connection\":\"close\",\"x-amzn-tls-cipher-suite\":\"TLS_AES_128_GCM_SHA256\",\"x-amzn-tls-version\":\"TLSv1.3\",\"x-amzn-trace-id\":\"Root=1-<trace>\",\"x-forwarded-for\":\"127.0.0.1\",\"x-forwarded-port\":\"443\",\"x-forwarded-proto\":\"https\"},\"requestContext\":{\"accountId\":\"anonymous\",\"apiId\":\"<url-id>\",\"domainName\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"domainPrefix\":\"<url-id>\",\"http\":{\"method\":\"GET\",\"path\":\"/\",\"protocol\":\"HTTP/1.1\",\"sourceIp\":\"127.0.0.1\",\"userAgent\":\"python-urllib3/2.8.0\"},\"requestId\":\"<uuid>\",\"routeKey\":\"$default\",\"stage\":\"$default\",\"time\":\"14/Dec/2026:15:16:09 +0000\",\"timeEpoch\":1797279369509},\"isBase64Encoded\":false,\"queryStringParameters\":{\"fixed\":\"1\",\"a\":\"1\"}}}",
+   "label": "REST fixed query",
+   "seconds": 0.05
+  },
+  {
+   "status": 201,
+   "headers": {
+    "Content-Type": "text/plain",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "Content-Length": "39",
+    "date": "Mon, 14 Dec 2026 20:16:12 GMT"
+   },
+   "body": "chunk0 t=0\nchunk1 t=1003\nchunk2 t=2005\n",
+   "label": "REST -> stream URL",
+   "seconds": 3.14
+  },
+  {
+   "status": 400,
+   "headers": {
+    "Content-Type": "application/json",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "Content-Length": "239",
+    "date": "Mon, 14 Dec 2026 20:16:12 GMT"
+   },
+   "body": "<ErrorResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><Error><Type>Sender</Type><Code>InvalidAction</Code><Message>Unknown STS action: </Message></Error><RequestId><uuid></RequestId></ErrorResponse>",
+   "label": "REST -> AWS host (STS)",
+   "seconds": 0.05
+  },
+  {
+   "status": 500,
+   "headers": {
+    "Content-Type": "application/json",
+    "x-amzn-ErrorType": "InternalServerErrorException",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "Content-Length": "36",
+    "date": "Mon, 14 Dec 2026 20:16:12 GMT"
+   },
+   "body": "{\"message\": \"Internal server error\"}",
+   "label": "REST -> unresolvable",
+   "seconds": 0.03
+  },
+  {
+   "status": 200,
+   "headers": {
+    "Content-Type": "application/json",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "Content-Length": "25",
+    "date": "Mon, 14 Dec 2026 20:16:12 GMT"
+   },
+   "body": "{\"ok\":true,\"from\":\"mock\"}",
+   "label": "REST MOCK",
+   "seconds": 0.0
+  },
+  {
+   "status": 200,
+   "headers": {
+    "Content-Type": "application/json",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "Content-Length": "1070",
+    "date": "Mon, 14 Dec 2026 20:16:12 GMT"
+   },
+   "body": "{\"mode\":\"echo\",\"event\":{\"version\":\"2.0\",\"routeKey\":\"$default\",\"rawPath\":\"/extra/path\",\"rawQueryString\":\"a=1\",\"headers\":{\"accept-encoding\":\"identity\",\"user-agent\":\"python-urllib3/2.8.0\",\"x-custom\":\"abc\",\"host\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"connection\":\"close\",\"x-amzn-tls-cipher-suite\":\"TLS_AES_128_GCM_SHA256\",\"x-amzn-tls-version\":\"TLSv1.3\",\"x-amzn-trace-id\":\"Root=1-<trace>\",\"x-forwarded-for\":\"127.0.0.1\",\"x-forwarded-port\":\"443\",\"x-forwarded-proto\":\"https\"},\"requestContext\":{\"accountId\":\"anonymous\",\"apiId\":\"<url-id>\",\"domainName\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"domainPrefix\":\"<url-id>\",\"http\":{\"method\":\"GET\",\"path\":\"/extra/path\",\"protocol\":\"HTTP/1.1\",\"sourceIp\":\"127.0.0.1\",\"userAgent\":\"python-urllib3/2.8.0\"},\"requestId\":\"<uuid>\",\"routeKey\":\"$default\",\"stage\":\"$default\",\"time\":\"14/Dec/2026:15:16:12 +0000\",\"timeEpoch\":1797279372780},\"isBase64Encoded\":false,\"queryStringParameters\":{\"a\":\"1\"}}}",
+   "label": "REST proxy GET",
+   "seconds": 0.05
+  },
+  {
+   "status": 200,
+   "headers": {
+    "Content-Type": "application/json",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "Content-Length": "1119",
+    "date": "Mon, 14 Dec 2026 20:16:12 GMT"
+   },
+   "body": "{\"mode\":\"echo\",\"event\":{\"version\":\"2.0\",\"routeKey\":\"$default\",\"rawPath\":\"/post/here\",\"rawQueryString\":\"\",\"headers\":{\"content-length\":\"17\",\"accept-encoding\":\"identity\",\"user-agent\":\"python-urllib3/2.8.0\",\"content-type\":\"application/json\",\"x-custom\":\"abc\",\"host\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"connection\":\"close\",\"x-amzn-tls-cipher-suite\":\"TLS_AES_128_GCM_SHA256\",\"x-amzn-tls-version\":\"TLSv1.3\",\"x-amzn-trace-id\":\"Root=1-<trace>\",\"x-forwarded-for\":\"127.0.0.1\",\"x-forwarded-port\":\"443\",\"x-forwarded-proto\":\"https\"},\"requestContext\":{\"accountId\":\"anonymous\",\"apiId\":\"<url-id>\",\"domainName\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"domainPrefix\":\"<url-id>\",\"http\":{\"method\":\"POST\",\"path\":\"/post/here\",\"protocol\":\"HTTP/1.1\",\"sourceIp\":\"127.0.0.1\",\"userAgent\":\"python-urllib3/2.8.0\"},\"requestId\":\"<uuid>\",\"routeKey\":\"$default\",\"stage\":\"$default\",\"time\":\"14/Dec/2026:15:16:12 +0000\",\"timeEpoch\":1797279372835},\"isBase64Encoded\":false,\"body\":\"{\\\"hello\\\":\\\"world\\\"}\"}}",
+   "label": "REST proxy POST",
+   "seconds": 0.06
+  },
+  {
+   "status": 200,
+   "headers": {
+    "Content-Type": "application/json",
+    "apigw-requestid": "<redacted>",
+    "Content-Length": "1054",
+    "date": "Mon, 14 Dec 2026 20:16:12 GMT"
+   },
+   "body": "{\"mode\":\"echo\",\"event\":{\"version\":\"2.0\",\"routeKey\":\"$default\",\"rawPath\":\"/fn\",\"rawQueryString\":\"a=1\",\"headers\":{\"accept-encoding\":\"identity\",\"user-agent\":\"python-urllib3/2.8.0\",\"x-custom\":\"abc\",\"host\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"connection\":\"close\",\"x-amzn-tls-cipher-suite\":\"TLS_AES_128_GCM_SHA256\",\"x-amzn-tls-version\":\"TLSv1.3\",\"x-amzn-trace-id\":\"Root=1-<trace>\",\"x-forwarded-for\":\"127.0.0.1\",\"x-forwarded-port\":\"443\",\"x-forwarded-proto\":\"https\"},\"requestContext\":{\"accountId\":\"anonymous\",\"apiId\":\"<url-id>\",\"domainName\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"domainPrefix\":\"<url-id>\",\"http\":{\"method\":\"GET\",\"path\":\"/fn\",\"protocol\":\"HTTP/1.1\",\"sourceIp\":\"127.0.0.1\",\"userAgent\":\"python-urllib3/2.8.0\"},\"requestId\":\"<uuid>\",\"routeKey\":\"$default\",\"stage\":\"$default\",\"time\":\"14/Dec/2026:15:16:12 +0000\",\"timeEpoch\":1797279372891},\"isBase64Encoded\":false,\"queryStringParameters\":{\"a\":\"1\"}}}",
+   "label": "HTTP API -> fn",
+   "seconds": 0.06
+  },
+  {
+   "status": 403,
+   "headers": {
+    "Content-Type": "application/json",
+    "apigw-requestid": "<redacted>",
+    "Content-Length": "42",
+    "date": "Mon, 14 Dec 2026 20:16:12 GMT"
+   },
+   "body": "{\"message\":\"Missing Authentication Token\"}",
+   "label": "HTTP API -> REST invoke URL",
+   "seconds": 0.01
+  },
+  {
+   "status": 400,
+   "headers": {
+    "Content-Type": "application/json",
+    "apigw-requestid": "<redacted>",
+    "Content-Length": "239",
+    "date": "Mon, 14 Dec 2026 20:16:12 GMT"
+   },
+   "body": "<ErrorResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><Error><Type>Sender</Type><Code>InvalidAction</Code><Message>Unknown STS action: </Message></Error><RequestId><uuid></RequestId></ErrorResponse>",
+   "label": "HTTP API -> AWS host (STS)",
+   "seconds": 0.0
+  },
+  {
+   "status": 200,
+   "headers": {
+    "Content-Type": "application/json",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "Content-Length": "996",
+    "date": "Mon, 14 Dec 2026 20:16:13 GMT"
+   },
+   "body": "{\"mode\":\"echo\",\"event\":{\"version\":\"2.0\",\"routeKey\":\"$default\",\"rawPath\":\"/\",\"rawQueryString\":\"\",\"headers\":{\"accept-encoding\":\"identity\",\"user-agent\":\"python-urllib3/2.8.0\",\"host\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"connection\":\"close\",\"x-amzn-tls-cipher-suite\":\"TLS_AES_128_GCM_SHA256\",\"x-amzn-tls-version\":\"TLSv1.3\",\"x-amzn-trace-id\":\"Root=1-<trace>\",\"x-forwarded-for\":\"127.0.0.1\",\"x-forwarded-port\":\"443\",\"x-forwarded-proto\":\"https\"},\"requestContext\":{\"accountId\":\"anonymous\",\"apiId\":\"<url-id>\",\"domainName\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"domainPrefix\":\"<url-id>\",\"http\":{\"method\":\"GET\",\"path\":\"/\",\"protocol\":\"HTTP/1.1\",\"sourceIp\":\"127.0.0.1\",\"userAgent\":\"python-urllib3/2.8.0\"},\"requestId\":\"<uuid>\",\"routeKey\":\"$default\",\"stage\":\"$default\",\"time\":\"14/Dec/2026:15:16:12 +0000\",\"timeEpoch\":1797279372957},\"isBase64Encoded\":false}}",
+   "label": "REST fast default",
+   "seconds": 0.06
+  },
+  {
+   "status": 504,
+   "headers": {
+    "Content-Type": "application/json",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "Content-Length": "40",
+    "date": "Mon, 14 Dec 2026 20:16:14 GMT"
+   },
+   "body": "{\"message\":\"Endpoint request timed out\"}",
+   "label": "REST slow1000",
+   "seconds": 1.01
+  },
+  {
+   "status": 504,
+   "headers": {
+    "Content-Type": "application/json",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "Content-Length": "40",
+    "date": "Mon, 14 Dec 2026 20:16:15 GMT"
+   },
+   "body": "{\"message\":\"Endpoint request timed out\"}",
+   "label": "REST HTTP slow1000",
+   "seconds": 1.01
+  },
+  {
+   "status": 200,
+   "headers": {
+    "Content-Type": "application/json",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "Content-Length": "1047",
+    "date": "Mon, 14 Dec 2026 20:16:17 GMT"
+   },
+   "body": "{\"mode\":\"echo\",\"event\":{\"version\":\"2.0\",\"routeKey\":\"$default\",\"rawPath\":\"/\",\"rawQueryString\":\"sleep=2000\",\"headers\":{\"accept-encoding\":\"identity\",\"user-agent\":\"python-urllib3/2.8.0\",\"host\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"connection\":\"close\",\"x-amzn-tls-cipher-suite\":\"TLS_AES_128_GCM_SHA256\",\"x-amzn-tls-version\":\"TLSv1.3\",\"x-amzn-trace-id\":\"Root=1-<trace>\",\"x-forwarded-for\":\"127.0.0.1\",\"x-forwarded-port\":\"443\",\"x-forwarded-proto\":\"https\"},\"requestContext\":{\"accountId\":\"anonymous\",\"apiId\":\"<url-id>\",\"domainName\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"domainPrefix\":\"<url-id>\",\"http\":{\"method\":\"GET\",\"path\":\"/\",\"protocol\":\"HTTP/1.1\",\"sourceIp\":\"127.0.0.1\",\"userAgent\":\"python-urllib3/2.8.0\"},\"requestId\":\"<uuid>\",\"routeKey\":\"$default\",\"stage\":\"$default\",\"time\":\"14/Dec/2026:15:16:15 +0000\",\"timeEpoch\":1797279375032},\"isBase64Encoded\":false,\"queryStringParameters\":{\"sleep\":\"2000\"}}}",
+   "label": "REST slow3000 sleep2000",
+   "seconds": 2.16
+  },
+  {
+   "status": 200,
+   "headers": {
+    "Content-Type": "application/json",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "Content-Length": "1047",
+    "date": "Mon, 14 Dec 2026 20:16:22 GMT"
+   },
+   "body": "{\"mode\":\"echo\",\"event\":{\"version\":\"2.0\",\"routeKey\":\"$default\",\"rawPath\":\"/\",\"rawQueryString\":\"sleep=5000\",\"headers\":{\"accept-encoding\":\"identity\",\"user-agent\":\"python-urllib3/2.8.0\",\"host\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"connection\":\"close\",\"x-amzn-tls-cipher-suite\":\"TLS_AES_128_GCM_SHA256\",\"x-amzn-tls-version\":\"TLSv1.3\",\"x-amzn-trace-id\":\"Root=1-<trace>\",\"x-forwarded-for\":\"127.0.0.1\",\"x-forwarded-port\":\"443\",\"x-forwarded-proto\":\"https\"},\"requestContext\":{\"accountId\":\"anonymous\",\"apiId\":\"<url-id>\",\"domainName\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"domainPrefix\":\"<url-id>\",\"http\":{\"method\":\"GET\",\"path\":\"/\",\"protocol\":\"HTTP/1.1\",\"sourceIp\":\"127.0.0.1\",\"userAgent\":\"python-urllib3/2.8.0\"},\"requestId\":\"<uuid>\",\"routeKey\":\"$default\",\"stage\":\"$default\",\"time\":\"14/Dec/2026:15:16:17 +0000\",\"timeEpoch\":1797279377186},\"isBase64Encoded\":false,\"queryStringParameters\":{\"sleep\":\"5000\"}}}",
+   "label": "REST default timeout sleep5000",
+   "seconds": 5.06
+  },
+  {
+   "status": 200,
+   "headers": {
+    "Content-Type": "application/json",
+    "apigw-requestid": "<redacted>",
+    "Content-Length": "1059",
+    "date": "Mon, 14 Dec 2026 20:16:22 GMT"
+   },
+   "body": "{\"mode\":\"echo\",\"event\":{\"version\":\"2.0\",\"routeKey\":\"$default\",\"rawPath\":\"/\",\"rawQueryString\":\"sleep=5000%2Fslow\",\"headers\":{\"accept-encoding\":\"identity\",\"user-agent\":\"python-urllib3/2.8.0\",\"host\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"connection\":\"close\",\"x-amzn-tls-cipher-suite\":\"TLS_AES_128_GCM_SHA256\",\"x-amzn-tls-version\":\"TLSv1.3\",\"x-amzn-trace-id\":\"Root=1-<trace>\",\"x-forwarded-for\":\"127.0.0.1\",\"x-forwarded-port\":\"443\",\"x-forwarded-proto\":\"https\"},\"requestContext\":{\"accountId\":\"anonymous\",\"apiId\":\"<url-id>\",\"domainName\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"domainPrefix\":\"<url-id>\",\"http\":{\"method\":\"GET\",\"path\":\"/\",\"protocol\":\"HTTP/1.1\",\"sourceIp\":\"127.0.0.1\",\"userAgent\":\"python-urllib3/2.8.0\"},\"requestId\":\"<uuid>\",\"routeKey\":\"$default\",\"stage\":\"$default\",\"time\":\"14/Dec/2026:15:16:22 +0000\",\"timeEpoch\":1797279382250},\"isBase64Encoded\":false,\"queryStringParameters\":{\"sleep\":\"5000/slow\"}}}",
+   "label": "HTTP API slow1000",
+   "seconds": 0.06
+  }
+ ],
+ "get_integration": {
+  "fast": {
+   "type": "HTTP_PROXY",
+   "httpMethod": "GET",
+   "uri": "https://<url-id>.lambda-url.us-east-1.on.aws/",
+   "connectionType": "INTERNET",
+   "requestParameters": {},
+   "requestTemplates": {},
+   "passthroughBehavior": "WHEN_NO_MATCH",
+   "timeoutInMillis": 29000,
+   "cacheNamespace": "67676bd8",
+   "cacheKeyParameters": [],
+   "integrationResponses": {}
+  },
+  "slow1000": {
+   "type": "HTTP_PROXY",
+   "httpMethod": "GET",
+   "uri": "https://<url-id>.lambda-url.us-east-1.on.aws/?sleep=5000",
+   "connectionType": "INTERNET",
+   "requestParameters": {},
+   "requestTemplates": {},
+   "passthroughBehavior": "WHEN_NO_MATCH",
+   "timeoutInMillis": 1000,
+   "cacheNamespace": "ce96c947",
+   "cacheKeyParameters": [],
+   "integrationResponses": {}
+  },
+  "slow1000http": {
+   "type": "HTTP",
+   "httpMethod": "GET",
+   "uri": "https://<url-id>.lambda-url.us-east-1.on.aws/?sleep=5000",
+   "connectionType": "INTERNET",
+   "requestParameters": {},
+   "requestTemplates": {},
+   "passthroughBehavior": "WHEN_NO_MATCH",
+   "timeoutInMillis": 1000,
+   "cacheNamespace": "4ee52194",
+   "cacheKeyParameters": [],
+   "integrationResponses": {
+    "200": {
+     "statusCode": "200",
+     "selectionPattern": "",
+     "responseParameters": {},
+     "responseTemplates": {}
+    }
+   }
+  }
+ }
+}

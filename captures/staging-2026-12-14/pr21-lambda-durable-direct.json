@@ -1,0 +1,314 @@
+[
+ {
+  "label": "create ms-parity-rec-durable2",
+  "op": "CreateFunction",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable2",
+   "Runtime": "nodejs22.x",
+   "Handler": "index.handler",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Code": {
+    "ZipFile": {
+     "_bytes_b64": "UEsDBBQAAAAAAOl4jl08wrNvLQAAAC0AAAAIAAAAaW5kZXguanNleHBvcnRzLmhhbmRsZXIgPSBhc3luYyAoKSA9PiAoeyBvazogdHJ1ZSB9KTtQSwECFAMUAAAAAADpeI5dPMKzby0AAAAtAAAACAAAAAAAAAAAAAAAgAEAAAAAaW5kZXguanNQSwUGAAAAAAEAAQA2AAAAUwAAAAAA"
+    }
+   },
+   "Timeout": 30,
+   "Tags": {
+    "purpose": "ministack-parity-recording"
+   },
+   "DurableConfig": {
+    "ExecutionTimeout": 120,
+    "RetentionPeriodInDays": 1
+   }
+  },
+  "response": {
+   "FunctionName": "ms-parity-rec-durable2",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable2",
+   "Runtime": "nodejs22.x",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Handler": "index.handler",
+   "CodeSize": 159,
+   "Description": "",
+   "Timeout": 30,
+   "MemorySize": 128,
+   "LastModified": "2026-12-14T20:07:19.764+0000",
+   "CodeSha256": "1dkPfIxjd3SjAMTehBz7/ReXw2gj0vdUaaFG+/qbxmw=",
+   "Version": "$LATEST",
+   "TracingConfig": {
+    "Mode": "PassThrough"
+   },
+   "RevisionId": "<uuid>",
+   "State": "Pending",
+   "StateReason": "The function is being created.",
+   "StateReasonCode": "Creating",
+   "PackageType": "Zip",
+   "Architectures": [
+    "x86_64"
+   ],
+   "EphemeralStorage": {
+    "Size": 512
+   },
+   "SnapStart": {
+    "ApplyOn": "None",
+    "OptimizationStatus": "Off"
+   },
+   "RuntimeVersionConfig": {
+    "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:2cedb995c1f027f27a0d12d75f8108b19def10a022e14407d9f601baf23d5cff"
+   },
+   "LoggingConfig": {
+    "LogFormat": "JSON",
+    "ApplicationLogLevel": "INFO",
+    "SystemLogLevel": "INFO",
+    "LogGroup": "/aws/lambda/ms-parity-rec-durable2"
+   },
+   "DurableConfig": {
+    "RetentionPeriodInDays": 1,
+    "ExecutionTimeout": 120
+   }
+  },
+  "http": {
+   "status": 201,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:07:20 GMT",
+    "content-type": "application/json",
+    "content-length": "1519",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.64
+ },
+ {
+  "label": "GetFunction",
+  "op": "GetFunction",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable2"
+  },
+  "response": {
+   "Configuration": {
+    "FunctionName": "ms-parity-rec-durable2",
+    "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable2",
+    "Runtime": "nodejs22.x",
+    "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+    "Handler": "index.handler",
+    "CodeSize": 159,
+    "Description": "",
+    "Timeout": 30,
+    "MemorySize": 128,
+    "LastModified": "2026-12-14T20:07:19.764+0000",
+    "CodeSha256": "1dkPfIxjd3SjAMTehBz7/ReXw2gj0vdUaaFG+/qbxmw=",
+    "Version": "$LATEST",
+    "TracingConfig": {
+     "Mode": "PassThrough"
+    },
+    "RevisionId": "<uuid>",
+    "State": "Active",
+    "LastUpdateStatus": "Successful",
+    "PackageType": "Zip",
+    "Architectures": [
+     "x86_64"
+    ],
+    "EphemeralStorage": {
+     "Size": 512
+    },
+    "SnapStart": {
+     "ApplyOn": "None",
+     "OptimizationStatus": "Off"
+    },
+    "RuntimeVersionConfig": {
+     "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:2cedb995c1f027f27a0d12d75f8108b19def10a022e14407d9f601baf23d5cff"
+    },
+    "LoggingConfig": {
+     "LogFormat": "JSON",
+     "ApplicationLogLevel": "INFO",
+     "SystemLogLevel": "INFO",
+     "LogGroup": "/aws/lambda/ms-parity-rec-durable2"
+    },
+    "DurableConfig": {
+     "RetentionPeriodInDays": 1,
+     "ExecutionTimeout": 120
+    }
+   },
+   "Code": {
+    "RepositoryType": "S3",
+    "Location": "<redacted>"
+   },
+   "Tags": {
+    "purpose": "ministack-parity-recording"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:07:24 GMT",
+    "content-type": "application/json",
+    "content-length": "2989",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.12
+ },
+ {
+  "label": "Invoke unqualified",
+  "op": "Invoke",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable2",
+   "Payload": {
+    "_bytes_b64": "e30="
+   }
+  },
+  "response": {
+   "error": {
+    "Error": {
+     "Message": "You cannot invoke a durable function using an unqualified ARN.",
+     "Code": "InvalidParameterValueException"
+    },
+    "Type": "User",
+    "message": "You cannot invoke a durable function using an unqualified ARN."
+   }
+  },
+  "http": {
+   "status": 400,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:07:24 GMT",
+    "content-type": "application/json",
+    "content-length": "90",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>",
+    "x-amzn-errortype": "InvalidParameterValueException"
+   }
+  },
+  "seconds": 0.06
+ },
+ {
+  "label": "PublishVersion",
+  "op": "PublishVersion",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable2"
+  },
+  "response": {
+   "FunctionName": "ms-parity-rec-durable2",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable2:1",
+   "Runtime": "nodejs22.x",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Handler": "index.handler",
+   "CodeSize": 159,
+   "Description": "",
+   "Timeout": 30,
+   "MemorySize": 128,
+   "LastModified": "2026-12-14T20:07:19.764+0000",
+   "CodeSha256": "1dkPfIxjd3SjAMTehBz7/ReXw2gj0vdUaaFG+/qbxmw=",
+   "Version": "1",
+   "TracingConfig": {
+    "Mode": "PassThrough"
+   },
+   "RevisionId": "<uuid>",
+   "State": "Active",
+   "LastUpdateStatus": "Successful",
+   "PackageType": "Zip",
+   "Architectures": [
+    "x86_64"
+   ],
+   "EphemeralStorage": {
+    "Size": 512
+   },
+   "SnapStart": {
+    "ApplyOn": "None",
+    "OptimizationStatus": "Off"
+   },
+   "RuntimeVersionConfig": {
+    "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:2cedb995c1f027f27a0d12d75f8108b19def10a022e14407d9f601baf23d5cff"
+   },
+   "LoggingConfig": {
+    "LogFormat": "JSON",
+    "ApplicationLogLevel": "INFO",
+    "SystemLogLevel": "INFO",
+    "LogGroup": "/aws/lambda/ms-parity-rec-durable2"
+   },
+   "DurableConfig": {
+    "RetentionPeriodInDays": 1,
+    "ExecutionTimeout": 120
+   }
+  },
+  "http": {
+   "status": 201,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:07:24 GMT",
+    "content-type": "application/json",
+    "content-length": "1488",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.23
+ },
+ {
+  "label": "Invoke Qualifier 1 (RequestResponse)",
+  "op": "Invoke",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable2",
+   "Qualifier": "1",
+   "Payload": {
+    "_bytes_b64": "e30="
+   }
+  },
+  "response": {
+   "StatusCode": 200,
+   "FunctionError": "Unhandled",
+   "ExecutedVersion": "1",
+   "DurableExecutionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable2:1/durable-execution/<uuid>/<uuid>",
+   "Payload": {
+    "_stream": "{\"errorMessage\":\"Invalid Status in invocation output.\",\"errorType\":\"InvalidParameterValueException\"}"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:07:25 GMT",
+    "content-type": "application/json",
+    "content-length": "100",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-durable-execution-arn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable2:1/durable-execution/<uuid>/<uuid>",
+    "x-amz-function-error": "Unhandled",
+    "x-amzn-remapped-content-length": "0",
+    "x-amz-executed-version": "1",
+    "x-amzn-trace-id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>"
+   }
+  },
+  "seconds": 0.48
+ },
+ {
+  "label": "Invoke Qualifier 1 (Event)",
+  "op": "Invoke",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable2",
+   "Qualifier": "1",
+   "InvocationType": "Event",
+   "Payload": {
+    "_bytes_b64": "e30="
+   }
+  },
+  "response": {
+   "StatusCode": 202,
+   "DurableExecutionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable2:1/durable-execution/<uuid>/<uuid>",
+   "Payload": {
+    "_stream": ""
+   }
+  },
+  "http": {
+   "status": 202,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:07:25 GMT",
+    "content-length": "0",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-durable-execution-arn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable2:1/durable-execution/<uuid>/<uuid>",
+    "x-amzn-remapped-content-length": "0",
+    "x-amzn-trace-id": "root=1-<trace>;parent=<parent>;sampled=0"
+   }
+  },
+  "seconds": 0.06
+ }
+]

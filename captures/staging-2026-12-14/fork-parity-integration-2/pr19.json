@@ -1,0 +1,109 @@
+{
+ "next": {
+  "status": 200,
+  "headers": {
+   "server": "BaseHTTP/0.6 Python/3.11.5",
+   "date": "Mon, 14 Dec 2026 20:12:22 GMT",
+   "lambda-runtime-aws-request-id": "<uuid>",
+   "lambda-runtime-deadline-ms": "1797279172404",
+   "lambda-runtime-invoked-function-arn": "arn:aws:lambda:us-east-1:000000000000:function:f",
+   "lambda-runtime-trace-id": "Root=1-abc;Parent=def;Sampled=0",
+   "content-type": "application/json",
+   "content-length": "18"
+  },
+  "body": "{\"mode\": \"report\"}"
+ },
+ "bogus_response": {
+  "status": 400,
+  "headers": {
+   "server": "BaseHTTP/0.6 Python/3.11.5",
+   "date": "Mon, 14 Dec 2026 20:12:22 GMT",
+   "content-type": "application/json",
+   "content-length": "71"
+  },
+  "body": "{\"errorMessage\": \"Invalid request ID\", \"errorType\": \"InvalidRequestID\"}"
+ },
+ "bogus_error": {
+  "status": 400,
+  "headers": {
+   "server": "BaseHTTP/0.6 Python/3.11.5",
+   "date": "Mon, 14 Dec 2026 20:12:22 GMT",
+   "content-type": "application/json",
+   "content-length": "71"
+  },
+  "body": "{\"errorMessage\": \"Invalid request ID\", \"errorType\": \"InvalidRequestID\"}"
+ },
+ "init_error_after_init": {
+  "status": 403,
+  "headers": {
+   "server": "BaseHTTP/0.6 Python/3.11.5",
+   "date": "Mon, 14 Dec 2026 20:12:22 GMT",
+   "content-type": "application/json",
+   "content-length": "160"
+  },
+  "body": "{\"errorMessage\": \"State transition from Running to InitError failed for runtime. Error: State transition is not allowed\", \"errorType\": \"InvalidStateTransition\"}"
+ },
+ "next_wrong_path": {
+  "status": 404,
+  "headers": {
+   "server": "BaseHTTP/0.6 Python/3.11.5",
+   "date": "Mon, 14 Dec 2026 20:12:22 GMT",
+   "content-length": "0"
+  },
+  "body": ""
+ },
+ "response_get": {
+  "status": 404,
+  "headers": {
+   "server": "BaseHTTP/0.6 Python/3.11.5",
+   "date": "Mon, 14 Dec 2026 20:12:22 GMT",
+   "content-length": "0"
+  },
+  "body": ""
+ },
+ "response_post": {
+  "status": 202,
+  "headers": {
+   "server": "BaseHTTP/0.6 Python/3.11.5",
+   "date": "Mon, 14 Dec 2026 20:12:22 GMT",
+   "content-type": "application/json",
+   "content-length": "15"
+  },
+  "body": "{\"status\":\"OK\"}"
+ },
+ "response_post_again": {
+  "status": 400,
+  "headers": {
+   "server": "BaseHTTP/0.6 Python/3.11.5",
+   "date": "Mon, 14 Dec 2026 20:12:22 GMT",
+   "content-type": "application/json",
+   "content-length": "71"
+  },
+  "body": "{\"errorMessage\": \"Invalid request ID\", \"errorType\": \"InvalidRequestID\"}"
+ },
+ "error_post_after_response": {
+  "status": 400,
+  "headers": {
+   "server": "BaseHTTP/0.6 Python/3.11.5",
+   "date": "Mon, 14 Dec 2026 20:12:22 GMT",
+   "content-type": "application/json",
+   "content-length": "71"
+  },
+  "body": "{\"errorMessage\": \"Invalid request ID\", \"errorType\": \"InvalidRequestID\"}"
+ },
+ "error_post": {
+  "status": 202,
+  "headers": {
+   "server": "BaseHTTP/0.6 Python/3.11.5",
+   "date": "Mon, 14 Dec 2026 20:12:22 GMT",
+   "content-type": "application/json",
+   "content-length": "15"
+  },
+  "body": "{\"status\":\"OK\"}"
+ },
+ "error_outcome": [
+  "error",
+  "{'errorMessage': 'probe failure', 'errorType': 'ProbeError', 'stackTrace': ['at probe']}",
+  "ProbeError"
+ ]
+}
