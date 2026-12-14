@@ -117,6 +117,7 @@ from ministack.core.responses import (
     AccountScopedDict,
     get_account_id,
     get_region,
+    get_request_client_ip,
     new_uuid,
     request_scope,
 )
@@ -2767,7 +2768,7 @@ async def _execute_in_scope(
         )
     elif int_type in ("HTTP_PROXY", "HTTP"):
         return await _invoke_http_proxy_v1(
-            integration, path, method, headers, body, query_params, path_params
+            integration, path, method, headers, body, query_params, path_params, api_id=api_id
         )
     elif int_type == "MOCK":
         return _invoke_mock_v1(integration)
@@ -3693,7 +3694,46 @@ def _mapped_request_headers(req_params, headers, query_params, path_params):
     return out
 
 
-async def _invoke_http_proxy_v1(integration, path, method, headers, body, query_params, path_params=None):
+_REST_PROXY_REMAP_HEADERS = {
+    "connection": "Connection",
+    "content-length": "Content-Length",
+    "date": "Date",
+    "x-amzn-requestid": "x-amzn-RequestId",
+}
+
+
+def _rest_proxy_request_headers(headers, api_id):
+    hop_headers = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade"}
+    hop_headers.update(name.strip().lower() for name in _header_ci(headers, "connection").split(","))
+    out = {name.lower(): value for name, value in headers.items() if name.lower() not in hop_headers}
+    stamp = f"{int(time.time()):08x}"
+    root = f"1-{stamp}-{secrets.token_hex(12)}"
+    inbound = re.search(r"(?:^|;)Root=(1-[0-9a-f]{8}-[0-9a-f]{24})(?:;|$)",
+                        out.get("x-amzn-trace-id", ""))
+    out.update({
+        "x-amzn-apigateway-api-id": api_id,
+        "x-amzn-tls-version": "TLSv1.2",
+        "x-amzn-tls-cipher-suite": "ECDHE-RSA-AES128-GCM-SHA256",
+        "x-amzn-trace-id": f"Self={root};Root={inbound.group(1) if inbound else root}",
+        "x-forwarded-for": get_request_client_ip(),
+        "x-forwarded-port": "443",
+        "x-forwarded-proto": "https",
+    })
+    return out
+
+
+def _rest_proxy_response_headers(headers):
+    out = {"x-amzn-requestid": new_uuid(), "x-amz-apigw-id": secrets.token_urlsafe(9)}
+    for name, value in headers.items():
+        lower_name = name.lower()
+        if lower_name in _REST_PROXY_REMAP_HEADERS:
+            out[f"x-amzn-Remapped-{_REST_PROXY_REMAP_HEADERS[lower_name]}"] = value
+        elif lower_name not in ("server", "transfer-encoding", "x-amz-request-id", "x-amz-apigw-id"):
+            out[name] = value
+    return out
+
+
+async def _invoke_http_proxy_v1(integration, path, method, headers, body, query_params, path_params=None, *, api_id=None):
     """Forward a request to an HTTP backend."""
     uri = integration.get("uri", "")
     req_params = integration.get("requestParameters", {})
@@ -3731,10 +3771,15 @@ async def _invoke_http_proxy_v1(integration, path, method, headers, body, query_
     # each socket read, so a backend that trickles bytes still times out.
     timeout_seconds = _integration_timeout_seconds(integration)
     try:
-        req, context = _http_proxy_request(uri, body, method, _mapped_request_headers(req_params, headers, query_params, path_params))
+        mapped = _mapped_request_headers(req_params, headers, query_params, path_params)
+        rest_proxy = api_id is not None and integration.get("type") == "HTTP_PROXY"
+        if rest_proxy:
+            mapped = _rest_proxy_request_headers(mapped, api_id)
+        req, context = _http_proxy_request(uri, body, method, mapped, rest=rest_proxy)
         status, resp_headers_raw, resp_body = await asyncio.wait_for(
             _urlopen_async(req, timeout_seconds, context), timeout_seconds)
-        resp_headers = {"Content-Type": resp_headers_raw.get("Content-Type", "application/json")}
+        resp_headers = (_rest_proxy_response_headers(resp_headers_raw) if rest_proxy
+                        else {"Content-Type": resp_headers_raw.get("Content-Type", "application/json")})
         return status, resp_headers, resp_body
     except urllib.error.HTTPError as e:
         return e.code, {"Content-Type": "application/json"}, e.read()
