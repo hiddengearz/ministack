@@ -2357,6 +2357,27 @@ def test_apigw_http_proxy_timeout_is_configurable(monkeypatch):
     assert _timeout_from_env("MINISTACK_APIGW_JWKS_TIMEOUT_SECONDS", 5.0) == 9.0
 
 
+def test_apigw_http_proxy_returns_503_for_asyncio_timeout(monkeypatch):
+    if asyncio.TimeoutError is TimeoutError:
+        # Model Python 3.10, where asyncio's timeout is a separate exception.
+        class AsyncioTimeoutError(Exception):
+            pass
+
+        monkeypatch.setattr(asyncio, "TimeoutError", AsyncioTimeoutError)
+
+    async def _timed_out(*_args):
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(_apigw, "_urlopen_async", _timed_out)
+    status, headers, body = asyncio.run(_apigw._invoke_http_proxy(
+        {"integrationUri": "http://example.test"}, None, "GET", {}, b"", {},
+    ))
+
+    assert (status, headers["Content-Type"], body) == (
+        503, "application/json", b'{"message":"Service Unavailable"}',
+    )
+
+
 def test_apigw_routekey_in_lambda_event(apigw, lam):
     """routeKey in Lambda event should reflect the matched route, not hardcoded $default."""
     import urllib.request as _urlreq
@@ -5416,6 +5437,41 @@ def test_apigwv2_quick_create_makes_managed_integration_route_and_stage(apigw, r
         assert (stage["StageName"], stage["AutoDeploy"], stage["ApiGatewayManaged"],
                 stage["DefaultRouteSettings"]) == ("$default", True, True, {"DetailedMetricsEnabled": False})
     finally:
+        apigw.delete_api(ApiId=api_id)
+
+
+@pytest.mark.parametrize(
+    ("route_key", "integration_path", "request_path", "expected_path"),
+    [
+        ("ANY /{proxy+}", "/greedy/{proxy}", "/foo/bar", "/greedy/foo/bar"),
+        ("ANY /{proxy+}", "/greedy/{proxy}", "/foo/%2E/bar", "/greedy/foo/%2E/bar"),
+        ("GET /items/{id}", "/items/{id}", "/items/caf%C3%A9%20%3F%23%25", "/items/caf%C3%A9%20%3F%23%25"),
+        ("GET /items/{id}", "/items/{id}", "/items/%252E", "/items/%252E"),
+        ("GET /fn", "/backend", "/fn", "/backend"),
+        ("$default", "/base", "/foo/bar", "/foo/bar"),
+    ],
+    ids=["greedy", "dot-segment", "named", "escaped-percent", "fixed", "default"],
+)
+def test_apigw_http_proxy_integration_path(apigw, route_key, integration_path, request_path, expected_path):
+    api_id = apigw.create_api(Name="proxy-integration-path", ProtocolType="HTTP")["ApiId"]
+    server, thread, _ = _start_echo_server()
+    try:
+        integration_id = apigw.create_integration(
+            ApiId=api_id, IntegrationType="HTTP_PROXY", IntegrationMethod="GET", PayloadFormatVersion="1.0",
+            IntegrationUri=f"http://127.0.0.1:{server.server_port}{integration_path}?fixed=1",
+        )["IntegrationId"]
+        apigw.create_route(ApiId=api_id, RouteKey=route_key, Target=f"integrations/{integration_id}")
+        apigw.create_stage(ApiId=api_id, StageName="$default", AutoDeploy=True)
+
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}{request_path}?q=2"
+        with urllib.request.urlopen(url, timeout=10) as response:
+            payload = json.load(response)
+        assert payload["path"] == expected_path
+        assert payload["query"] == {"fixed": ["1"], "q": ["2"]}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
         apigw.delete_api(ApiId=api_id)
 
 

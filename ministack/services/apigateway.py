@@ -1529,6 +1529,8 @@ async def _handle_execute_in_scope(
             context_vars=context_vars,
             stage_vars=stage_vars,
         )
+        if mapped_path is None and route_key == "$default":
+            mapped_path = _encode_http_proxy_path(path)
         response = await _invoke_http_proxy(
             integration,
             mapped_path,
@@ -1536,6 +1538,7 @@ async def _handle_execute_in_scope(
             mapped_headers,
             body,
             mapped_query,
+            path_params=path_params,
         )
     else:
         return 500, {"Content-Type": "application/json"}, json.dumps({"message": f"Unsupported integration type: {integration_type}"}).encode()
@@ -1831,7 +1834,26 @@ async def _invoke_lambda_proxy(
     return status, resp_headers, resp_body
 
 
-async def _invoke_http_proxy(integration, path, method, headers, body, query_params):
+def _encode_http_proxy_path(path: str) -> str:
+    # The HTTP API path decoder leaves %25 escaped. Restore the percent
+    # before quoting without decoding any other escapes a second time.
+    segments = path.replace("%25", "%").split("/")
+    # Preserve path separators and keep dot segments escaped on the wire.
+    return "/".join(
+        "%2E" * len(segment) if segment in (".", "..") else urllib.parse.quote(segment, safe="")
+        for segment in segments
+    )
+
+
+def _expand_http_proxy_path(template: str, path_params: dict) -> str:
+    def substitute(match):
+        value = path_params.get(match[1])
+        return match[0] if value is None else _encode_http_proxy_path(value)
+
+    return re.sub(r"\{([^{}]+)\}", substitute, template)
+
+
+async def _invoke_http_proxy(integration, path, method, headers, body, query_params, *, path_params=None):
     """Forward a request to an HTTP backend."""
     uri = integration.get("integrationUri", "")
     target = urllib.parse.urlsplit(uri)
@@ -1847,7 +1869,9 @@ async def _invoke_http_proxy(integration, path, method, headers, body, query_par
         qs = urllib.parse.urlencode(pairs, doseq=True)
         if qs:
             query = f"{query}&{qs}" if query else qs
-    url = target._replace(path=path if path is not None else target.path, query=query).geturl()
+    if path is None:
+        path = _expand_http_proxy_path(target.path, path_params) if path_params else target.path
+    url = target._replace(path=path, query=query).geturl()
 
     try:
         timeout_ms = int(integration.get("timeoutInMillis") or 0)
@@ -1866,7 +1890,8 @@ async def _invoke_http_proxy(integration, path, method, headers, body, query_par
     except urllib.error.HTTPError as e:
         return e.code, {"Content-Type": "application/json"}, e.read()
     except Exception as ex:
-        if isinstance(ex, TimeoutError) or isinstance(getattr(ex, "reason", None), TimeoutError):
+        if isinstance(ex, (asyncio.TimeoutError, TimeoutError)) or isinstance(
+                getattr(ex, "reason", None), TimeoutError):
             return 503, {"Content-Type": "application/json"}, b'{"message":"Service Unavailable"}'
         return 502, {"Content-Type": "application/json"}, json.dumps({"message": str(ex)}).encode()
 
