@@ -1,0 +1,67 @@
+[
+ {
+  "label": "pg_sleep 50, default",
+  "op": "ExecuteStatement",
+  "request": {
+   "sql": "SELECT pg_sleep(50)",
+   "resourceArn": "arn:aws:rds:us-east-1:111111111111:cluster:ms-example-cluster",
+   "secretArn": "arn:aws:secretsmanager:us-east-1:111111111111:secret:ms-example-secret-AbCdEf",
+   "database": "portal"
+  },
+  "response": {
+   "error": {
+    "Error": {
+     "Message": "canceling statement due to statement timeout",
+     "Code": "StatementTimeoutException"
+    },
+    "message": "canceling statement due to statement timeout",
+    "dbConnectionId": 0
+   }
+  },
+  "http": {
+   "status": 400,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "x-amzn-errortype": "StatementTimeoutException:http://internal.amazon.com/coral/com.amazon.rdsdataservice/",
+    "date": "Mon, 14 Dec 2026 19:59:04 GMT",
+    "content-type": "application/json",
+    "content-length": "77",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 49.67
+ },
+ {
+  "label": "pg_sleep 50, continueAfterTimeout",
+  "op": "ExecuteStatement",
+  "request": {
+   "sql": "SELECT pg_sleep(50)",
+   "continueAfterTimeout": true,
+   "resourceArn": "arn:aws:rds:us-east-1:111111111111:cluster:ms-example-cluster",
+   "secretArn": "arn:aws:secretsmanager:us-east-1:111111111111:secret:ms-example-secret-AbCdEf",
+   "database": "portal"
+  },
+  "response": {
+   "error": {
+    "Error": {
+     "Message": "Request timed out",
+     "Code": "StatementTimeoutException"
+    },
+    "message": "Request timed out",
+    "dbConnectionId": 52893
+   }
+  },
+  "http": {
+   "status": 400,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "x-amzn-errortype": "StatementTimeoutException:http://internal.amazon.com/coral/com.amazon.rdsdataservice/",
+    "date": "Mon, 14 Dec 2026 19:59:53 GMT",
+    "content-type": "application/json",
+    "content-length": "54",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 49.04
+ }
+]

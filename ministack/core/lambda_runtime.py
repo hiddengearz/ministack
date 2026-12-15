@@ -7,6 +7,7 @@ the handler once (cold start) and then handles subsequent invocations without
 re-importing (warm).
 """
 
+import base64
 import hashlib
 import json
 import logging
@@ -22,7 +23,7 @@ import time
 import zipfile
 
 from ministack.core.arn import ArnParseError, parse_arn
-from ministack.core.responses import _12_DIGIT_RE
+from ministack.core.responses import _12_DIGIT_RE, new_uuid
 
 logger = logging.getLogger("lambda_runtime")
 
@@ -1108,14 +1109,18 @@ function _msInstallAwsLambdaGlobal() {
 }
 
 // The writable a streaming handler gets: what it writes is collected for MiniStack's reply.
-function _msResponseStream(highWaterMark) {
+function _msResponseStream(highWaterMark, live) {
   const { Writable } = require("stream");
   const chunks = [];
   let written = false;
   const stream = new Writable({
     highWaterMark,
     write(chunk, encoding, cb) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding));
+      const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding);
+      chunks.push(data);
+      if (live && data.length) {
+        _realStdoutWrite(JSON.stringify({ status: "chunk", data: data.toString("base64") }) + "\n");
+      }
       cb();
     },
   });
@@ -1126,7 +1131,10 @@ function _msResponseStream(highWaterMark) {
       data = JSON.stringify(chunk);
     }
     if (!written && typeof stream._onBeforeFirstWrite === "function") {
-      stream._onBeforeFirstWrite((ch) => origWrite(ch));
+      const prelude = [];
+      stream._onBeforeFirstWrite((ch) => prelude.push(Buffer.from(ch)));
+      data = Buffer.concat([...prelude, Buffer.from(data, typeof encoding === "string" ? encoding : undefined)]);
+      encoding = typeof encoding === "function" ? encoding : undefined;
     }
     written = true;
     return origWrite(data, encoding, callback);
@@ -1142,8 +1150,8 @@ function _msResponseStream(highWaterMark) {
 // One streaming invocation, as the runtime's StreamingInvokeProcessor runs it: the handler must
 // return a promise, and the invocation ends when that settles and the stream has finished. A
 // failure after the first write keeps what was written; the runtime sends it with error trailers.
-async function _msInvokeStreaming(event, context) {
-  const rs = _msResponseStream(handlerFn[_MS_HANDLER_HIGHWATERMARK]);
+async function _msInvokeStreaming(event, context, live) {
+  const rs = _msResponseStream(handlerFn[_MS_HANDLER_HIGHWATERMARK], live);
   try {
     const result = handlerFn(event, rs.stream, context);
     if (typeof result !== "object" || result === null || typeof result.then !== "function") {
@@ -1153,7 +1161,12 @@ async function _msInvokeStreaming(event, context) {
     await require("stream").promises.finished(rs.stream);
   } catch (e) {
     console.error("Invoke Error", JSON.stringify(_msFormatError(e)));
-    _msFail(e, { trace: (e && e.stack) || "", stream: rs.body() });
+    const payload = _msFormatError(e);
+    const taskRoot = process.env.LAMBDA_TASK_ROOT || process.cwd();
+    payload.trace = payload.trace
+      .filter((line) => !line.includes(__filename + ":"))
+      .map((line) => line.replaceAll(taskRoot + "/", "/var/task/"));
+    _msFail(e, { payload, trace: (e && e.stack) || "", stream: rs.body() });
     return;
   }
   _realStdoutWrite(JSON.stringify({ status: "ok", result: null, stream: rs.body() }) + "\n");
@@ -1349,7 +1362,7 @@ rl.on("line", async (line) => {
       context.fail = (err) => settle(err || new Error("fail"));
 
       if (handlerFn[_MS_HANDLER_STREAMING]) {
-        await _msInvokeStreaming(event, context);
+        await _msInvokeStreaming(event, context, ctx.live_stream);
         return;
       }
       const result = handlerFn(event, context, callback);
@@ -1695,7 +1708,8 @@ class Worker:
         return "\n".join(lines)
 
     def invoke(self, event, request_id: str, *, trace_id: str | None = None,
-               depth=None, durable: dict | None = None, invoked_function_arn: str | None = None) -> dict:
+               depth=None, durable: dict | None = None, invoked_function_arn: str | None = None,
+               on_chunk=None) -> dict:
         """Run one invocation on this worker.
 
         The per-invocation values travel beside the payload, not inside it:
@@ -1727,6 +1741,7 @@ class Worker:
                     "trace_id": trace_id,
                     "depth": depth,
                     "durable": durable or {},
+                    "live_stream": on_chunk is not None,
                 },
             }
             result_box: list = []
@@ -1736,6 +1751,13 @@ class Worker:
                     self._proc.stdin.write(json.dumps(envelope) + "\n")
                     self._proc.stdin.flush()
                     response_line = self._responses.readline()
+                    while on_chunk is not None and response_line:
+                        response = json.loads(response_line)
+                        if response.get("status") != "chunk":
+                            result_box.append(response)
+                            return
+                        on_chunk(base64.b64decode(response["data"]))
+                        response_line = self._responses.readline()
                     if not response_line:
                         try:
                             returncode = self._proc.wait(timeout=5)
@@ -2679,6 +2701,7 @@ class ContainerRuntimeAPI:
         self._cond = threading.Condition()
         self._event = None          # (request_id, body, headers) not yet taken by /next
         self._request_id = None     # the invocation whose result is awaited
+        self._completed_id = None   # the last result until the runtime takes another event
         self._outcome = None        # (kind, payload, error_type); kind is response, error or init_error
         self._closed = False
         self.taken_at = None        # when the runtime took the in-flight event
@@ -2710,15 +2733,29 @@ class ContainerRuntimeAPI:
                 return self.rfile.read(length) if length else b""
 
             def _respond(self, code: int, body: bytes = b"", headers: dict | None = None):
-                self.send_response(code)
-                for name, value in (headers or {}).items():
+                self.log_request(code)
+                self.send_response_only(code)
+                self.send_header("Date", self.date_time_string())
+                headers = headers or {}
+                for name, value in headers.items():
                     self.send_header(name, value)
-                if body:
+                if body and "Content-Type" not in headers:
                     self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 if body:
                     self.wfile.write(body)
+
+            def _runtime_error(self, status, error_type, message):
+                payload = json.dumps({"errorMessage": message, "errorType": error_type}, separators=(",", ":"))
+                self._respond(status, payload.encode() + b"\n")
+
+            def _invalid_transition(self, current, target):
+                self._runtime_error(
+                    403, "InvalidStateTransition",
+                    f"State transition from {current} to {target} failed for runtime. "
+                    "Error: State transition is not allowed",
+                )
 
             def _caller_allowed(self) -> bool:
                 if api._caller_allowed(self.client_address[0]):
@@ -2729,8 +2766,16 @@ class ContainerRuntimeAPI:
             def do_GET(self):
                 if not self._caller_allowed():
                     return
-                if self.path.rstrip("/") != "/2018-06-01/runtime/invocation/next":
-                    self._respond(404)
+                path = self.path.rstrip("/")
+                match = _CONTAINER_RESULT_RE.fullmatch(path)
+                if match and match.group(2) == "response":
+                    self._respond(405)
+                    return
+                if path != "/2018-06-01/runtime/invocation/next":
+                    self._respond(404, b"404 page not found\n", {
+                        "Content-Type": "text/plain; charset=utf-8",
+                        "X-Content-Type-Options": "nosniff",
+                    })
                     return
                 taken = api._take()
                 if taken is None:
@@ -2751,25 +2796,24 @@ class ContainerRuntimeAPI:
                 if self.path.rstrip("/") == "/2018-06-01/runtime/init/error":
                     state = api._finish(None, "init_error", payload, error_type)
                     if state:
-                        # The rendering of AWS's Runtime Interface Emulator once Init is over
-                        # (internal/lambda/rapi/handler/initerror.go, core/states.go).
-                        self._respond(403, json.dumps({
-                            "errorMessage": f"State transition from {state} to InitError failed for runtime. "
-                                            "Error: State transition is not allowed",
-                            "errorType": "InvalidStateTransition"}).encode())
+                        self._invalid_transition(state, "InitError")
                         return
-                    self._respond(202, b'{"status":"OK"}')
+                    self._respond(202, b'{"status":"OK"}\n')
                     return
                 match = _CONTAINER_RESULT_RE.fullmatch(self.path.rstrip("/"))
                 if not match:
                     self._respond(404)
                     return
-                if not api._finish(match.group(1), match.group(2), payload, error_type):
-                    # The rendering AWS's Runtime Interface Emulator gives an unknown request ID.
-                    self._respond(400, json.dumps({"errorMessage": "Invalid request ID",
-                                                   "errorType": "InvalidRequestID"}).encode())
+                request_id, kind = match.groups()
+                result = api._finish(request_id, kind, payload, error_type)
+                if isinstance(result, str):
+                    target = "InvocationResponse" if kind == "response" else "InvocationErrorResponse"
+                    self._invalid_transition(result, target)
                     return
-                self._respond(202, b'{"status":"OK"}')
+                if not result:
+                    self._runtime_error(400, "InvalidRequestID", "Invalid request ID")
+                    return
+                self._respond(202, b'{"status":"OK"}\n')
 
         self._server = http.server.ThreadingHTTPServer((bind_host, 0), Handler)
         self._server.daemon_threads = True
@@ -2791,6 +2835,7 @@ class ContainerRuntimeAPI:
         headers = {
             "Lambda-Runtime-Aws-Request-Id": request_id,
             "Lambda-Runtime-Deadline-Ms": str(deadline_ms),
+            "Lambda-Runtime-Invocation-Id": new_uuid(),
             "Lambda-Runtime-Invoked-Function-Arn": function_arn,
         }
         if trace_id:
@@ -2829,20 +2874,23 @@ class ContainerRuntimeAPI:
             if self._closed:
                 return None
             taken, self._event = self._event, None
+            self._completed_id = None
             self.taken_at = time.time()
             self._polled = True
             return taken
 
     def _finish(self, request_id, kind: str, payload, error_type):
-        """Record a result. An init/error once Init is over is refused: the runtime's state name is returned.
-        A result for any request but the one the runtime was handed is refused: False is returned."""
+        """Record a result, or return the state that prevented it (False for an unknown request ID)."""
         with self._cond:
             if kind == "init_error":
                 if self._polled:
                     return "Running" if self._request_id and self._event is None else "Ready"
             else:
+                if request_id is not None and request_id == self._completed_id:
+                    return "RuntimeResponseSentState"
                 if request_id is None or request_id != self._request_id or self._event is not None:
                     return False
+                self._completed_id = request_id
                 self._request_id = None
             self._outcome = (kind, payload, error_type)
             self._cond.notify_all()

@@ -1070,7 +1070,7 @@ def test_transaction_is_bound_to_resource_arn(
     monkeypatch.setattr(
         rds_data,
         "_require_secret_credentials",
-        lambda _secret_arn: ("admin", "password", None),
+        lambda _secret_arn, **_kwargs: ("admin", "password", None),
     )
     monkeypatch.setattr(rds_data, "_connect", lambda *_args, **_kwargs: connection)
     rds_data.reset()
@@ -1130,9 +1130,8 @@ def test_rds_data_rejects_missing_secret_before_password_fallback():
         })
         payload = json.loads(body)
         assert status == 400
-        assert headers["x-amzn-errortype"] == "SecretsErrorException"
-        assert payload["__type"] == "SecretsErrorException"
-        assert "secret" in payload["message"].lower()
+        assert headers["x-amzn-errortype"].startswith("SecretsErrorException:")
+        assert payload == {"message": f"The secret {FAKE_SECRET_ARN} wasn't found."}
     finally:
         rds._clusters.pop(cluster_id, None)
         from ministack.services import secretsmanager
@@ -1260,7 +1259,7 @@ def test_rds_data_real_endpoint_connection_failure_is_transient(monkeypatch):
         "_resolve_target",
         lambda _arn: (instance, "aurora-mysql", cluster),
     )
-    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn: ("admin", "pw", None))
+    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn, **_kwargs: ("admin", "pw", None))
 
     def _raise_connection_error(*_args, **_kwargs):
         raise OSError("Connection refused")
@@ -1380,7 +1379,7 @@ def test_rds_data_non_container_endpoint_keeps_stub_mode(monkeypatch):
         "_resolve_target",
         lambda _arn: (instance, "aurora-mysql", cluster),
     )
-    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn: ("admin", "pw", None))
+    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn, **_kwargs: ("admin", "pw", None))
 
     status, _headers, body = rds_data._execute_statement({
         "resourceArn": resource_arn,
@@ -1660,7 +1659,7 @@ def _execute_with_cursor(monkeypatch, engine, rowcount, status=None, rows=None,
                         lambda _arn: ({"DBInstanceIdentifier": "unit"}, engine, {}))
     monkeypatch.setattr(rds_data, "_validate_http_endpoint_enabled", lambda *_a, **_k: None)
     monkeypatch.setattr(rds_data, "_require_secret_credentials",
-                        lambda _arn: ("user", "password", None))
+                        lambda _arn, **_kwargs: ("user", "password", None))
     monkeypatch.setattr(rds_data, "_has_real_endpoint", lambda *_a, **_k: True)
     monkeypatch.setattr(rds_data, "_connect", lambda *_a, **_k: connection)
 
@@ -1731,7 +1730,7 @@ def test_rds_data_mysql_batch_insert_returns_each_auto_increment_id(monkeypatch)
     monkeypatch.setattr(rds_data, "_resolve_target",
                         lambda _arn: ({"DBInstanceIdentifier": "unit"}, "mysql", {}))
     monkeypatch.setattr(rds_data, "_validate_http_endpoint_enabled", lambda *_a, **_k: None)
-    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn: ("user", "password", None))
+    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn, **_kwargs: ("user", "password", None))
     monkeypatch.setattr(rds_data, "_connect", lambda *_a, **_k: connection)
 
     status_code, _headers, body = rds_data._batch_execute_statement({
@@ -1848,6 +1847,7 @@ def test_rds_data_statement_timeout_cancels_and_returns_aws_error(monkeypatch, p
 
     conn = _BlockedPgConnection()
     monkeypatch.setattr(rds_data, "STATEMENT_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(rds_data, "EXECUTE_TIMEOUT_SECONDS", 0.2)
     monkeypatch.setattr(rds_data, "_execute_statement" if path == "/Execute" else "_batch_execute_statement",
                         _blocked_execute(conn))
 
@@ -1855,10 +1855,9 @@ def test_rds_data_statement_timeout_cancels_and_returns_aws_error(monkeypatch, p
     payload = json.loads(body)
 
     assert status == 400
-    assert headers["x-amzn-errortype"] == "StatementTimeoutException"
-    assert payload["__type"] == "StatementTimeoutException"
+    assert headers["x-amzn-errortype"].split(":")[0] == "StatementTimeoutException"
     assert payload["message"]
-    assert payload["dbConnectionId"] == 4242
+    assert payload["dbConnectionId"] == (0 if path == "/Execute" else 4242)
     assert conn.cancelled.is_set()
 
 
@@ -1868,13 +1867,14 @@ def test_rds_data_continue_after_timeout_leaves_the_statement_running(monkeypatc
 
     conn = _BlockedPgConnection()
     monkeypatch.setattr(rds_data, "STATEMENT_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(rds_data, "EXECUTE_TIMEOUT_SECONDS", 0.2)
     monkeypatch.setattr(rds_data, "_execute_statement", _blocked_execute(conn))
 
     status, headers, _body = _run(rds_data.handle_request(
         "POST", "/Execute", {}, b'{"sql": "create index i on t (x)", "continueAfterTimeout": true}', {}))
 
     assert status == 400
-    assert headers["x-amzn-errortype"] == "StatementTimeoutException"
+    assert headers["x-amzn-errortype"].startswith("StatementTimeoutException:")
     assert not conn.cancelled.is_set()
     conn.cancel()
 
@@ -1908,3 +1908,127 @@ def test_rds_data_mysql_timeout_kills_the_query_from_a_second_connection():
     call["cancel"]()
     assert executed == ["KILL QUERY 77"]
     assert closed == [True]
+
+
+@pytest.fixture(scope="module")
+def recorded_data_api_database(rds, sm):
+    """Real PostgreSQL compute behind the local Aurora cluster."""
+    import time
+
+    docker = pytest.importorskip("docker")
+    try:
+        client = docker.from_env()
+        try:
+            client.ping()
+        finally:
+            client.close()
+    except docker.errors.DockerException:
+        pytest.skip("Docker is required to replay the recorded PostgreSQL statements")
+    cluster_id = "recorded-data-api-" + uuid.uuid4().hex[:8]
+    instance_id = cluster_id + "-writer"
+    cluster = rds.create_db_cluster(
+        DBClusterIdentifier=cluster_id,
+        Engine="aurora-postgresql", EngineVersion="17.7", DatabaseName="portal",
+        EnableHttpEndpoint=True, MasterUsername="recuser", MasterUserPassword="localrecpass",
+    )["DBCluster"]
+    secret = sm.create_secret(
+        Name=cluster_id,
+        SecretString='{"username":"recuser","password":"localrecpass"}',
+    )["ARN"]
+    try:
+        rds.create_db_instance(
+            DBClusterIdentifier=cluster_id, DBInstanceIdentifier=instance_id,
+            Engine="aurora-postgresql", DBInstanceClass="db.r6g.large",
+        )
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            instance = rds.describe_db_instances(DBInstanceIdentifier=instance_id)["DBInstances"][0]
+            if instance["DBInstanceStatus"] == "available":
+                break
+            time.sleep(0.2)
+        else:
+            pytest.fail(f"PostgreSQL writer did not become available: {instance['DBInstanceStatus']}")
+        yield {"resourceArn": cluster["DBClusterArn"], "secretArn": secret}
+    finally:
+        rds.delete_db_instance(DBInstanceIdentifier=instance_id, SkipFinalSnapshot=True)
+        rds.delete_db_cluster(DBClusterIdentifier=cluster_id, SkipFinalSnapshot=True)
+        sm.delete_secret(SecretId=secret, ForceDeleteWithoutRecovery=True)
+
+
+def _recorded_data_api_cases(name):
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "captures/staging-2026-12-14" / name
+    return json.loads(path.read_text())
+
+
+def _recorded_execute_http(request, *, timeout=60):
+    req = urllib.request.Request(f"{ENDPOINT}/Execute", data=json.dumps(request).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return response.status, response.headers, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        return error.code, error.headers, json.loads(error.read())
+
+
+@pytest.mark.data_plane
+@pytest.mark.parametrize("index", [0, 1, 2, 3, 5, 8], ids=[
+    "select", "metadata", "typed-metadata", "formatted-json", "sql-error", "unknown-secret",
+])
+def test_recorded_data_api_execute(recorded_data_api_database, index):
+    capture = _recorded_data_api_cases("pr20-30-data-api.json")[index]
+    request = {**capture["request"], **recorded_data_api_database}
+    if index == 8:
+        request["secretArn"] = capture["request"]["secretArn"].replace("111111111111", ACCOUNT_ID)
+    status, headers, body = _recorded_execute_http(request)
+    assert status == capture["http"]["status"]
+    expected = capture["response"]
+    if "error" in expected:
+        assert headers["x-amzn-errortype"] == capture["http"]["headers"]["x-amzn-errortype"]
+        assert body == {"message": expected["error"]["Error"]["Message"].replace("111111111111", ACCOUNT_ID)}
+    else:
+        assert body == expected
+    assert headers["Content-Type"] == capture["http"]["headers"]["content-type"]
+
+
+def test_recorded_data_api_malformed_cluster_arn():
+    capture = _recorded_data_api_cases("pr20-30-data-api.json")[9]
+    status, headers, body = _recorded_execute_http(capture["request"])
+    assert status == capture["http"]["status"]
+    assert headers["x-amzn-errortype"] == capture["http"]["headers"]["x-amzn-errortype"]
+    assert headers["Content-Type"] == capture["http"]["headers"]["content-type"]
+    assert body == {"message": capture["response"]["error"]["Error"]["Message"]}
+
+
+@pytest.fixture(scope="module")
+def recorded_data_api_statement_timeouts(recorded_data_api_database):
+    import concurrent.futures
+    import time
+
+    captures = _recorded_data_api_cases("pr20-data-api-timeout.json")
+
+    def replay(capture):
+        started = time.monotonic()
+        result = _recorded_execute_http({**capture["request"], **recorded_data_api_database})
+        return capture, result, time.monotonic() - started
+
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        return list(pool.map(replay, captures))
+
+
+@pytest.mark.data_plane
+@pytest.mark.parametrize("index", [0, 1], ids=["cancel", "continue"])
+def test_recorded_data_api_statement_timeout(recorded_data_api_statement_timeouts, index):
+    capture, (status, headers, body), elapsed = recorded_data_api_statement_timeouts[index]
+    expected = capture["response"]["error"]
+    assert status == capture["http"]["status"]
+    assert headers["x-amzn-errortype"] == capture["http"]["headers"]["x-amzn-errortype"]
+    assert headers["Content-Type"] == capture["http"]["headers"]["content-type"]
+    assert body.keys() == {"message", "dbConnectionId"}
+    assert body["message"] == expected["message"]
+    if index == 0:
+        assert body["dbConnectionId"] == expected["dbConnectionId"]
+    else:
+        assert isinstance(body["dbConnectionId"], int) and body["dbConnectionId"] > 0
+    assert capture["seconds"] - 2 < elapsed < capture["seconds"] + 5

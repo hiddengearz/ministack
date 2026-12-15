@@ -1,0 +1,191 @@
+[
+ {
+  "label": "URL stream prelude",
+  "http": {
+   "status": 201,
+   "headers": {
+    "Content-Type": "text/plain",
+    "X-Probe": "one",
+    "x-amzn-RequestId": "<redacted>",
+    "X-Amzn-Trace-Id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>",
+    "Content-Length": "39",
+    "date": "Mon, 14 Dec 2026 20:15:31 GMT"
+   }
+  },
+  "chunks": [
+   {
+    "t": 3.13,
+    "bytes": "<read_chunked failed: ResponseNotChunked(\"Response is not chunked. Header 'transfer-encoding: chunked' is missing.\")>"
+   }
+  ],
+  "seconds": 3.13
+ },
+ {
+  "label": "URL noprelude",
+  "http": {
+   "status": 200,
+   "headers": {
+    "Content-Type": "application/octet-stream",
+    "x-amzn-RequestId": "<redacted>",
+    "X-Amzn-Trace-Id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>",
+    "Content-Length": "4",
+    "date": "Mon, 14 Dec 2026 20:15:32 GMT"
+   }
+  },
+  "chunks": [
+   {
+    "t": 1.06,
+    "bytes": "<read_chunked failed: ResponseNotChunked(\"Response is not chunked. Header 'transfer-encoding: chunked' is missing.\")>"
+   }
+  ],
+  "seconds": 1.06
+ },
+ {
+  "label": "URL fail after write",
+  "http": {
+   "status": 201,
+   "headers": {
+    "Content-Type": "text/plain",
+    "X-Probe": "one",
+    "x-amzn-RequestId": "<redacted>",
+    "X-Amzn-Trace-Id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>",
+    "Content-Length": "39",
+    "date": "Mon, 14 Dec 2026 20:15:35 GMT"
+   }
+  },
+  "chunks": [
+   {
+    "t": 3.03,
+    "bytes": "<read_chunked failed: ResponseNotChunked(\"Response is not chunked. Header 'transfer-encoding: chunked' is missing.\")>"
+   }
+  ],
+  "seconds": 3.03
+ },
+ {
+  "label": "URL echo",
+  "http": {
+   "status": 200,
+   "headers": {
+    "Content-Type": "application/json",
+    "x-amzn-RequestId": "<redacted>",
+    "X-Amzn-Trace-Id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>",
+    "Content-Length": "1026",
+    "date": "Mon, 14 Dec 2026 20:15:35 GMT"
+   }
+  },
+  "chunks": [
+   {
+    "t": 0.14,
+    "bytes": "<read_chunked failed: ResponseNotChunked(\"Response is not chunked. Header 'transfer-encoding: chunked' is missing.\")>"
+   }
+  ],
+  "seconds": 0.14
+ },
+ {
+  "label": "Invoke chunks",
+  "StatusCode": 200,
+  "FunctionError": null,
+  "payload": "{\"statusCode\":201,\"headers\":{\"Content-Type\":\"text/plain\",\"X-Probe\":\"one\"}}\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000chunk0 t=0\nchunk1 t=1004\nchunk2 t=2007\n",
+  "headers": {
+   "content-type": "application/json",
+   "x-amz-executed-version": "$LATEST",
+   "access-control-allow-origin": "*",
+   "access-control-allow-methods": "GET, POST, PUT, DELETE, HEAD, OPTIONS, PATCH",
+   "access-control-allow-headers": "*",
+   "access-control-expose-headers": "*",
+   "x-amzn-requestid": "<redacted>",
+   "x-amz-request-id": "<redacted>",
+   "x-amz-id-2": "<redacted>",
+   "content-length": "121",
+   "date": "Mon, 14 Dec 2026 20:15:38 GMT"
+  }
+ },
+ {
+  "label": "Invoke fail",
+  "StatusCode": 200,
+  "FunctionError": "Unhandled",
+  "payload": "{\"errorType\": \"Error\", \"errorMessage\": \"boom after write\", \"trace\": [\"Error: boom after write\", \"    at <local-temp-path>\", \"    at async _msInvokeStreaming (<local-temp-path>)\", \"    at async Interface.<anonymous> (<local-temp-path>)\"]}",
+  "headers": {
+   "content-type": "application/json",
+   "x-amz-executed-version": "$LATEST",
+   "x-amz-function-error": "Unhandled",
+   "access-control-allow-origin": "*",
+   "access-control-allow-methods": "GET, POST, PUT, DELETE, HEAD, OPTIONS, PATCH",
+   "access-control-allow-headers": "*",
+   "access-control-expose-headers": "*",
+   "x-amzn-requestid": "<redacted>",
+   "x-amz-request-id": "<redacted>",
+   "x-amz-id-2": "<redacted>",
+   "content-length": "550",
+   "date": "Mon, 14 Dec 2026 20:15:41 GMT"
+  }
+ },
+ {
+  "label": "InvokeWithResponseStream chunks",
+  "StatusCode": 200,
+  "ResponseStreamContentType": "application/vnd.amazon.eventstream",
+  "events": [
+   {
+    "t": 3.15,
+    "event": "PayloadChunk",
+    "value": {
+     "Payload": "{\"statusCode\":201,\"headers\":{\"Content-Type\":\"text/plain\",\"X-Probe\":\"one\"}}\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000chunk0 t=0\nchunk1 t=1003\nchunk2 t=2006\n"
+    }
+   },
+   {
+    "t": 3.15,
+    "event": "InvokeComplete",
+    "value": {}
+   }
+  ],
+  "headers": {
+   "content-type": "application/vnd.amazon.eventstream",
+   "x-amzn-lambda-response-streamed": "true",
+   "access-control-allow-origin": "*",
+   "access-control-allow-methods": "GET, POST, PUT, DELETE, HEAD, OPTIONS, PATCH",
+   "access-control-allow-headers": "*",
+   "access-control-expose-headers": "*",
+   "x-amzn-requestid": "<redacted>",
+   "x-amz-request-id": "<redacted>",
+   "x-amz-id-2": "<redacted>",
+   "content-length": "329",
+   "date": "Mon, 14 Dec 2026 20:15:45 GMT"
+  }
+ },
+ {
+  "label": "InvokeWithResponseStream fail",
+  "StatusCode": 200,
+  "ResponseStreamContentType": "application/vnd.amazon.eventstream",
+  "events": [
+   {
+    "t": 3.02,
+    "event": "PayloadChunk",
+    "value": {
+     "Payload": "{\"statusCode\":201,\"headers\":{\"Content-Type\":\"text/plain\",\"X-Probe\":\"one\"}}\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000chunk0 t=0\nchunk1 t=1001\nchunk2 t=2002\n"
+    }
+   },
+   {
+    "t": 3.02,
+    "event": "InvokeComplete",
+    "value": {
+     "ErrorCode": "Error",
+     "ErrorDetails": "{\"errorType\": \"Error\", \"errorMessage\": \"boom after write\", \"trace\": [\"Error: boom after write\", \"    at <local-temp-path>\", \"    at async _msInvokeStreaming (<local-temp-path>)\", \"    at async Interface.<anonymous> (<local-temp-path>)\"]}"
+    }
+   }
+  ],
+  "headers": {
+   "content-type": "application/vnd.amazon.eventstream",
+   "x-amzn-lambda-response-streamed": "true",
+   "x-amz-function-error": "Unhandled",
+   "access-control-allow-origin": "*",
+   "access-control-allow-methods": "GET, POST, PUT, DELETE, HEAD, OPTIONS, PATCH",
+   "access-control-allow-headers": "*",
+   "access-control-expose-headers": "*",
+   "x-amzn-requestid": "<redacted>",
+   "x-amz-request-id": "<redacted>",
+   "x-amz-id-2": "<redacted>",
+   "content-length": "937",
+   "date": "Mon, 14 Dec 2026 20:15:48 GMT"
+  }
+ }
+]

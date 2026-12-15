@@ -2357,6 +2357,27 @@ def test_apigw_http_proxy_timeout_is_configurable(monkeypatch):
     assert _timeout_from_env("MINISTACK_APIGW_JWKS_TIMEOUT_SECONDS", 5.0) == 9.0
 
 
+def test_apigw_http_proxy_returns_503_for_asyncio_timeout(monkeypatch):
+    if asyncio.TimeoutError is TimeoutError:
+        # Model Python 3.10, where asyncio's timeout is a separate exception.
+        class AsyncioTimeoutError(Exception):
+            pass
+
+        monkeypatch.setattr(asyncio, "TimeoutError", AsyncioTimeoutError)
+
+    async def _timed_out(*_args):
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(_apigw, "_urlopen_async", _timed_out)
+    status, headers, body = asyncio.run(_apigw._invoke_http_proxy(
+        {"integrationUri": "http://example.test"}, None, "GET", {}, b"", {},
+    ))
+
+    assert (status, headers["Content-Type"], body) == (
+        503, "application/json", b'{"message":"Service Unavailable"}',
+    )
+
+
 def test_apigw_routekey_in_lambda_event(apigw, lam):
     """routeKey in Lambda event should reflect the matched route, not hardcoded $default."""
     import urllib.request as _urlreq
@@ -5314,8 +5335,8 @@ def test_apigwv2_custom_domain_routes_to_http_api(apigw):
         req.add_header("Host", name)
         with urllib.request.urlopen(req, timeout=10) as resp:
             assert resp.status == 200
-        # The mapping key is stripped; the API sees /hello.
-        assert captured["path"].endswith("/hello") and "/v1" not in captured["path"]
+        # The mapping key is stripped for route matching. The integration uses its own path.
+        assert captured["path"] == "/backend"
     finally:
         apigw.delete_domain_name(DomainName=name)
         apigw.delete_api(ApiId=api_id)
@@ -5419,6 +5440,41 @@ def test_apigwv2_quick_create_makes_managed_integration_route_and_stage(apigw, r
         apigw.delete_api(ApiId=api_id)
 
 
+@pytest.mark.parametrize(
+    ("route_key", "integration_path", "request_path", "expected_path"),
+    [
+        ("ANY /{proxy+}", "/greedy/{proxy}", "/foo/bar", "/greedy/foo/bar"),
+        ("ANY /{proxy+}", "/greedy/{proxy}", "/foo/%2E/bar", "/greedy/foo/%2E/bar"),
+        ("GET /items/{id}", "/items/{id}", "/items/caf%C3%A9%20%3F%23%25", "/items/caf%C3%A9%20%3F%23%25"),
+        ("GET /items/{id}", "/items/{id}", "/items/%252E", "/items/%252E"),
+        ("GET /fn", "/backend", "/fn", "/backend"),
+        ("$default", "/base", "/foo/bar", "/foo/bar"),
+    ],
+    ids=["greedy", "dot-segment", "named", "escaped-percent", "fixed", "default"],
+)
+def test_apigw_http_proxy_integration_path(apigw, route_key, integration_path, request_path, expected_path):
+    api_id = apigw.create_api(Name="proxy-integration-path", ProtocolType="HTTP")["ApiId"]
+    server, thread, _ = _start_echo_server()
+    try:
+        integration_id = apigw.create_integration(
+            ApiId=api_id, IntegrationType="HTTP_PROXY", IntegrationMethod="GET", PayloadFormatVersion="1.0",
+            IntegrationUri=f"http://127.0.0.1:{server.server_port}{integration_path}?fixed=1",
+        )["IntegrationId"]
+        apigw.create_route(ApiId=api_id, RouteKey=route_key, Target=f"integrations/{integration_id}")
+        apigw.create_stage(ApiId=api_id, StageName="$default", AutoDeploy=True)
+
+        url = f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}{request_path}?q=2"
+        with urllib.request.urlopen(url, timeout=10) as response:
+            payload = json.load(response)
+        assert payload["path"] == expected_path
+        assert payload["query"] == {"fixed": ["1"], "q": ["2"]}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+        apigw.delete_api(ApiId=api_id)
+
+
 # ---------------------------------------------------------------------------
 # HTTP_PROXY to an AWS-owned host: never dialed. A host this MiniStack serves
 # goes to its own gateway with the original Host header; any other is refused.
@@ -5447,7 +5503,7 @@ def test_apigw_http_proxy_routes_function_url_host_to_this_gateway(monkeypatch):
     monkeypatch.delenv("USE_SSL", raising=False)
     host = "abcdefghijklmnopqrstuvwxyz012345.lambda-url.us-east-1.on.aws"
     status, _headers, body = asyncio.run(_apigw._invoke_http_proxy(
-        {"integrationUri": f"https://{host}"}, "/p", "GET", {}, b"", {"q": ["1"]}))
+        {"integrationUri": f"https://{host}/p"}, None, "GET", {}, b"", {"q": ["1"]}))
     assert (status, body) == (200, b"from-url")
     assert captured == {"url": f"http://localhost:{GATEWAY_PORT}/p?q=1", "host": host}
 
@@ -5456,28 +5512,28 @@ def test_apigw_http_proxy_to_rest_api_invoke_url_reaches_that_api(apigw, apigw_v
     """An HTTP API whose HTTP_PROXY integration names a REST API by its AWS invoke URL gets that API's answer."""
     rest_id = apigw_v1.create_rest_api(name=f"proxy-target-{_uuid_mod.uuid4().hex[:8]}")["id"]
     root = next(r for r in apigw_v1.get_resources(restApiId=rest_id)["items"] if r["path"] == "/")
-    hello = apigw_v1.create_resource(restApiId=rest_id, parentId=root["id"], pathPart="hello")["id"]
+    hello = apigw_v1.create_resource(restApiId=rest_id, parentId=root["id"], pathPart="mock")["id"]
     apigw_v1.put_method(restApiId=rest_id, resourceId=hello, httpMethod="GET", authorizationType="NONE")
     apigw_v1.put_integration(restApiId=rest_id, resourceId=hello, httpMethod="GET", type="MOCK",
                              requestTemplates={"application/json": '{"statusCode": 200}'})
     apigw_v1.put_method_response(restApiId=rest_id, resourceId=hello, httpMethod="GET", statusCode="200")
     apigw_v1.put_integration_response(restApiId=rest_id, resourceId=hello, httpMethod="GET", statusCode="200",
-                                      responseTemplates={"application/json": '{"from": "rest-api"}'})
+                                      responseTemplates={"application/json": '{"ok":true,"from":"mock"}'})
     apigw_v1.create_deployment(restApiId=rest_id, stageName="s")
 
     api_id = apigw.create_api(Name=f"proxy-source-{_uuid_mod.uuid4().hex[:8]}", ProtocolType="HTTP")["ApiId"]
     try:
         int_id = apigw.create_integration(
             ApiId=api_id, IntegrationType="HTTP_PROXY", IntegrationMethod="GET", PayloadFormatVersion="1.0",
-            IntegrationUri=f"https://{rest_id}.execute-api.us-east-1.amazonaws.com/s",
+            IntegrationUri=f"https://{rest_id}.execute-api.us-east-1.amazonaws.com/s/mock",
         )["IntegrationId"]
-        apigw.create_route(ApiId=api_id, RouteKey="GET /hello", Target=f"integrations/{int_id}")
+        apigw.create_route(ApiId=api_id, RouteKey="GET /rest-mock", Target=f"integrations/{int_id}")
         apigw.create_stage(ApiId=api_id, StageName="$default", AutoDeploy=True)
 
-        req = urllib.request.Request(f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/hello")
+        req = urllib.request.Request(f"http://{api_id}.execute-api.localhost:{_EXECUTE_PORT}/rest-mock")
         with urllib.request.urlopen(req, timeout=30) as resp:
             assert resp.status == 200
-            assert json.loads(resp.read()) == {"from": "rest-api"}
+            assert resp.read() == b'{"ok":true,"from":"mock"}'
     finally:
         apigw.delete_api(ApiId=api_id)
         apigw_v1.delete_rest_api(restApiId=rest_id)
