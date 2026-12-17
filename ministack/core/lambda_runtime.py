@@ -14,6 +14,7 @@ import logging
 import os
 import queue
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -2670,6 +2671,21 @@ class ProvidedWorker(Worker):
 # ---------------------------------------------------------------------------
 
 _CONTAINER_RESULT_RE = re.compile(r"/2018-06-01/runtime/invocation/([^/]+)/(response|error)")
+_METADATA_PATH = "/2026-01-15/metadata/execution-environment"
+
+
+def _stream_trailer_error(trailers):
+    """Decode the Runtime API error trailers before the emulator discards them."""
+    code = trailers.get("Lambda-Runtime-Function-Error-Type")
+    if not code:
+        return None
+    try:
+        details = json.loads(base64.b64decode(trailers.get("Lambda-Runtime-Function-Error-Body", "")))
+        if isinstance(details, dict):
+            return {**details, "errorType": code}
+    except ValueError:
+        pass
+    return {"errorType": code}
 
 
 class ContainerRuntimeAPI:
@@ -2695,14 +2711,17 @@ class ContainerRuntimeAPI:
     check can only be loopback, which no other machine can reach.
     """
 
-    def __init__(self, bind_host: str):
+    def __init__(self, bind_host: str, *, zone_id: str | None = None):
+        import http.client
         import http.server
 
+        self.metadata_token = secrets.token_urlsafe(32) if zone_id else None
         self._cond = threading.Condition()
         self._event = None          # (request_id, body, headers) not yet taken by /next
         self._request_id = None     # the invocation whose result is awaited
         self._completed_id = None   # the last result until the runtime takes another event
-        self._outcome = None        # (kind, payload, error_type); kind is response, error or init_error
+        self._outcome = None        # (kind, payload, error_type) or ("stream", bytes, trailer error)
+        self._publish = None
         self._closed = False
         self.taken_at = None        # when the runtime took the in-flight event
         self.logs_since = None      # where the next invocation's share of the container log starts
@@ -2718,19 +2737,39 @@ class ContainerRuntimeAPI:
             def log_message(self, fmt, *args):
                 pass
 
-            def _read_body(self):
-                if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-                    chunks = []
-                    while True:
-                        size = int(self.rfile.readline().strip(), 16)
-                        if size == 0:
-                            self.rfile.readline()
-                            break
-                        chunks.append(self.rfile.read(size))
-                        self.rfile.readline()
-                    return b"".join(chunks)
-                length = int(self.headers.get("Content-Length", 0))
-                return self.rfile.read(length) if length else b""
+            def _read_body(self, publish=None):
+                if "chunked" not in self.headers.get("Transfer-Encoding", "").lower():
+                    length = int(self.headers.get("Content-Length", 0))
+                    return self.rfile.read(length), {}
+
+                # The Node client writes the HTTP integration prelude, delimiter
+                # and first payload separately. Deliver them as one SDK event.
+                integration = self.headers.get_content_type() == "application/vnd.awslambda.http-integration-response"
+                pending = bytearray()
+                chunks = []
+                while True:
+                    size = int(self.rfile.readline(8192).split(b";", 1)[0], 16)
+                    if size == 0:
+                        trailers = http.client.parse_headers(self.rfile)
+                        if publish and pending:
+                            publish(bytes(pending))
+                        return b"".join(chunks), trailers
+                    if size < 0:
+                        raise ValueError("Invalid chunk length")
+                    chunk = self.rfile.read(size)
+                    if self.rfile.read(2) != b"\r\n":
+                        raise ValueError("Incomplete chunk")
+                    if not publish:
+                        chunks.append(chunk)
+                    elif integration:
+                        pending.extend(chunk)
+                        end = pending.find(b"\0" * 8)
+                        if end >= 0 and len(pending) > end + 8:
+                            publish(bytes(pending))
+                            pending.clear()
+                            integration = False
+                    else:
+                        publish(chunk)
 
             def _respond(self, code: int, body: bytes = b"", headers: dict | None = None):
                 self.log_request(code)
@@ -2763,10 +2802,30 @@ class ContainerRuntimeAPI:
                 self._respond(403, json.dumps({"errorMessage": "Forbidden", "errorType": "AccessDenied"}).encode())
                 return False
 
+            def _unsupported_method(self):
+                self.close_connection = True
+                if self.path.rstrip("/") == _METADATA_PATH and api.metadata_token:
+                    self._respond(405, headers={"Allow": "GET"})
+                else:
+                    self.send_error(501, f"Unsupported method ({self.command!r})")
+
+            do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _unsupported_method
+
+            def _metadata(self):
+                # https://docs.aws.amazon.com/lambda/latest/dg/configuration-metadata-endpoint.html
+                if not secrets.compare_digest(self.headers.get("Authorization", "").encode(),
+                                                f"Bearer {api.metadata_token}".encode()):
+                    self._respond(401)
+                else:
+                    self._respond(200, json.dumps({"AvailabilityZoneID": zone_id}).encode(),
+                                  {"Cache-Control": "private, max-age=43200, immutable"})
+
             def do_GET(self):
                 if not self._caller_allowed():
                     return
                 path = self.path.rstrip("/")
+                if path == _METADATA_PATH and api.metadata_token:
+                    return self._metadata()
                 match = _CONTAINER_RESULT_RE.fullmatch(path)
                 if match and match.group(2) == "response":
                     self._respond(405)
@@ -2787,11 +2846,28 @@ class ContainerRuntimeAPI:
             def do_POST(self):
                 if not self._caller_allowed():
                     return
-                body = self._read_body()
+                if self.path.rstrip("/") == _METADATA_PATH and api.metadata_token:
+                    return self._unsupported_method()
+                match = _CONTAINER_RESULT_RE.fullmatch(self.path.rstrip("/"))
+                streaming = (match and match.group(2) == "response"
+                             and self.headers.get("Lambda-Runtime-Function-Response-Mode") == "streaming"
+                             and self.headers.get("Transfer-Encoding", "").lower() == "chunked")
+                publish = None
+                if streaming:
+                    with api._cond:
+                        if match.group(1) == api._request_id and api._event is None:
+                            publish = api._publish
                 try:
-                    payload = json.loads(body)
-                except json.JSONDecodeError:
-                    payload = body.decode("utf-8", errors="replace")
+                    body, trailers = self._read_body(publish)
+                except (ValueError, http.client.HTTPException):
+                    self.close_connection = True
+                    self._respond(400)
+                    return
+                if not streaming:
+                    try:
+                        payload = json.loads(body)
+                    except (ValueError, UnicodeDecodeError):
+                        payload = body.decode("utf-8", errors="replace")
                 error_type = self.headers.get("Lambda-Runtime-Function-Error-Type")
                 if self.path.rstrip("/") == "/2018-06-01/runtime/init/error":
                     state = api._finish(None, "init_error", payload, error_type)
@@ -2800,14 +2876,16 @@ class ContainerRuntimeAPI:
                         return
                     self._respond(202, b'{"status":"OK"}\n')
                     return
-                match = _CONTAINER_RESULT_RE.fullmatch(self.path.rstrip("/"))
                 if not match:
                     self._respond(404)
                     return
                 request_id, kind = match.groups()
+                if streaming:
+                    kind, payload = "stream", body
+                    error_type = _stream_trailer_error(trailers)
                 result = api._finish(request_id, kind, payload, error_type)
                 if isinstance(result, str):
-                    target = "InvocationResponse" if kind == "response" else "InvocationErrorResponse"
+                    target = "InvocationResponse" if kind != "error" else "InvocationErrorResponse"
                     self._invalid_transition(result, target)
                     return
                 if not result:
@@ -2830,8 +2908,15 @@ class ContainerRuntimeAPI:
         self._allowed_known.wait(_PROVIDED_INIT_TIMEOUT)
         return address in (self._allowed or ())
 
+    def expect_stream(self, request_id, publish):
+        """RIE owns /next. Only its streaming response is routed here."""
+        with self._cond:
+            self._request_id = request_id
+            self._completed_id = self._outcome = None
+            self._publish = publish
+
     def submit(self, request_id: str, body: bytes, *, deadline_ms: int, function_arn: str,
-               trace_id: str | None = None) -> None:
+               trace_id: str | None = None, publish=None) -> None:
         headers = {
             "Lambda-Runtime-Aws-Request-Id": request_id,
             "Lambda-Runtime-Deadline-Ms": str(deadline_ms),
@@ -2841,6 +2926,7 @@ class ContainerRuntimeAPI:
         if trace_id:
             headers["Lambda-Runtime-Trace-Id"] = trace_id
         with self._cond:
+            self._publish = publish
             self._event = (request_id, body, headers)
             self._request_id = request_id
             self.taken_at = None
@@ -2858,7 +2944,7 @@ class ContainerRuntimeAPI:
     def abandon(self) -> None:
         """Forget the in-flight invocation (it timed out); a late result for it is refused."""
         with self._cond:
-            self._event = self._request_id = None
+            self._event = self._request_id = self._publish = self._outcome = None
 
     def close(self) -> None:
         with self._cond:
@@ -2892,6 +2978,7 @@ class ContainerRuntimeAPI:
                     return False
                 self._completed_id = request_id
                 self._request_id = None
+            self._publish = None
             self._outcome = (kind, payload, error_type)
             self._cond.notify_all()
             return None if kind == "init_error" else True

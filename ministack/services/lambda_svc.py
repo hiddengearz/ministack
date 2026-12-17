@@ -4461,7 +4461,7 @@ def _rie_terminal_result(exc: BaseException, timeout: int, logs: str, request_id
     }
 
 
-def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
+def _invoke_rie(container, event: dict, timeout: int, request_id: str, *, relay=None) -> dict:
     """POST event to a running RIE container's HTTP endpoint."""
     import urllib.request
     # A CloudFormation custom-resource ResponseURL points at ministack on the
@@ -4523,6 +4523,13 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
                     stdout=True, stderr=True, since=invoke_time).decode("utf-8", errors="replace").strip())
                    and time.monotonic() < deadline):
                 time.sleep(0.05)
+            # The two POSTs can finish in either order. Only the relay
+            # acknowledges RIE with the raw invocation path (not JSON).
+            if relay and raw == f"/2018-06-01/runtime/invocation/{request_id}/response".encode():
+                outcome = relay.wait(max(0, invoke_time + timeout - time.time()))
+                if not outcome or outcome[0] != "stream":
+                    return _rie_terminal_result(TimeoutError(), timeout, logs, request_id)
+                return {**_runtime_stream_result(outcome, logs), "log_source": "rie"}
             err_header = (resp.headers.get("X-Amz-Function-Error")
                           or resp.headers.get("Lambda-Runtime-Function-Error-Type") or "")
             # RIE owns the platform lines, including handler errors returned as HTTP 200.
@@ -4531,7 +4538,9 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
             if raw_payload:
                 result["raw_payload"] = True
             function_error = _classify_function_error(parsed, err_header)
-            streamed_error = _rie_streamed_invoke_error(logs, request_id) if function_error is None else None
+            # Retain the log fallback only for runtimes without our relay.
+            streamed_error = (_rie_streamed_invoke_error(logs, request_id)
+                              if relay is None and function_error is None else None)
             if streamed_error is not None:
                 # What the handler wrote before it failed is the stream's body.
                 result.update(body=streamed_error, error=True, function_error="Unhandled", stream=raw)
@@ -4586,6 +4595,14 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
     }
 
 
+def _runtime_stream_result(outcome, logs):
+    _, payload, error = outcome
+    result = {"body": payload, "stream": payload, "log": logs}
+    if error:
+        result.update(body=error, error=True, function_error="Unhandled")
+    return result
+
+
 def _invoke_runtime_api(container, runtime_api, event, timeout: int, request_id: str, config: dict) -> dict:
     """Hand an Image environment's runtime the event over the Runtime API and wait for its result.
 
@@ -4598,7 +4615,7 @@ def _invoke_runtime_api(container, runtime_api, event, timeout: int, request_id:
     started = time.time()
     since = runtime_api.logs_since or started
     runtime_api.submit(request_id, json.dumps(event).encode(), deadline_ms=int((started + timeout) * 1000),
-                       function_arn=config.get("FunctionArn", ""))
+                       function_arn=config.get("FunctionArn", ""), publish=_response_chunk_sink.get())
 
     def _logs() -> str:
         runtime_api.logs_since = time.time()
@@ -4630,6 +4647,8 @@ def _invoke_runtime_api(container, runtime_api, event, timeout: int, request_id:
                         "error": True, "function_error": "Unhandled", "log": _logs()}
 
     kind, payload, error_type = outcome
+    if kind == "stream":
+        return _runtime_stream_result(outcome, _logs())
     if kind == "response":
         result = {"body": payload, "log": _logs()}
         if isinstance(payload, str):
@@ -4866,7 +4885,7 @@ def _declared_docker_platform(config: dict):
     return "linux/arm64" if arch == "arm64" else "linux/amd64"
 
 
-# Container ID -> the Runtime API MiniStack serves that Image environment (closed with the container).
+# Container ID -> image Runtime API or Node RIE streaming listener (closed with the container).
 _image_runtime_apis: dict[str, ContainerRuntimeAPI] = {}
 
 
@@ -4934,6 +4953,41 @@ def handler(event, context):
         except Exception:
             pass
     return _target(event, context)
+'''
+
+# Preload before the runtime initializes. Node.js 24's client captures
+# http.request before loading the handler, unlike the Node.js 22 client.
+_JS_STREAM_RELAY = '''\
+const http = require("http");
+// RIE buffers /response and drops HTTP trailers. Send just the runtime's
+// streaming POST to the environment's MiniStack listener.
+const relay = process.env._MS_STREAM_API;
+if (relay) {
+  const [hostname, port] = relay.split(":");
+  const request = http.request;
+  http.request = function(options, callback) {
+    if (options?.headers?.["Lambda-Runtime-Function-Response-Mode"] !== "streaming" ||
+        options.hostname + ":" + options.port !== process.env.AWS_LAMBDA_RUNTIME_API ||
+        !options.path?.startsWith("/2018-06-01/runtime/invocation/")) {
+      return request.apply(this, arguments);
+    }
+    // Node 24 polls /next immediately on failure, without waiting for
+    // the response callback. Open the RIE request now and finish it in
+    // the same turn as the stream so /next cannot overtake the response.
+    const ack = request({...options, headers: {"Content-Length": Buffer.byteLength(options.path)}}, callback);
+    const stream = request({...options, hostname, port, agent: false}, res => res.resume());
+    ack.on("error", err => stream.destroy(err));
+    stream.on("error", () => ack.destroy());
+    ack.flushHeaders();
+    const end = stream.end;
+    stream.end = function(...args) {
+      const result = end.apply(this, args);
+      ack.end(options.path);
+      return result;
+    };
+    return stream;
+  };
+}
 '''
 
 _JS_CTX_ARN_SHIM = '''\
@@ -5307,18 +5361,23 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         "AWS_LAMBDA_FUNCTION_MEMORY_SIZE": str(config.get("MemorySize", 128)),
         "AWS_LAMBDA_FUNCTION_VERSION": config.get("Version", "$LATEST"),
         "AWS_LAMBDA_LOG_STREAM_NAME": new_uuid(),
-        "_LAMBDA_FUNCTION_ARN": config.get("FunctionArn", ""),
-        "_LAMBDA_TIMEOUT": str(timeout),
-        # AWS RIE uses this name and otherwise limits invocations to 300s.
-        "AWS_LAMBDA_FUNCTION_TIMEOUT": str(timeout),
     }
     container_env.update(execution_credentials(config))
     if package_type == "Image":
         container_env.update({
             "AWS_ACCOUNT_ID": get_account_id(),
+            "AWS_XRAY_CONTEXT_MISSING": "LOG_ERROR",
             "AWS_LAMBDA_INITIALIZATION_TYPE": "on-demand",
             "AWS_LAMBDA_LOG_GROUP_NAME": (config.get("LoggingConfig") or {}).get("LogGroup")
             or f"/aws/lambda/{config['FunctionName']}",
+        })
+    else:
+        # Only ZIPs use our context shim and RIE (which otherwise times out
+        # after 300s). Images receive the ARN and deadline through /next.
+        container_env.update({
+            "_LAMBDA_FUNCTION_ARN": config.get("FunctionArn", ""),
+            "_LAMBDA_TIMEOUT": str(timeout),
+            "AWS_LAMBDA_FUNCTION_TIMEOUT": str(timeout),
         })
     if is_provided or package_type == "Image":
         container_env["LAMBDA_TASK_ROOT"] = "/var/task"
@@ -5332,14 +5391,15 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     # Per-invocation durable-execution overlay (no-op when the call isn't
     # inside a durable function).
     container_env.update(_durable_env_overlay())
-    # Recursive-loop depth of the invocation that cold-started this container.
+    # Recursive-loop depth of the invocation that cold-started this ZIP container.
     # Same staleness-on-reuse caveat as the durable overlay above: the pool
     # hands the container to later invocations without re-baking its env. And
     # unlike the warm/local executors, nothing inside an RIE container stamps
     # this onto outgoing calls — ministack owns no bootstrap in there — so a
     # docker-executor function's nested Invoke arrives without lineage unless
     # the function forwards the variable itself.
-    container_env[INVOKE_DEPTH_ENV] = str(_invoke_depth.get())
+    if package_type == "Zip":
+        container_env[INVOKE_DEPTH_ENV] = str(_invoke_depth.get())
     # NOTE: X-Ray active tracing is NOT supported in the docker RIE
     # executor. AWS RIE explicitly does not implement X-Ray
     # (https://github.com/aws/aws-lambda-runtime-interface-emulator —
@@ -5378,7 +5438,7 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     # The host MiniStack advertises for itself (custom-resource ResponseURLs
     # carry it); the Node shim downgrades https to http for it.
     advertised_host = os.environ.get("MINISTACK_HOST", "").split(":")[0]
-    if advertised_host:
+    if advertised_host and package_type == "Zip":
         container_env["_MS_GATEWAY_HOSTS"] = advertised_host
 
     # Mounts (Zip only — Image bakes code in). Layers are NEVER bind-mounted:
@@ -5415,6 +5475,7 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     # The function's MemorySize is the container's memory, with no swap on top (AWS's sandbox has none).
     memory = f"{int(config.get('MemorySize') or 128)}m"
     run_kwargs["mem_limit"] = run_kwargs["memswap_limit"] = memory
+    relay = False
     if package_type == "Image":
         # User image brings its own entrypoint. ImageConfig can override.
         if image_config.get("EntryPoint"):
@@ -5436,6 +5497,11 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         # control-plane FunctionArn (already in ``_LAMBDA_FUNCTION_ARN``)
         # before user code sees it. ``provided`` bootstraps and Image-type
         # functions own their code path end-to-end and cannot be shimmed.
+        if runtime.startswith("nodejs"):
+            relay = _write_shim_file(code_dir, "_ms_stream.cjs", _JS_STREAM_RELAY)
+            if relay:
+                options = container_env.get("NODE_OPTIONS", "")
+                container_env["NODE_OPTIONS"] = f"--require=/var/task/_ms_stream.cjs {options}".rstrip()
         shim_cmd = _write_context_arn_shim(code_dir, runtime, handler)
         if shim_cmd:
             container_env["_MS_REAL_HANDLER"] = handler
@@ -5564,12 +5630,25 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     # Lambda serves every execution environment the Runtime API and names it in the reserved
     # AWS_LAMBDA_RUNTIME_API, which an image's runtime interface client requires (runtimes-api.html).
     runtime_api = None
-    if package_type == "Image":
+    if package_type == "Image" or relay:
         bind_host, api_host = _runtime_api_address(client, network)
-        runtime_api = ContainerRuntimeAPI(bind_host)
-        container_env["AWS_LAMBDA_RUNTIME_API"] = f"{api_host}:{runtime_api.port}"
         if api_host == "host.docker.internal":
             run_kwargs.setdefault("extra_hosts", {}).setdefault("host.docker.internal", "host-gateway")
+    if relay:
+        runtime_api = ContainerRuntimeAPI(bind_host)
+        container_env["_MS_STREAM_API"] = f"{api_host}:{runtime_api.port}"
+    elif package_type == "Image":
+        from ministack.services import ec2
+
+        # Pick a stable emulated AZ for this environment, preferring a configured subnet.
+        subnets = (config.get("VpcConfig") or {}).get("SubnetIds") or []
+        zone_id = next((s["AvailabilityZoneId"] for sid in subnets
+                        if (s := ec2._subnets.get(sid)) and s.get("AvailabilityZoneId")),
+                       ec2._az_id_for_zone_name(get_region() + "a"))
+        runtime_api = ContainerRuntimeAPI(bind_host, zone_id=zone_id)
+        container_env["AWS_LAMBDA_RUNTIME_API"] = f"{api_host}:{runtime_api.port}"
+        container_env["AWS_LAMBDA_METADATA_API"] = container_env["AWS_LAMBDA_RUNTIME_API"]
+        container_env["AWS_LAMBDA_METADATA_TOKEN"] = runtime_api.metadata_token
 
     def _close_runtime_api():
         if runtime_api is not None:
@@ -5756,8 +5835,14 @@ def _execute_function_docker(func: dict, event: dict, request_id: str) -> dict:
 
     try:
         runtime_api = _image_runtime_apis.get(getattr(entry["container"], "id", None))
-        if runtime_api is not None:
+        if runtime_api is not None and package_type == "Image":
             result = _invoke_runtime_api(entry["container"], runtime_api, event, timeout, request_id, config)
+        elif runtime_api is not None:
+            runtime_api.expect_stream(request_id, _response_chunk_sink.get())
+            try:
+                result = _invoke_rie(entry["container"], event, timeout, request_id, relay=runtime_api)
+            finally:
+                runtime_api.abandon()
         else:
             result = _invoke_rie(entry["container"], event, timeout, request_id)
         # `timeout` is _invoke_rie's internal signal to this function; pop it so

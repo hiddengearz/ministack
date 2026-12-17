@@ -8373,8 +8373,13 @@ def test_lambda_container_passes_configured_timeout_to_rie(monkeypatch, timeout,
             }},
         },
     )
-    assert captured["environment"]["AWS_LAMBDA_FUNCTION_TIMEOUT"] == str(timeout)
-    assert captured["environment"]["_LAMBDA_TIMEOUT"] == str(timeout)
+    env = captured["environment"]
+    if package_type == "Image":
+        # The image polls MiniStack directly and gets its deadline from /next.
+        assert {"_LAMBDA_FUNCTION_ARN", "_LAMBDA_TIMEOUT", "AWS_LAMBDA_FUNCTION_TIMEOUT"}.isdisjoint(env)
+    else:
+        assert env["AWS_LAMBDA_FUNCTION_TIMEOUT"] == str(timeout)
+        assert env["_LAMBDA_TIMEOUT"] == str(timeout)
 
 
 @pytest.mark.parametrize("package_type", ["Zip", "Image"])
@@ -15826,9 +15831,8 @@ def test_lambda_container_python_ssl_trusts_the_gateway_under_use_ssl(monkeypatc
 
 def test_lambda_trust_files_are_copied_not_mounted_when_ministack_runs_in_docker(monkeypatch, tmp_path):
     """In a container the trust files are docker cp'd, not bind-mounted; a symlink is followed."""
-    import tarfile
-
     import subprocess
+    import tarfile
     import tempfile
 
     real = tmp_path / "real.crt"
