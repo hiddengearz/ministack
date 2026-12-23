@@ -74,6 +74,7 @@ logger = logging.getLogger("bedrock_agentcore")
 _runtimes = AccountRegionScopedDict()    # agentRuntimeId -> runtime record
 _endpoints = AccountRegionScopedDict()   # agentRuntimeId -> {endpointName -> endpoint record}
 _resource_policies = AccountRegionScopedDict()  # resource ARN -> policy string
+_code_interpreters = AccountRegionScopedDict()  # codeInterpreterId -> code interpreter record
 _memories = AccountRegionScopedDict()    # memoryId -> memory record
 _memory_events = AccountRegionScopedDict()   # memoryId -> {actorId -> {sessionId -> session}}
 _memory_records = AccountRegionScopedDict()  # memoryId -> {memoryRecordId -> record}
@@ -98,6 +99,7 @@ def get_state():
         "runtimes": _runtimes,
         "endpoints": _endpoints,
         "resourcePolicies": _resource_policies,
+        "codeInterpreters": _code_interpreters,
         "memories": _memories,
         "memoryEvents": _memory_events,
         "memoryRecords": _memory_records,
@@ -114,12 +116,14 @@ def _restore_state(data):
     _runtimes.clear()
     _endpoints.clear()
     _resource_policies.clear()
+    _code_interpreters.clear()
     _memories.clear()
     _memory_events.clear()
     _memory_records.clear()
     _runtimes.update(data.get("runtimes", {}))
     _endpoints.update(data.get("endpoints", {}))
     _resource_policies.update(data.get("resourcePolicies", {}))
+    _code_interpreters.update(data.get("codeInterpreters", {}))
     _memories.update(data.get("memories", {}))
     _memory_events.update(data.get("memoryEvents", {}))
     _memory_records.update(data.get("memoryRecords", {}))
@@ -162,6 +166,7 @@ def reset():
     _runtimes.clear()
     _endpoints.clear()
     _resource_policies.clear()
+    _code_interpreters.clear()
     _memories.clear()
     _memory_events.clear()
     _memory_records.clear()
@@ -1313,7 +1318,7 @@ def _version_summary(runtime, version):
         "agentRuntimeId": runtime["agentRuntimeId"],
         "agentRuntimeVersion": version,
         "agentRuntimeName": snapshot["agentRuntimeName"],
-        "description": snapshot.get("description", ""),
+        **({"description": snapshot["description"]} if snapshot.get("description") else {}),
         "lastUpdatedAt": _iso(snapshot["lastUpdatedAt"]),
         "status": snapshot["status"],
     }
@@ -1328,9 +1333,12 @@ def _create_agent_runtime(body):
     name = data.get("agentRuntimeName")
     if not name or not _NAME_RE.match(name):
         return _validation("agentRuntimeName must match ^[a-zA-Z][a-zA-Z0-9_]{0,47}$")
-    for field in ("agentRuntimeArtifact", "roleArn", "networkConfiguration"):
+    for field in ("agentRuntimeArtifact", "roleArn"):
         if not data.get(field):
             return _validation(f"{field} is required")
+    # Measured on AWS: required although the resource reference lists it as optional and the model omits it.
+    if not data.get("networkConfiguration"):
+        return _validation("NetworkConfiguration is required")
     if any(r.get("agentRuntimeName") == name for r in _runtimes.values()):
         return _conflict(f"Agent runtime with name {name} already exists")
 
@@ -1356,9 +1364,14 @@ def _create_agent_runtime(body):
                 "authorizerConfiguration", "requestHeaderConfiguration",
                 "lifecycleConfiguration", "metadataConfiguration",
                 "filesystemConfigurations", "capacityProviderConfiguration",
-                "platformVersion"):
+                "platformVersion", "hooksConfiguration", "cpuConfigurations",
+                "resourceConfigurations", "workloadIdentityTemplateArn"):
         if opt in data:
             record[opt] = data[opt]
+    tags = data.get("tags") or {}
+    if not isinstance(tags, dict) or len(tags) > 50:
+        return _validation("tags must be a map of at most 50 entries")
+    record["_tags"] = copy.deepcopy(tags)
     record["_versions"] = {version: _version_snapshot(record)}
     _runtimes[runtime_id] = record
     # AWS creates the DEFAULT endpoint with the runtime, pointing at the latest version.
@@ -1436,9 +1449,12 @@ def _update_agent_runtime(runtime_id, body):
     if record is None:
         return _runtime_not_found(runtime_id)
     data = _parse_body(body)
-    for field in ("agentRuntimeArtifact", "roleArn", "networkConfiguration"):
+    for field in ("agentRuntimeArtifact", "roleArn"):
         if not data.get(field):
             return _validation(f"{field} is required")
+    # Measured on AWS: required although the resource reference lists it as optional and the model omits it.
+    if not data.get("networkConfiguration"):
+        return _validation("NetworkConfiguration is required")
 
     versions = record.get("_versions")
     if not versions:
@@ -1459,7 +1475,8 @@ def _update_agent_runtime(runtime_id, body):
                 "authorizerConfiguration", "requestHeaderConfiguration",
                 "lifecycleConfiguration", "metadataConfiguration",
                 "filesystemConfigurations", "capacityProviderConfiguration",
-                "platformVersion"):
+                "platformVersion", "hooksConfiguration", "cpuConfigurations",
+                "resourceConfigurations", "workloadIdentityTemplateArn"):
         if opt in data:
             record[opt] = data[opt]
 
@@ -1489,6 +1506,127 @@ def _delete_agent_runtime(runtime_id):
     _runtimes.pop(runtime_id, None)
     _endpoints.pop(runtime_id, None)
     return json_response({"status": "DELETING", "agentRuntimeId": runtime_id})
+
+
+# ---------------------------------------------------------------------------
+# Control plane — Code Interpreter (custom). The sandbox data plane
+# (StartCodeInterpreterSession / InvokeCodeInterpreter) is not emulated.
+# ---------------------------------------------------------------------------
+
+_CODE_INTERPRETER_NETWORK_MODES = ("PUBLIC", "SANDBOX", "VPC")
+_CODE_INTERPRETER_ID_RE = re.compile(
+    r"(aws\.codeinterpreter\.v1|[a-zA-Z][a-zA-Z0-9_]{0,47}-[a-zA-Z0-9]{10})")
+
+
+def _code_interpreter_arn(code_interpreter_id):
+    return (f"arn:aws:bedrock-agentcore:{get_region()}:{get_account_id()}:"
+            f"code-interpreter-custom/{code_interpreter_id}")
+
+
+def _code_interpreter_not_found(code_interpreter_id):
+    return _not_found(f"Code interpreter '{code_interpreter_id}' not found")
+
+
+def _check_code_interpreter_id(code_interpreter_id):
+    if not _CODE_INTERPRETER_ID_RE.fullmatch(code_interpreter_id):
+        return _validation(
+            f"1 validation error detected: Value '{code_interpreter_id}' at "
+            f"'codeInterpreterId' failed to satisfy constraint: Member must satisfy "
+            f"regular expression pattern: {_CODE_INTERPRETER_ID_RE.pattern}")
+    return None
+
+
+def _create_code_interpreter(body):
+    data = _parse_body(body)
+    name = data.get("name")
+    if not isinstance(name, str) or not _NAME_RE.fullmatch(name):
+        return _validation("name must match ^[a-zA-Z][a-zA-Z0-9_]{0,47}$")
+    network = data.get("networkConfiguration")
+    if not isinstance(network, dict) or network.get("networkMode") not in _CODE_INTERPRETER_NETWORK_MODES:
+        return _validation("networkConfiguration.networkMode must be PUBLIC, SANDBOX or VPC")
+    if network["networkMode"] == "VPC":
+        vpc = network.get("vpcConfig")
+        if not isinstance(vpc, dict) or not vpc.get("subnets") or not vpc.get("securityGroups"):
+            return _validation("networkConfiguration.vpcConfig is required when networkMode is VPC")
+    tags = data.get("tags") or {}
+    if not isinstance(tags, dict) or len(tags) > 50:
+        return _validation("tags must be a map of at most 50 entries")
+    if any(r["name"] == name for r in _code_interpreters.values()):
+        return _conflict(f"Code interpreter with name {name} already exists")
+
+    code_interpreter_id = _resource_id(name)
+    now = now_iso()
+    record = {
+        "codeInterpreterId": code_interpreter_id,
+        "codeInterpreterArn": _code_interpreter_arn(code_interpreter_id),
+        "name": name,
+        "networkConfiguration": network,
+        "status": "READY",
+        "createdAt": now,
+        "lastUpdatedAt": now,
+        "_tags": copy.deepcopy(tags),
+    }
+    for field in ("description", "executionRoleArn", "certificates", "filesystemConfigurations"):
+        if field in data:
+            record[field] = copy.deepcopy(data[field])
+    _code_interpreters[code_interpreter_id] = record
+    # AWS answers CREATING; the code interpreter then settles to READY.
+    return json_response({
+        "codeInterpreterId": code_interpreter_id,
+        "codeInterpreterArn": record["codeInterpreterArn"],
+        "createdAt": now,
+        "status": "CREATING",
+    }, 202)
+
+
+def _get_code_interpreter(code_interpreter_id):
+    error = _check_code_interpreter_id(code_interpreter_id)
+    if error:
+        return error
+    record = _code_interpreters.get(code_interpreter_id)
+    if record is None:
+        return _code_interpreter_not_found(code_interpreter_id)
+    return json_response({key: value for key, value in record.items()
+                          if not key.startswith("_")})
+
+
+def _list_code_interpreters(query_params):
+    interpreter_type = _agentcore_query_value(query_params, "type")
+    if interpreter_type not in (None, "SYSTEM", "CUSTOM"):
+        return _validation("type must be SYSTEM or CUSTOM")
+    # Only custom code interpreters exist here; AWS's built-in aws.codeinterpreter.v1 (type SYSTEM) is not
+    # modelled, as sessions on it are not emulated.
+    records = [] if interpreter_type == "SYSTEM" else list(_code_interpreters.values())
+    summaries = [{
+        "codeInterpreterId": r["codeInterpreterId"],
+        "codeInterpreterArn": r["codeInterpreterArn"],
+        "name": r["name"],
+        **({"description": r["description"]} if r.get("description") else {}),
+        "status": r["status"],
+        "createdAt": r["createdAt"],
+        "lastUpdatedAt": r["lastUpdatedAt"],
+    } for r in records]
+    page, error = _paginate_agentcore_results(summaries, query_params)
+    if error:
+        return error
+    return json_response({
+        "codeInterpreterSummaries": page["items"],
+        **({"nextToken": page["nextToken"]} if "nextToken" in page else {}),
+    })
+
+
+def _delete_code_interpreter(code_interpreter_id):
+    error = _check_code_interpreter_id(code_interpreter_id)
+    if error:
+        return error
+    if _code_interpreters.get(code_interpreter_id) is None:
+        return _code_interpreter_not_found(code_interpreter_id)
+    _code_interpreters.pop(code_interpreter_id, None)
+    return json_response({
+        "codeInterpreterId": code_interpreter_id,
+        "status": "DELETING",
+        "lastUpdatedAt": now_iso(),
+    }, 202)
 
 
 # ---------------------------------------------------------------------------
@@ -2047,6 +2185,17 @@ async def handle_request(method, path, headers, body, query_params):
                     f"satisfy constraint: Member must satisfy regular expression pattern: "
                     f"{_MEMORY_ID_RE.pattern}")
             return handler()
+    if inner == "code-interpreters":
+        if method == "PUT":
+            return _create_code_interpreter(body)
+        if method == "POST":
+            return _list_code_interpreters(query_params)
+    if inner.startswith("code-interpreters/"):
+        code_interpreter_id = unquote(inner[len("code-interpreters/"):])
+        if method == "GET":
+            return _get_code_interpreter(code_interpreter_id)
+        if method == "DELETE":
+            return _delete_code_interpreter(code_interpreter_id)
     if inner.startswith("resourcepolicy/"):
         resource_arn = unquote(inner[len("resourcepolicy/"):])
         if method == "PUT":
