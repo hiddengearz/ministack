@@ -14475,3 +14475,36 @@ def test_s3_intelligent_tiering_validation(s3):
             Bucket=bucket)["IntelligentTieringConfigurationList"]] == ["x" * 64]
     finally:
         s3.delete_bucket(Bucket=bucket)
+
+
+def test_recorded_object_lock_bucket_versioning(s3):
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent / "fixtures/aws-recordings/pr22-cfn-s3-object-lock.json"
+    capture = json.loads(path.read_text())[4]
+    bucket = "rec-object-lock-" + _uuid_mod.uuid4().hex[:8]
+    s3.create_bucket(Bucket=bucket, ObjectLockEnabledForBucket=True)
+    try:
+        result = s3.get_bucket_versioning(Bucket=bucket)
+        assert result.pop("ResponseMetadata")["HTTPStatusCode"] == capture["http"]["status"]
+        assert result == capture["response"]
+    finally:
+        s3.delete_bucket(Bucket=bucket)
+
+
+def test_recorded_missing_object_lock_error_names_bucket(s3):
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent / "fixtures/aws-recordings/pr22-cfn-s3-object-lock.json"
+    capture = json.loads(path.read_text())[7]
+    bucket = "rec-object-lock-plain-" + _uuid_mod.uuid4().hex[:8]
+    s3.create_bucket(Bucket=bucket)
+    try:
+        with pytest.raises(ClientError) as exc:
+            s3.get_object_lock_configuration(Bucket=bucket)
+        response = exc.value.response
+        assert response["ResponseMetadata"]["HTTPStatusCode"] == capture["http"]["status"]
+        assert response["ResponseMetadata"]["HTTPHeaders"]["content-type"] == capture["http"]["headers"]["content-type"]
+        assert response["Error"] == {**capture["response"]["error"]["Error"], "BucketName": bucket}
+    finally:
+        s3.delete_bucket(Bucket=bucket)

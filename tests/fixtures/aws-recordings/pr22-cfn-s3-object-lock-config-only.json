@@ -1,0 +1,273 @@
+[
+ {
+  "label": "create (ObjectLockConfiguration only, no ObjectLockEnabled)",
+  "op": "CreateStack",
+  "request": {
+   "StackName": "ms-parity-rec-lockc",
+   "TemplateBody": "{\"Resources\": {\"BucketC\": {\"Type\": \"AWS::S3::Bucket\", \"Properties\": {\"ObjectLockConfiguration\": {\"ObjectLockEnabled\": \"Enabled\", \"Rule\": {\"DefaultRetention\": {\"Mode\": \"GOVERNANCE\", \"Days\": 1}}}}}}}",
+   "Tags": [
+    {
+     "Key": "purpose",
+     "Value": "ministack-parity-recording"
+    }
+   ]
+  },
+  "response": {
+   "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lockc/<uuid>",
+   "OperationId": "<uuid>"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:05:31 GMT",
+    "content-type": "text/xml",
+    "content-length": "457",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.24
+ },
+ {
+  "label": "create (ObjectLockConfiguration only, no ObjectLockEnabled) -> DescribeStacks",
+  "op": "DescribeStacks",
+  "request": {
+   "StackName": "ms-parity-rec-lockc"
+  },
+  "response": {
+   "Stacks": [
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lockc/<uuid>",
+     "StackName": "ms-parity-rec-lockc",
+     "CreationTime": "2026-12-14T20:05:31.817000+00:00",
+     "DeletionTime": "2026-12-14T20:05:37.624000+00:00",
+     "RollbackConfiguration": {},
+     "StackStatus": "ROLLBACK_COMPLETE",
+     "DisableRollback": false,
+     "NotificationARNs": [],
+     "Tags": [
+      {
+       "Key": "purpose",
+       "Value": "ministack-parity-recording"
+      }
+     ],
+     "EnableTerminationProtection": false,
+     "DriftInformation": {
+      "StackDriftStatus": "NOT_CHECKED"
+     },
+     "LastOperations": [
+      {
+       "OperationType": "ROLLBACK",
+       "OperationId": "<uuid>"
+      },
+      {
+       "OperationType": "CREATE_STACK",
+       "OperationId": "<uuid>"
+      }
+     ]
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:05:42 GMT",
+    "content-type": "text/xml",
+    "content-length": "1670",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.05
+ },
+ {
+  "label": "create (ObjectLockConfiguration only, no ObjectLockEnabled) -> DescribeStackResources",
+  "op": "DescribeStackResources",
+  "request": {
+   "StackName": "ms-parity-rec-lockc"
+  },
+  "response": {
+   "StackResources": [
+    {
+     "StackName": "ms-parity-rec-lockc",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lockc/<uuid>",
+     "LogicalResourceId": "BucketC",
+     "PhysicalResourceId": "ms-parity-rec-lockc-bucketc-6s6sebjsitte",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:05:40.504000+00:00",
+     "ResourceStatus": "DELETE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:05:42 GMT",
+    "content-type": "text/xml",
+    "content-length": "1003",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.06
+ },
+ {
+  "label": "create (ObjectLockConfiguration only, no ObjectLockEnabled) -> DescribeStackEvents",
+  "op": "DescribeStackEvents",
+  "request": {
+   "StackName": "ms-parity-rec-lockc"
+  },
+  "response": {
+   "StackEvents": [
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lockc/<uuid>",
+     "EventId": "<uuid>",
+     "StackName": "ms-parity-rec-lockc",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "ms-parity-rec-lockc",
+     "PhysicalResourceId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lockc/<uuid>",
+     "ResourceType": "AWS::CloudFormation::Stack",
+     "Timestamp": "2026-12-14T20:05:40.801000+00:00",
+     "ResourceStatus": "ROLLBACK_COMPLETE",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lockc/<uuid>",
+     "EventId": "BucketC-DELETE_COMPLETE-2026-12-14T20:05:40.504Z",
+     "StackName": "ms-parity-rec-lockc",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "BucketC",
+     "PhysicalResourceId": "ms-parity-rec-lockc-bucketc-6s6sebjsitte",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:05:40.504000+00:00",
+     "ResourceStatus": "DELETE_COMPLETE",
+     "ResourceProperties": "{\"ObjectLockConfiguration\":{\"ObjectLockEnabled\":\"Enabled\",\"Rule\":{\"DefaultRetention\":{\"Mode\":\"GOVERNANCE\",\"Days\":\"1\"}}}}",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lockc/<uuid>",
+     "EventId": "BucketC-DELETE_IN_PROGRESS-2026-12-14T20:05:39.206Z",
+     "StackName": "ms-parity-rec-lockc",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "BucketC",
+     "PhysicalResourceId": "ms-parity-rec-lockc-bucketc-6s6sebjsitte",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:05:39.206000+00:00",
+     "ResourceStatus": "DELETE_IN_PROGRESS",
+     "ResourceProperties": "{\"ObjectLockConfiguration\":{\"ObjectLockEnabled\":\"Enabled\",\"Rule\":{\"DefaultRetention\":{\"Mode\":\"GOVERNANCE\",\"Days\":\"1\"}}}}",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lockc/<uuid>",
+     "EventId": "<uuid>",
+     "StackName": "ms-parity-rec-lockc",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "ms-parity-rec-lockc",
+     "PhysicalResourceId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lockc/<uuid>",
+     "ResourceType": "AWS::CloudFormation::Stack",
+     "Timestamp": "2026-12-14T20:05:37.624000+00:00",
+     "ResourceStatus": "ROLLBACK_IN_PROGRESS",
+     "ResourceStatusReason": "The following resource(s) failed to create: [BucketC]. Rollback requested by user.",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lockc/<uuid>",
+     "EventId": "BucketC-CREATE_FAILED-2026-12-14T20:05:37.337Z",
+     "StackName": "ms-parity-rec-lockc",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "BucketC",
+     "PhysicalResourceId": "ms-parity-rec-lockc-bucketc-6s6sebjsitte",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:05:37.337000+00:00",
+     "ResourceStatus": "CREATE_FAILED",
+     "ResourceStatusReason": "Resource handler returned message: \"Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration (Service: S3, Status Code: 409, Request ID: <request-id>, Extended Request ID: <extended-request-id>) (SDK Attempt Count: 1)\" (RequestToken: <uuid>, HandlerErrorCode: GeneralServiceException)",
+     "ResourceProperties": "{\"ObjectLockConfiguration\":{\"ObjectLockEnabled\":\"Enabled\",\"Rule\":{\"DefaultRetention\":{\"Mode\":\"GOVERNANCE\",\"Days\":\"1\"}}}}",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lockc/<uuid>",
+     "EventId": "BucketC-CREATE_IN_PROGRESS-2026-12-14T20:05:35.466Z",
+     "StackName": "ms-parity-rec-lockc",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "BucketC",
+     "PhysicalResourceId": "ms-parity-rec-lockc-bucketc-6s6sebjsitte",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:05:35.466000+00:00",
+     "ResourceStatus": "CREATE_IN_PROGRESS",
+     "ResourceStatusReason": "Resource creation Initiated",
+     "ResourceProperties": "{\"ObjectLockConfiguration\":{\"ObjectLockEnabled\":\"Enabled\",\"Rule\":{\"DefaultRetention\":{\"Mode\":\"GOVERNANCE\",\"Days\":\"1\"}}}}",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lockc/<uuid>",
+     "EventId": "BucketC-CREATE_IN_PROGRESS-2026-12-14T20:05:34.384Z",
+     "StackName": "ms-parity-rec-lockc",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "BucketC",
+     "PhysicalResourceId": "",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:05:34.384000+00:00",
+     "ResourceStatus": "CREATE_IN_PROGRESS",
+     "ResourceProperties": "{\"ObjectLockConfiguration\":{\"ObjectLockEnabled\":\"Enabled\",\"Rule\":{\"DefaultRetention\":{\"Mode\":\"GOVERNANCE\",\"Days\":\"1\"}}}}",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lockc/<uuid>",
+     "EventId": "<uuid>",
+     "StackName": "ms-parity-rec-lockc",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "ms-parity-rec-lockc",
+     "PhysicalResourceId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lockc/<uuid>",
+     "ResourceType": "AWS::CloudFormation::Stack",
+     "Timestamp": "2026-12-14T20:05:31.817000+00:00",
+     "ResourceStatus": "CREATE_IN_PROGRESS",
+     "ResourceStatusReason": "User Initiated",
+     "ClientRequestToken": "<uuid>"
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:05:42 GMT",
+    "content-type": "text/xml",
+    "content-length": "8676",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.05
+ },
+ {
+  "label": "delete stack",
+  "op": "DeleteStack",
+  "request": {
+   "StackName": "ms-parity-rec-lockc"
+  },
+  "response": {},
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:05:42 GMT",
+    "content-type": "text/xml",
+    "content-length": "212",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.2
+ }
+]

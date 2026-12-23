@@ -40611,3 +40611,25 @@ def test_cfn_nested_stack_update_keeps_an_unchanged_resources_attributes(cfn, s3
         for key in ("v1.json", "v2.json"):
             s3.delete_object(Bucket=name, Key=key)
         s3.delete_bucket(Bucket=name)
+
+
+def test_recorded_object_lock_configuration_without_versioning_rolls_back(cfn):
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent / "fixtures/aws-recordings/pr22-cfn-s3-object-lock-config-only.json"
+    capture = json.loads(path.read_text())
+    stack = "rec-lock-config-" + _uuid_mod.uuid4().hex[:8]
+    cfn.create_stack(**{**capture[0]["request"], "StackName": stack})
+    try:
+        assert _wait_stack(cfn, stack)["StackStatus"] == capture[1]["response"]["Stacks"][0]["StackStatus"]
+        actual = next(event for event in cfn.describe_stack_events(StackName=stack)["StackEvents"]
+                      if event["ResourceStatus"] == "CREATE_FAILED")
+        expected = next(event for event in capture[3]["response"]["StackEvents"]
+                        if event["ResourceStatus"] == "CREATE_FAILED")
+        assert actual["LogicalResourceId"] == expected["LogicalResourceId"]
+        pattern = re.escape(expected["ResourceStatusReason"])
+        for value in ("<request-id>", "<extended-request-id>", "<uuid>"):
+            pattern = pattern.replace(re.escape(value), r"[^,)]+")
+        assert re.fullmatch(pattern, actual["ResourceStatusReason"])
+    finally:
+        _delete_cfn_test_stack(cfn, stack)
