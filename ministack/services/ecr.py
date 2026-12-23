@@ -1441,6 +1441,27 @@ def _v2_delete_blob(name, digest):
     return _registry_ok(202, {}, b"")
 
 
+def _manifest_json(blob):
+    """A stored manifest as a dict; {} when it is not JSON, which a push does not check."""
+    try:
+        parsed = json.loads(blob)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _child_media_type(name, digest, blob):
+    """The type of a manifest held only as part of an index: its own mediaType, else what the index calls it."""
+    own = _manifest_json(blob).get("mediaType")
+    if own:
+        return own
+    for data in list(_manifest_blobs.get(name, {}).values()):
+        for child in _manifest_json(data).get("manifests") or []:
+            if child.get("digest") == digest and child.get("mediaType"):
+                return child["mediaType"]
+    return _DEFAULT_MANIFEST_MEDIA_TYPE
+
+
 def _resolve_manifest(name, ref):
     """Return (digest, manifest_bytes, media_type) or (None, None, None)."""
     if ref.startswith("sha256:"):
@@ -1451,7 +1472,7 @@ def _resolve_manifest(name, ref):
         for img in _images.get(name, []):
             if img.get("imageDigest") == ref:
                 return ref, blob, img.get("imageManifestMediaType", _DEFAULT_MANIFEST_MEDIA_TYPE)
-        return ref, blob, _DEFAULT_MANIFEST_MEDIA_TYPE
+        return ref, blob, _child_media_type(name, ref, blob)
     # Tag lookup.
     for img in _images.get(name, []):
         if ref in img.get("imageTags", []):

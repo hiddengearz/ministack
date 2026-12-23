@@ -1574,6 +1574,31 @@ def test_ptc_child_fetch_by_digest_answers_batch_get_image(ptc_rules):
         _drop_repository(name)
 
 
+def test_ptc_child_manifest_keeps_its_media_type(ptc_rules):
+    import asyncio
+    prefix = _ptc_prefix()
+    _ptc_call("CreatePullThroughCacheRule", {"ecrRepositoryPrefix": prefix, "upstreamRegistryUrl": "quay.io"})
+    image = f"{_CACHE}/{prefix}/org/app:1"
+    daemon = _OciDaemon("quay.io/org/app")
+    name = _ptc_repo(image)
+    manifest = "application/vnd.oci.image.manifest.v1+json"
+    try:
+        ecr_svc.fill_pull_through(image, docker_client=daemon)
+        # An OCI manifest may leave out mediaType; the index that lists it still names it.
+        untyped_d, untyped = _oci_blob(b'{"schemaVersion": 2, "config": {}, "layers": []}')
+        index_d, index = _oci_blob(json.dumps({"schemaVersion": 2, "manifests": [
+            {"mediaType": manifest, "digest": untyped_d, "size": len(untyped)}]}).encode())
+        broken_d, broken = _oci_blob(b"not json")
+        ecr_svc._manifest_blobs[name].update({broken_d: broken, untyped_d: untyped, index_d: index})
+        for digest in (daemon.amd_d, untyped_d):
+            for method in ("GET", "HEAD"):
+                status, headers, _body = asyncio.run(ecr_svc.handle_registry_request(
+                    method, f"/v2/{name}/manifests/{digest}", {}, b"", {}))
+                assert (status, headers["Content-Type"]) == (200, manifest)
+    finally:
+        _drop_repository(name)
+
+
 def test_ptc_child_fetch_from_a_classic_store_is_a_miss(ptc_rules):
     prefix = _ptc_prefix()
     _ptc_call("CreatePullThroughCacheRule", {"ecrRepositoryPrefix": prefix, "upstreamRegistryUrl": "quay.io"})
