@@ -271,6 +271,9 @@ def test_registry_policy(vpc):
     assert request(*args, "/v2/team/app/blobs/uploads/", policy("ecr:InitiateLayerUpload"), "POST")[0] == 202
     assert request(*args, "/v2/team/app/manifests/tag", policy("ecr:BatchGetImage"))[0] == 404
     assert request(*args, "/v2/unknown", policy("*"))[0] == 403
+    # The version check every Docker client sends first names no repository.
+    assert request(*args, "/v2/", doc)[0] != 403
+    assert request(*args, "/v2/", doc, "PUT")[0] == 403
 
 
 @pytest.mark.auth_contract

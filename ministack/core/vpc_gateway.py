@@ -208,7 +208,9 @@ async def _route(ep, method, path, headers, body, params, request_id, raw_path, 
             return DENIED
         if host != f"{get_account_id()}.dkr.ecr.{get_region()}.amazonaws.com":
             return DENIED
-        if not allows(doc, ecr.endpoint_access_key(headers), _registry_checks(method, path, params), verify=True):
+        # Every Docker client starts with this version check. It names no repository, so no policy covers it.
+        ping = method in ("GET", "HEAD") and path.rstrip("/") == "/v2"
+        if not ping and not allows(doc, ecr.endpoint_access_key(headers), _registry_checks(method, path, params), verify=True):
             return DENIED
         return await app._handle_ecr_registry_request(method, path, headers, body, params)
     if service == "s3" and app._extract_s3_vhost_bucket(host) and ".vpce.amazonaws.com" not in host:

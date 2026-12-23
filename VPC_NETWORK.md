@@ -119,8 +119,9 @@ An unsigned request has `aws:PrincipalAccount` set to `anonymous`.
   `GetDownloadUrlForLayer` and blob HEAD uses `BatchCheckLayerAvailability`.
   Uploads use the corresponding layer upload and `PutImage` actions.
   Scope these actions to the repository ARN. Tokens issued through
-  `ecr.api` identify their caller on `ecr.dkr`. Unmapped operations,
-  including the bare registry ping, are refused with a custom policy.
+  `ecr.api` identify their caller on `ecr.dkr`. The `/v2/` version
+  check Docker clients send first is always answered. Other unmapped
+  operations are refused with a custom policy.
 * The [CodeArtifact policy example](https://docs.aws.amazon.com/codeartifact/latest/ug/create-vpc-endoint-policy.html)
   lists four permissions. MiniStack checks `codeartifact:GetAuthorizationToken`
   on the domain and `sts:GetServiceBearerToken` on `*` when issuing a
