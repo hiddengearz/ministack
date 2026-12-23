@@ -248,6 +248,8 @@ def reap_abandoned(docker_client) -> int:
             continue
     if removed:
         logger.info("Reaped %d abandoned container(s)", removed)
+    if "ecs" in known:
+        reap_volumes(docker_client, "ecs", labels=[f"{BOOT_LABEL}={_boot_nonce}"], dangling=True)
     return removed
 
 
@@ -345,13 +347,15 @@ def reap_all(docker_client, stop_timeout: int = 2, include_unlabelled: bool = Fa
     return drop_containers(targets, stop_timeout=stop_timeout)
 
 
-def reap_volumes(docker_client, service: str) -> int:
-    """Remove this instance's named volumes of ``service``. Process boundaries only, after the
-    containers using them are gone. Returns how many went away."""
+def reap_volumes(docker_client, service: str, *, labels=(), dangling=False) -> int:
+    """Remove this instance's named volumes after the containers using them are gone."""
     if docker_client is None:
         return 0
     try:
-        found = docker_client.volumes.list(filters={"label": [f"ministack={service}", f"{INSTANCE_LABEL}={instance_id()}"]})
+        filters = {"label": [f"ministack={service}", f"{INSTANCE_LABEL}={instance_id()}", *labels]}
+        if dangling:
+            filters["dangling"] = True
+        found = docker_client.volumes.list(filters=filters)
     except Exception as exc:
         logger.warning("reap_volumes: listing %s volumes failed: %s", service, exc)
         return 0

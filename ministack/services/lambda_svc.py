@@ -4328,9 +4328,10 @@ def _docker_cp_dir(container, src_dir: str, dest_dir: str, arcname: str = "."):
         container.put_archive(dest_dir, buf)
 
 
-def _docker_cp_file(container, src_path: str, dest_path: str):
+def _docker_cp_file(container, src_path: str, dest_path: str, base: str = "/"):
     """Copy one local file (symlinks followed) into a container at ``dest_path``, root-owned and
-    world-readable, so an image that runs as a non-root user can read it."""
+    world-readable, so an image that runs as a non-root user can read it. Docker extracts at ``base``,
+    which must be a mounted volume when the root filesystem is read-only."""
     import tarfile
 
     def _readable(info):
@@ -4339,9 +4340,9 @@ def _docker_cp_file(container, src_path: str, dest_path: str):
 
     with io.BytesIO() as buf:
         with tarfile.open(fileobj=buf, mode="w", dereference=True) as tar:
-            tar.add(src_path, arcname=dest_path.lstrip("/"), filter=_readable)
+            tar.add(src_path, arcname=os.path.relpath(dest_path, base), filter=_readable)
         buf.seek(0)
-        container.put_archive("/", buf)
+        container.put_archive(base, buf)
 
 
 # Bare-text body the RIE answers with (HTTP 200) when a run hits the function
