@@ -1,4 +1,4 @@
-# Isolated ECS tasks, AgentCore sessions and Lambda functions
+# Isolated ECS tasks, AgentCore sessions, Lambda functions and CodeBuild builds
 
 Set `MINISTACK_VPC_NETWORK=1` on the Docker gateway and choose an IPv4
 subnet. For ECS, use `awsvpc`. To use CloudWatch Logs, create an interface
@@ -46,8 +46,8 @@ selection stay unchanged.
   A token from `PUT /latest/api/token` belongs to one interface. MiniStack
   requires it when [requireMMDSV2](https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_RuntimeMetadataConfiguration.html)
   is true. Code Interpreter sessions always require it, and their metadata
-  names the role `execution_role`. ECS and Lambda have no access to that address. Only ECS can
-  use the ECS metadata address.
+  names the role `execution_role`. ECS and Lambda have no access to that address. ECS
+  and CodeBuild use the ECS credential address. Only ECS has task metadata.
 
 ### Service calls
 
@@ -73,6 +73,97 @@ Isolated Lambda images must serve the RIE invocation path on port 8080.
 Images that require a gateway-hosted Runtime API cannot run this way.
 The gateway's Node.js streaming callback is disabled in isolated mode.
 RIE may buffer output and drop error trailers.
+
+## Running CodeBuild in a VPC
+
+Set both `MINISTACK_CODEBUILD_EXECUTE=1` and `MINISTACK_VPC_NETWORK=1`.
+Give the project a [VPC configuration](https://docs.aws.amazon.com/codebuild/latest/userguide/vpc-support.html)
+with `vpcId`, `subnets` and `securityGroupIds`. Each build gets its own
+requester-managed interface in one of those subnets. The bridge filters
+traffic outside the build, including traffic from nested Docker networks.
+A Dockerfile's host network is the build's network. No host socket, bind
+mount, host network or `CODEBUILD_DOCKER_FLAGS` goes into the build.
+Setup failures end in `FAULT` with a phase context. Without a VPC or with
+VPC networking off, execution still uses the AWS local agent and host
+socket. With execution off, builds still record metadata only.
+
+* Load the exact Linux image on the Docker host or store it in MiniStack
+  ECR. This provisioning step happens outside the VPC. The image must
+  match the daemon architecture. For `aws/codebuild/standard:7.0`, follow
+  the [AWS image build instructions](https://github.com/aws/aws-codebuild-docker-images)
+  and tag the result locally. MiniStack does not substitute a public image.
+* Use `NO_SOURCE`, `NO_ARTIFACTS` and an inline
+  [version 0.2 buildspec](https://docs.aws.amazon.com/codebuild/latest/userguide/build-spec-ref.html).
+  One sh or bash runs install, pre_build, build and post_build. Each accepts
+  commands, finally and on-failure ABORT or CONTINUE. A failure skips the
+  remaining commands in that phase, runs its cleanup and leaves the build
+  failed even if it continues. post_build also runs after a failed build
+  phase, unless that phase says ABORT. An explicit shell exit terminates that shell.
+  Unsupported features such as run-as, batch, caches, reports, artifacts,
+  secret references and runtime installation fail before commands run.
+* Plain variables from StartBuild override project variables, which override
+  `env.variables`. The [build environment](https://docs.aws.amazon.com/codebuild/latest/userguide/build-env-ref-env-vars.html)
+  includes build and project identifiers, image, number, initiator, key,
+  start time, source directory, success flag and Region. The service role
+  uses `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` on 169.254.170.2. Only the
+  owning interface can request that session. No static keys or endpoint URL
+  are injected. The AgentCore metadata address is unavailable.
+* The gateway streams command output directly into the CloudWatch Logs
+  group and stream prefix in `logsConfig.cloudWatchLogs`, unless disabled.
+  This bypasses the Logs endpoint policy. A Logs API call made by a build
+  goes through the endpoint and its policy. For pulls and pushes within
+  the build, configure both ECR endpoints as described below.
+* Linux and ARM container builds use the
+  [on-demand general purpose CPU and memory limits](https://docs.aws.amazon.com/codebuild/latest/userguide/build-env-ref-compute-types.html)
+  up to the Docker host's capacity. Stop, timeout, reset and completion
+  remove the container, anonymous volume, role session and interface. The
+  boot sweep removes orphans for the same MiniStack instance. Keep
+  `MINISTACK_HOSTNAME` and gateway port stable across replacements.
+
+### Docker inside the build
+
+With `privilegedMode=false` the build has the normal workload capability
+drops and no Docker service from MiniStack. Use an entrypoint that can
+stay running without dockerd. With `privilegedMode=true`, use a root image
+with a dockerd entrypoint, sh, mount, Python 3, Docker CLI and runc on PATH.
+The host needs cgroup v2. A short bootstrap makes the private cgroup tree
+and network sysctls writable for DinD and its nested interfaces, then
+executes the image entrypoint. Docker's stock DinD entrypoint gets a
+Unix-only daemon command. Storage under `/var/lib/docker` is disposable.
+
+The build adds two capabilities to Docker's defaults.
+
+* SYS_ADMIN permits the private cgroup and network mounts, overlay
+  mounts and nested namespaces. Without a writable private tree, DinD
+  failed to create `/sys/fs/cgroup/init`.
+* NET_ADMIN permits the inner bridge, veth pairs, routing and iptables.
+  The separate VPC bridge still checks source identity and group rules.
+* Docker's default set is also the set requested by nested runc. Dropping
+  NET_RAW failed at the RUN step with `unable to apply caps`. On the
+  ARM64 Docker Desktop test host the effective and bounding sets were
+  `a82435fb`. In addition to the two capabilities above, this includes
+  CHOWN, DAC_OVERRIDE, FOWNER, FSETID, MKNOD and SETFCAP for file and
+  image operations, SETUID, SETGID and SETPCAP for process credentials,
+  SYS_CHROOT for filesystem roots, KILL for process control, NET_RAW
+  and NET_BIND_SERVICE for sockets, and AUDIT_WRITE for audit messages.
+
+There is no full privilege or host device mapping, but root in the build
+container itself (the buildspec's commands) should be treated as root on
+the Docker host. SYS_ADMIN allows that, so Docker's seccomp filter,
+AppArmor profile and no-new-privileges are off for it. RUN steps in a
+Dockerfile are different. They run under the inner Docker's own seccomp
+filter and default capabilities, without SYS_ADMIN or NET_ADMIN. Run only
+buildspecs you trust, or use a dedicated VM. The separate, short-lived privileged VPC attachment
+helper runs only MiniStack's link setup code.
+
+The outer shell and daemon use a copy of the gateway CA bundle. For
+BuildKit RUN steps a runc wrapper adds a read-only mount inside the
+process's temporary `/dev` and sets CA variables in its OCI process
+environment. This requires the daemon's local
+runc-based builder. A remote builder, a custom runtime, or a client
+that ignores CA variables may need its own trust configuration. The
+platform does not write the bundle into image layers or config. Commands
+that explicitly copy it or record their environment can still do so.
 
 ## What the network allows
 

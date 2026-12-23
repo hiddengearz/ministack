@@ -90,6 +90,14 @@ async def _metadata(task, method, path, headers=None):
         return DENIED
     credential = task.get("_credentials_id")
     if credential and path == f"/v2/credentials/{credential}":
+        # CodeBuild also uses the ECS credential protocol, but its session
+        # belongs only to this interface, never the shared task listener.
+        role = task.get("build_role")
+        if role:
+            with role.lock:
+                if not role.record:
+                    return DENIED
+                return imds._json_resp(imds._ecs_task_credentials_doc(role.record))
         return imds.plain_credentials_response(path)
     if path.startswith("/v4/") and path.split("/", 3)[2] in task.get("_metadata_tokens", ()):
         return await ecs_metadata.handle_request(method, path, {}, b"", {})
@@ -384,6 +392,10 @@ async def dispatch(scope, receive, send, current, task, eni, ep, sni=None):
     headers = {}
     for key, value in scope["headers"]:
         key = key.decode("ascii").lower()
+        # Docker sends one Accept field per supported manifest media type.
+        if key == "accept" and key in headers and ep and vpc_endpoints.service_of(ep) == "ecr.dkr":
+            headers[key] += ", " + decode_header_value(value)
+            continue
         if key in headers:
             await app._send_if_handled(send, DENIED)
             return

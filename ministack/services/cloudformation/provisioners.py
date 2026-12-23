@@ -8306,6 +8306,16 @@ def _codebuild_cfn_to_api(value):
     return value
 
 
+def _codebuild_options(project, props, old_props=None):
+    # Dropping VpcConfig here would send stack-created projects to the local agent.
+    for key in _codebuild._OPTIONAL_PROJECT_FIELDS:
+        name = key[0].upper() + key[1:]
+        if name in props:
+            project[key] = _codebuild_cfn_to_api(props[name])
+        elif old_props and name in old_props:
+            project.pop(key, None)
+
+
 def _codebuild_project_create(logical_id, props, stack_name):
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=255)
     
@@ -8329,6 +8339,7 @@ def _codebuild_project_create(logical_id, props, stack_name):
         "tags": [{"key": t["Key"], "value": t["Value"]} for t in props.get("Tags", [])],
         "encryptionKey": props.get("EncryptionKey", f"arn:aws:kms:{get_region()}:{get_account_id()}:alias/aws/codebuild"),
     }
+    _codebuild_options(data, props)
     _codebuild._create_project(data)
     arn = _codebuild._project_arn(name)
     return name, {"Arn": arn}
@@ -16272,6 +16283,7 @@ def _codebuild_project_update(physical_id, old_props, new_props, stack_name):
             if prop in ("Source", "Artifacts", "Environment"):
                 value = _codebuild_cfn_to_api(value)
             project[key] = value
+    _codebuild_options(project, new_props, old_props)
     if "TimeoutInMinutes" in new_props:
         project["timeoutInMinutes"] = int(new_props["TimeoutInMinutes"])
     _reconcile_tag_list(project.setdefault("tags", []), old_props, new_props,

@@ -11,7 +11,8 @@ Supports:
              ListBuilds, ListBuildsForProject, BatchDeleteBuilds
 
 Builds are metadata-only by default. Set MINISTACK_CODEBUILD_EXECUTE=1 to
-really run them (see "Build execution" below).
+run them. With MINISTACK_VPC_NETWORK=1, VPC builds use a private
+container and inline runner. Only other builds use the local agent.
 """
 
 import base64
@@ -24,7 +25,7 @@ import re
 import threading
 import time
 
-from ministack.core import container_reaper
+from ministack.core import codebuild_vpc, container_reaper, vpc_network
 from ministack.core.arn import ArnParseError, is_arn, parse_arn
 from ministack.core.concurrency import run_reentrant
 from ministack.core.responses import (
@@ -54,8 +55,12 @@ _builds = AccountRegionScopedDict()      # build_id -> build record
 
 
 def reset():
-    _projects.clear()
-    _builds.clear()
+    with _submission_lock:
+        for job in list(_jobs.values()):
+            job.stop()
+        _jobs.clear()
+        _projects.clear()
+        _builds.clear()
     with _stopped_lock:
         _stopped_builds.clear()
 
@@ -78,8 +83,11 @@ def _restore_state(data):
     # An executed build lives in a container and a worker thread, neither of
     # which survives a restart, so a restored IN_PROGRESS build would poll as
     # running forever.
-    for build in _builds.values():
+    for build in _builds.all_values():
         if build.get("buildStatus") == "IN_PROGRESS":
+            if build.get("phases") and "vpcConfig" in build and vpc_network.enabled():
+                codebuild_vpc.complete(build, "FAULT", "MiniStack restarted during the build")
+                continue
             build["buildStatus"] = "FAULT"
             build["currentPhase"] = "COMPLETED"
             build.setdefault("endTime", int(time.time()))
@@ -218,7 +226,7 @@ def _apply_build_overrides(project, data):
 # ---------------------------------------------------------------------------
 # Build execution (opt-in via MINISTACK_CODEBUILD_EXECUTE=1)
 #
-# The buildspec is handed to the official AWS CodeBuild local agent, which runs
+# Outside isolated VPCs, the buildspec is handed to the official AWS CodeBuild local agent, which runs
 # the phases in the project's image the way CodeBuild does, instead of this
 # emulator reimplementing an executor.
 #
@@ -761,21 +769,53 @@ def _delete_project(data):
 # Build handlers
 # ---------------------------------------------------------------------------
 
+_submission_lock = threading.Lock()
+_jobs = {}
+
+
 def _start_build(data):
+    with _submission_lock:
+        return _submit(data)
+
+
+def _submit(data):
     project_name = data.get("projectName", "")
     if not project_name or project_name not in _projects:
         return error_response_json("ResourceNotFoundException",
                                    f"Project not found: {project_name}", 400)
     project = _apply_build_overrides(_projects[project_name], data)
+    isolated = EXECUTE_BUILDS and vpc_network.enabled() and "vpcConfig" in project
+    if isolated:
+        limit = project.get("concurrentBuildLimit")
+        if limit and sum(b["projectName"] == project_name and b["buildStatus"] == "IN_PROGRESS"
+                         for b in _builds.values()) >= limit:
+            return error_response_json("AccountLimitExceededException", "Project concurrentBuildLimit reached", 400)
+        for key in ("debugSessionEnabled", "sourceVersion", "autoRetryLimitOverride"):
+            if key in data:
+                project[key.removesuffix("Override")] = data[key]
     bid = _build_id(project_name)
     build = _make_build_record(project, bid, data.get("sourceVersion"))
     # StartBuild answers with the build as AWS submits it: IN_PROGRESS in QUEUED.
     # An executed build keeps that state until its worker ends it; a metadata-only
     # build is already SUCCEEDED for every later read.
     started = _submitted_view(build)
-    _builds[bid] = started if EXECUTE_BUILDS else build
     logger.info("StartBuild: %s -> %s", project_name, bid)
 
+    if isolated:
+        job = codebuild_vpc.Job(project, started)
+        _jobs[bid] = job
+        _builds[bid] = started
+        response = json_response({"build": copy.deepcopy(started)})
+
+        def run():
+            try:
+                job.run()
+            finally:
+                _jobs.pop(bid, None)
+
+        threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True).start()
+        return response
+    _builds[bid] = started if EXECUTE_BUILDS else build
     if EXECUTE_BUILDS:
         # The stores are scoped by the request's account/region contextvars, so
         # the worker has to run inside a copy of this request's context.
@@ -824,6 +864,12 @@ def _stop_build(data):
     if not build:
         return error_response_json("ResourceNotFoundException",
                                    f"Build not found: {bid}", 400)
+    with _submission_lock:
+        job = _jobs.get(bid)
+    if job or (build.get("buildComplete") and "vpcConfig" in build):
+        if job:
+            job.stop()
+        return json_response({"build": copy.deepcopy(build)})
     if EXECUTE_BUILDS:
         _mark_stopped(bid)
 
@@ -866,7 +912,9 @@ def _batch_delete_builds(data):
     deleted = []
     not_deleted = []
     for bid in ids:
-        if bid in _builds:
+        if bid in _builds and bid in _jobs:
+            not_deleted.append({"id": bid, "statusCode": "BUILD_IN_PROGRESS"})
+        elif bid in _builds:
             del _builds[bid]
             deleted.append(bid)
         else:

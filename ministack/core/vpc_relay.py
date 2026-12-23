@@ -186,7 +186,9 @@ class Relay:
                     await self.writer.drain()
                 channel.shutdown(socket.SHUT_WR)
             except OSError:
-                channel.close()
+                # TLS may already have closed the server end. Let reply
+                # drain its buffered bytes before closing the socket.
+                pass
 
         async def reply():
             while True:
