@@ -406,6 +406,28 @@ def _fresh_tls(tmp_path, monkeypatch):
     monkeypatch.delenv("MINISTACK_SSL_KEY", raising=False)
 
 
+def test_generated_cert_and_bundles_are_readable_and_the_key_is_not(tmp_path, monkeypatch):
+    """Other users' containers mount the TLS dir and trust the cert, so only the key stays private."""
+    import stat
+
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    cert_path, key_path = tls.resolve_tls_material()
+    assert stat.S_IMODE(os.stat(cert_path).st_mode) == 0o644
+    assert stat.S_IMODE(os.stat(key_path).st_mode) == 0o600
+    bundle = tls.ca_bundle_path(cert_path)
+    assert bundle and stat.S_IMODE(os.stat(bundle).st_mode) == 0o644
+
+    original = open(cert_path, "rb").read()
+    os.chmod(cert_path, 0o600)  # A cert cached by an older build.
+    tls.resolve_tls_material()
+    assert stat.S_IMODE(os.stat(cert_path).st_mode) == 0o644
+    # Both the upgrade and subsequent container launches must retain the served certificate.
+    tls.resolve_tls_material()
+    assert open(cert_path, "rb").read() == original
+
+
 def test_generated_cert_is_a_server_certificate_not_a_ca(tmp_path, monkeypatch):
     """webpki (rustls) refuses a CA certificate presented as the server's, CaUsedAsEndEntity."""
     from ministack.core import tls
@@ -585,7 +607,8 @@ def test_symlinked_certificate_is_not_used(tmp_path, monkeypatch):
     assert elsewhere.exists()
 
 
-def test_certificate_not_0600_is_regenerated_with_its_key(tmp_path, monkeypatch):
+@pytest.mark.parametrize("unsafe_key", [False, True])
+def test_unsafe_tls_mode_regenerates_the_pair(tmp_path, monkeypatch, unsafe_key):
     import stat
 
     from ministack.core import tls
@@ -593,11 +616,14 @@ def test_certificate_not_0600_is_regenerated_with_its_key(tmp_path, monkeypatch)
     _fresh_tls(tmp_path, monkeypatch)
     cert_path, key_path = tls.resolve_tls_material()
     old_key = open(key_path, "rb").read()
-    os.chmod(cert_path, 0o644)
+    if unsafe_key:
+        os.chmod(key_path, 0o644)
+    else:
+        os.chmod(cert_path, 0o664)
     tls.resolve_tls_material()
     assert open(key_path, "rb").read() != old_key
-    for path in (cert_path, key_path):
-        assert stat.S_IMODE(os.lstat(path).st_mode) == 0o600, path
+    assert stat.S_IMODE(os.lstat(cert_path).st_mode) == 0o644
+    assert stat.S_IMODE(os.lstat(key_path).st_mode) == 0o600
 
 
 def test_key_owned_by_another_user_is_regenerated(tmp_path, monkeypatch):
@@ -632,9 +658,9 @@ def test_tls_directory_owned_by_another_user_is_refused(tmp_path, monkeypatch):
         tls.resolve_tls_material()
 
 
-def test_trust_files_for_containers_are_world_readable_and_the_gateway_pair_is_not(tmp_path, monkeypatch):
+def test_public_trust_files_are_world_readable_and_the_key_is_private(tmp_path, monkeypatch):
     """A container that runs as a non-root user must be able to read the trust files it is
-    handed; the gateway's own certificate and key stay private to MiniStack."""
+    handed; the gateway's private key stays private to MiniStack."""
     import stat
     import tempfile
 
@@ -650,8 +676,8 @@ def test_trust_files_for_containers_are_world_readable_and_the_gateway_pair_is_n
     for path in (public, tls.ca_bundle_path(cert_path), tls.java_truststore_path(cert_path)):
         if path:
             assert stat.S_IMODE(os.stat(path).st_mode) == 0o644, path
-    for path in (cert_path, key_path):
-        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600, path
+    assert stat.S_IMODE(os.stat(cert_path).st_mode) == 0o644
+    assert stat.S_IMODE(os.stat(key_path).st_mode) == 0o600
 
 
 
