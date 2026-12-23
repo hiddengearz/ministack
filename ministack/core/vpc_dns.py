@@ -61,7 +61,7 @@ def _records(vpc, name):
             entries = ep["DnsEntries"]
             names = [entries[0]["DnsName"], entries[1 + ep["NetworkInterfaceIds"].index(
                 eni["NetworkInterfaceId"])]["DnsName"]]
-            if ep.get("PrivateDnsEnabled"):
+            if ep.get("PrivateDnsEnabled") and ec2._dns_hostnames(ec2._vpcs[vpc]):
                 names.extend(vpc_endpoints.private_names(vpc_endpoints.service_of(ep), region))
         else:
             names = vpc_endpoints.private_names("s3", region)

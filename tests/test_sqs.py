@@ -1998,6 +1998,13 @@ class TestEvaluateResourcePolicyService:
             _svc_policy(), _ctx(source_arn="arn:aws:s3:::bkt"),
             service="sns.amazonaws.com").decision == "ImplicitDeny"
 
+    def test_principal_service_name_is_the_calling_service(self):
+        for name, decision in (("s3.amazonaws.com", "Allow"), ("sns.amazonaws.com", "ImplicitDeny")):
+            policy = _svc_policy()
+            policy["Statement"][0]["Condition"] = {"StringEquals": {"aws:PrincipalServiceName": name}}
+            ctx = _ctx(source_arn="arn:aws:s3:::bkt")
+            assert evaluate_resource_policy(policy, ctx, service="s3.amazonaws.com").decision == decision
+
     def test_service_principal_ignored_without_service_arg(self):
         # Legacy callers (Lambda layer policies, S3 bucket policies) keep the
         # old behaviour: Service entries never match.
