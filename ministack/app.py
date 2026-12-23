@@ -228,9 +228,12 @@ _NON_S3_VHOST_NAMES = frozenset(
     }
 )
 
+# AWS endpoints never answer with Hypercorn's Server header; a service that sends one sets its own.
+# Set on the class so every start path (ministack, ministack -d, python -m hypercorn) gets it.
+from hypercorn.config import Config as _HypercornConfig
+
 from ministack.core import container_reaper
 from ministack.core.concurrency import run_reentrant, spawn_background
-from ministack.core.hypercorn_compat import install as _install_hypercorn_compat
 from ministack.core.iam_evaluator import (
     AmbiguousAccessKeyError,
     find_iam_access_key_account,
@@ -254,23 +257,44 @@ from ministack.core.responses import (
 from ministack.core.router import detect_service, extract_access_key_id, extract_region
 from ministack.core.sigv4 import decode_header_value
 
-# Must run before hypercorn emits its first Expect: 100-continue reply.
-# See ministack/core/hypercorn_compat.py for the rationale (issue #389).
-_install_hypercorn_compat()
-
-# AWS endpoints never answer with Hypercorn's Server header; a service that sends one sets its own.
-# Set on the class so every start path (ministack, ministack -d, python -m hypercorn) gets it.
-from hypercorn.config import Config as _HypercornConfig
-
 _HypercornConfig.include_server_header = False
 # Hypercorn appends its own Date even when the response has one; the app adds one when it is missing.
 _HypercornConfig.include_date_header = False
+
+from http import HTTPStatus
 
 import h11 as _h11
 from hypercorn.protocol.events import EndBody as _EndBody
 from hypercorn.protocol.events import Response as _StreamResponse
 from hypercorn.protocol.h11 import H11Protocol as _H11Protocol
 from hypercorn.protocol.ws_stream import WSStream as _WSStream
+
+
+def _with_default_reason(original_post_init):
+    def _patched_post_init(self) -> None:
+        original_post_init(self)
+        if not self.reason:
+            try:
+                default = HTTPStatus(self.status_code).phrase.encode()
+            except ValueError:
+                return
+            # Frozen dataclass — bypass normal attribute protection.
+            object.__setattr__(self, "reason", default)
+
+    _patched_post_init._ministack_patched = True  # type: ignore[attr-defined]
+    return _patched_post_init
+
+
+def _install_hypercorn_compat() -> None:
+    """h11 sends an empty reason phrase (``HTTP/1.1 100 \\r\\n``), which boto3 < 1.40 rejects; AWS sends
+    the standard one, which a CloudFront Function also reads as ``statusDescription`` (issue #389). Idempotent."""
+    for event in (_h11.InformationalResponse, _h11.Response):
+        if not getattr(event.__post_init__, "_ministack_patched", False):
+            event.__post_init__ = _with_default_reason(event.__post_init__)
+
+
+# Must run before hypercorn emits its first Expect: 100-continue reply.
+_install_hypercorn_compat()
 
 
 async def _send_error_response(self, status_code: int) -> None:
@@ -976,6 +1000,8 @@ def _handle_health_request(path: str, request_id: str):
                 "edition": os.environ.get("MINISTACK_EDITION", "light"),
                 "version": _version(),
                 "iot_mtls": _iot_mtls_state,
+                "alb_mtls_ports": (sys.modules["ministack.services.alb"].mtls_ports()
+                                   if "ministack.services.alb" in sys.modules else []),
                 "ready_scripts": dict(_ready_scripts_state),
             }
         ).encode(),
@@ -1428,6 +1454,10 @@ async def _handle_pre_body_request(method: str, path: str, headers: dict, query_
     if response is not None:
         return response
 
+    response = _handle_elb_trust_store_bundle_request(method, path)
+    if response is not None:
+        return response
+
     return await _handle_admin_reset(path, method, query_params)
 
 
@@ -1475,6 +1505,29 @@ def _handle_elb_public_key_request(method: str, path: str, host: str):
             b'<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>',
         )
     return (200, {"Content-Type": "application/x-pem-file"}, public_key_pem.encode())
+
+
+_ELB_TRUST_STORE_BUNDLE_RE = re.compile(r"^/_ministack/elb/trust-stores/([A-Za-z0-9-]+)/([0-9a-f]+)/cacertificatesbundle$")
+
+
+def _handle_elb_trust_store_bundle_request(method: str, path: str):
+    """`GET /_ministack/elb/trust-stores/<name>/<id>/cacertificatesbundle`, the Location that
+    GetTrustStoreCaCertificatesBundle returns, serves the trust store's CA bundle."""
+    match = _ELB_TRUST_STORE_BUNDLE_RE.match(path) if method == "GET" else None
+    if not match:
+        return None
+    from ministack.services import alb
+
+    bundle = alb.trust_store_bundle(*match.groups())
+    if bundle is None:
+        return (
+            403,
+            {"Content-Type": "application/xml"},
+            b'<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>',
+        )
+    name = match.group(1)
+    return (200, {"Content-Type": "application/x-pem-file",
+                  "Content-Disposition": f'attachment; filename="{name}-cacertificatesbundle.pem"'}, bundle.encode())
 
 
 def _handle_rds_ca_request(method: str, path: str):
@@ -3998,6 +4051,13 @@ async def _handle_lifespan(scope, receive, send):
                 # shutdown joins the task before stopping the listener.
                 _iot_mtls_state = "starting"
                 _iot_mtls_task = asyncio.create_task(_start_iot_mtls())
+            # Open the TLS sockets of ELBv2 verify listeners restored from persistence.
+            _alb_mod = _loaded_modules.get("alb")
+            if _alb_mod is not None:
+                try:
+                    await _alb_mod.mtls_sync()
+                except Exception as e:
+                    logger.warning("ELBv2 mutual TLS startup failed: %s", e)
             # Start DSQL wire proxies for clusters restored from persistence.
             # Guarded on the module already being loaded (i.e. it had state
             # or was used this boot) so we never import dsql just for this.
@@ -4052,6 +4112,12 @@ async def _handle_lifespan(scope, receive, send):
                     await _iot_mod.mtls_stop()
                 except Exception as e:
                     logger.debug("IoT mTLS shutdown error: %s", e)
+            _alb_mod = sys.modules.get("ministack.services.alb")
+            if _alb_mod is not None:
+                try:
+                    await _alb_mod.mtls_stop()
+                except Exception as e:
+                    logger.debug("ELBv2 mutual TLS shutdown error: %s", e)
             _stop_docker_containers()
             await send({"type": "lifespan.shutdown.complete"})
             return
