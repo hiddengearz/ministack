@@ -1,0 +1,1184 @@
+[
+ {
+  "label": "create (A lock only; B lock + GOVERNANCE 1 day; Plain)",
+  "op": "CreateStack",
+  "request": {
+   "StackName": "ms-parity-rec-lock",
+   "TemplateBody": "{\"Resources\": {\"BucketA\": {\"Type\": \"AWS::S3::Bucket\", \"Properties\": {\"ObjectLockEnabled\": true}}, \"BucketB\": {\"Type\": \"AWS::S3::Bucket\", \"Properties\": {\"ObjectLockEnabled\": true, \"ObjectLockConfiguration\": {\"ObjectLockEnabled\": \"Enabled\", \"Rule\": {\"DefaultRetention\": {\"Mode\": \"GOVERNANCE\", \"Days\": 1}}}}}, \"BucketPlain\": {\"Type\": \"AWS::S3::Bucket\", \"Properties\": {}}}, \"Outputs\": {\"BucketA\": {\"Value\": {\"Ref\": \"BucketA\"}}, \"BucketB\": {\"Value\": {\"Ref\": \"BucketB\"}}, \"BucketPlain\": {\"Value\": {\"Ref\": \"BucketPlain\"}}}}",
+   "Tags": [
+    {
+     "Key": "purpose",
+     "Value": "ministack-parity-recording"
+    }
+   ]
+  },
+  "response": {
+   "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+   "OperationId": "<uuid>"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:03:31 GMT",
+    "content-type": "text/xml",
+    "content-length": "456",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.29
+ },
+ {
+  "label": "create (A lock only; B lock + GOVERNANCE 1 day; Plain) -> DescribeStacks",
+  "op": "DescribeStacks",
+  "request": {
+   "StackName": "ms-parity-rec-lock"
+  },
+  "response": {
+   "Stacks": [
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+     "StackName": "ms-parity-rec-lock",
+     "CreationTime": "2026-12-14T20:03:31.508000+00:00",
+     "RollbackConfiguration": {},
+     "StackStatus": "CREATE_COMPLETE",
+     "DisableRollback": false,
+     "NotificationARNs": [],
+     "Outputs": [
+      {
+       "OutputKey": "BucketA",
+       "OutputValue": "ms-parity-rec-lock-bucketa-jlbfsrflwpvz"
+      },
+      {
+       "OutputKey": "BucketPlain",
+       "OutputValue": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg"
+      },
+      {
+       "OutputKey": "BucketB",
+       "OutputValue": "ms-parity-rec-lock-bucketb-qx7d3cdaw2kl"
+      }
+     ],
+     "Tags": [
+      {
+       "Key": "purpose",
+       "Value": "ministack-parity-recording"
+      }
+     ],
+     "EnableTerminationProtection": false,
+     "DriftInformation": {
+      "StackDriftStatus": "NOT_CHECKED"
+     },
+     "LastOperations": [
+      {
+       "OperationType": "CREATE_STACK",
+       "OperationId": "<uuid>"
+      }
+     ]
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:03:52 GMT",
+    "content-type": "text/xml",
+    "content-length": "1965",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.05
+ },
+ {
+  "label": "create (A lock only; B lock + GOVERNANCE 1 day; Plain) -> DescribeStackResources",
+  "op": "DescribeStackResources",
+  "request": {
+   "StackName": "ms-parity-rec-lock"
+  },
+  "response": {
+   "StackResources": [
+    {
+     "StackName": "ms-parity-rec-lock",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+     "LogicalResourceId": "BucketA",
+     "PhysicalResourceId": "ms-parity-rec-lock-bucketa-jlbfsrflwpvz",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:03:48.424000+00:00",
+     "ResourceStatus": "CREATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    },
+    {
+     "StackName": "ms-parity-rec-lock",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+     "LogicalResourceId": "BucketB",
+     "PhysicalResourceId": "ms-parity-rec-lock-bucketb-qx7d3cdaw2kl",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:03:48.547000+00:00",
+     "ResourceStatus": "CREATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    },
+    {
+     "StackName": "ms-parity-rec-lock",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+     "LogicalResourceId": "BucketPlain",
+     "PhysicalResourceId": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:03:48.741000+00:00",
+     "ResourceStatus": "CREATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:03:52 GMT",
+    "content-type": "text/xml",
+    "content-length": "2320",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.06
+ },
+ {
+  "label": "after create (A lock only; B lock + GOVERNANCE 1 day; Plain): GetObjectLockConfiguration BucketA",
+  "op": "GetObjectLockConfiguration",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketa-jlbfsrflwpvz"
+  },
+  "response": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:03:53 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.12
+ },
+ {
+  "label": "after create (A lock only; B lock + GOVERNANCE 1 day; Plain): GetBucketVersioning BucketA",
+  "op": "GetBucketVersioning",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketa-jlbfsrflwpvz"
+  },
+  "response": {
+   "Status": "Enabled",
+   "MFADelete": "Disabled"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:03:53 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.03
+ },
+ {
+  "label": "after create (A lock only; B lock + GOVERNANCE 1 day; Plain): GetObjectLockConfiguration BucketB",
+  "op": "GetObjectLockConfiguration",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketb-qx7d3cdaw2kl"
+  },
+  "response": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled",
+    "Rule": {
+     "DefaultRetention": {
+      "Mode": "GOVERNANCE",
+      "Days": 1
+     }
+    }
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:03:53 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.11
+ },
+ {
+  "label": "after create (A lock only; B lock + GOVERNANCE 1 day; Plain): GetBucketVersioning BucketB",
+  "op": "GetBucketVersioning",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketb-qx7d3cdaw2kl"
+  },
+  "response": {
+   "Status": "Enabled",
+   "MFADelete": "Disabled"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:03:53 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.03
+ },
+ {
+  "label": "after create (A lock only; B lock + GOVERNANCE 1 day; Plain): GetObjectLockConfiguration BucketPlain",
+  "op": "GetObjectLockConfiguration",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg"
+  },
+  "response": {
+   "error": {
+    "Error": {
+     "Code": "ObjectLockConfigurationNotFoundError",
+     "Message": "Object Lock configuration does not exist for this bucket",
+     "BucketName": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg"
+    }
+   }
+  },
+  "http": {
+   "status": 404,
+   "headers": {
+    "server": "AmazonS3",
+    "x-amz-request-id": "<redacted>",
+    "x-amz-id-2": "<redacted>",
+    "content-type": "application/xml",
+    "transfer-encoding": "chunked",
+    "date": "Mon, 14 Dec 2026 20:03:51 GMT"
+   }
+  },
+  "seconds": 0.11
+ },
+ {
+  "label": "after create (A lock only; B lock + GOVERNANCE 1 day; Plain): GetBucketVersioning BucketPlain",
+  "op": "GetBucketVersioning",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg"
+  },
+  "response": {},
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:03:53 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.03
+ },
+ {
+  "label": "update: B drops Rule, keeps ObjectLockEnabled",
+  "op": "UpdateStack",
+  "request": {
+   "StackName": "ms-parity-rec-lock",
+   "TemplateBody": "{\"Resources\": {\"BucketA\": {\"Type\": \"AWS::S3::Bucket\", \"Properties\": {\"ObjectLockEnabled\": true}}, \"BucketB\": {\"Type\": \"AWS::S3::Bucket\", \"Properties\": {\"ObjectLockEnabled\": true, \"ObjectLockConfiguration\": {\"ObjectLockEnabled\": \"Enabled\"}}}, \"BucketPlain\": {\"Type\": \"AWS::S3::Bucket\", \"Properties\": {}}}, \"Outputs\": {\"BucketA\": {\"Value\": {\"Ref\": \"BucketA\"}}, \"BucketB\": {\"Value\": {\"Ref\": \"BucketB\"}}, \"BucketPlain\": {\"Value\": {\"Ref\": \"BucketPlain\"}}}}"
+  },
+  "response": {
+   "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+   "OperationId": "<uuid>"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:03:52 GMT",
+    "content-type": "text/xml",
+    "content-length": "456",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.23
+ },
+ {
+  "label": "update: B drops Rule, keeps ObjectLockEnabled -> DescribeStacks",
+  "op": "DescribeStacks",
+  "request": {
+   "StackName": "ms-parity-rec-lock"
+  },
+  "response": {
+   "Stacks": [
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+     "StackName": "ms-parity-rec-lock",
+     "CreationTime": "2026-12-14T20:03:31.508000+00:00",
+     "LastUpdatedTime": "2026-12-14T20:03:52.739000+00:00",
+     "RollbackConfiguration": {},
+     "StackStatus": "UPDATE_COMPLETE",
+     "DisableRollback": false,
+     "NotificationARNs": [],
+     "Outputs": [
+      {
+       "OutputKey": "BucketA",
+       "OutputValue": "ms-parity-rec-lock-bucketa-jlbfsrflwpvz"
+      },
+      {
+       "OutputKey": "BucketPlain",
+       "OutputValue": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg"
+      },
+      {
+       "OutputKey": "BucketB",
+       "OutputValue": "ms-parity-rec-lock-bucketb-qx7d3cdaw2kl"
+      }
+     ],
+     "Tags": [
+      {
+       "Key": "purpose",
+       "Value": "ministack-parity-recording"
+      }
+     ],
+     "EnableTerminationProtection": false,
+     "DriftInformation": {
+      "StackDriftStatus": "NOT_CHECKED"
+     },
+     "LastOperations": [
+      {
+       "OperationType": "UPDATE_STACK",
+       "OperationId": "<uuid>"
+      }
+     ]
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:04:23 GMT",
+    "content-type": "text/xml",
+    "content-length": "2033",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.06
+ },
+ {
+  "label": "update: B drops Rule, keeps ObjectLockEnabled -> DescribeStackResources",
+  "op": "DescribeStackResources",
+  "request": {
+   "StackName": "ms-parity-rec-lock"
+  },
+  "response": {
+   "StackResources": [
+    {
+     "StackName": "ms-parity-rec-lock",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+     "LogicalResourceId": "BucketA",
+     "PhysicalResourceId": "ms-parity-rec-lock-bucketa-jlbfsrflwpvz",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:03:48.424000+00:00",
+     "ResourceStatus": "CREATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    },
+    {
+     "StackName": "ms-parity-rec-lock",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+     "LogicalResourceId": "BucketB",
+     "PhysicalResourceId": "ms-parity-rec-lock-bucketb-qx7d3cdaw2kl",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:04:19.672000+00:00",
+     "ResourceStatus": "UPDATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    },
+    {
+     "StackName": "ms-parity-rec-lock",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+     "LogicalResourceId": "BucketPlain",
+     "PhysicalResourceId": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:03:48.741000+00:00",
+     "ResourceStatus": "CREATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:04:23 GMT",
+    "content-type": "text/xml",
+    "content-length": "2320",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.08
+ },
+ {
+  "label": "after update: B drops Rule, keeps ObjectLockEnabled: GetObjectLockConfiguration BucketA",
+  "op": "GetObjectLockConfiguration",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketa-jlbfsrflwpvz"
+  },
+  "response": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:04:24 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.11
+ },
+ {
+  "label": "after update: B drops Rule, keeps ObjectLockEnabled: GetBucketVersioning BucketA",
+  "op": "GetBucketVersioning",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketa-jlbfsrflwpvz"
+  },
+  "response": {
+   "Status": "Enabled",
+   "MFADelete": "Disabled"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:04:24 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.04
+ },
+ {
+  "label": "after update: B drops Rule, keeps ObjectLockEnabled: GetObjectLockConfiguration BucketB",
+  "op": "GetObjectLockConfiguration",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketb-qx7d3cdaw2kl"
+  },
+  "response": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:04:24 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.11
+ },
+ {
+  "label": "after update: B drops Rule, keeps ObjectLockEnabled: GetBucketVersioning BucketB",
+  "op": "GetBucketVersioning",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketb-qx7d3cdaw2kl"
+  },
+  "response": {
+   "Status": "Enabled",
+   "MFADelete": "Disabled"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:04:24 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.04
+ },
+ {
+  "label": "after update: B drops Rule, keeps ObjectLockEnabled: GetObjectLockConfiguration BucketPlain",
+  "op": "GetObjectLockConfiguration",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg"
+  },
+  "response": {
+   "error": {
+    "Error": {
+     "Code": "ObjectLockConfigurationNotFoundError",
+     "Message": "Object Lock configuration does not exist for this bucket",
+     "BucketName": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg"
+    }
+   }
+  },
+  "http": {
+   "status": 404,
+   "headers": {
+    "server": "AmazonS3",
+    "x-amz-request-id": "<redacted>",
+    "x-amz-id-2": "<redacted>",
+    "content-type": "application/xml",
+    "transfer-encoding": "chunked",
+    "date": "Mon, 14 Dec 2026 20:04:23 GMT"
+   }
+  },
+  "seconds": 0.1
+ },
+ {
+  "label": "after update: B drops Rule, keeps ObjectLockEnabled: GetBucketVersioning BucketPlain",
+  "op": "GetBucketVersioning",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg"
+  },
+  "response": {},
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:04:24 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.03
+ },
+ {
+  "label": "update: A drops ObjectLockEnabled",
+  "op": "UpdateStack",
+  "request": {
+   "StackName": "ms-parity-rec-lock",
+   "TemplateBody": "{\"Resources\": {\"BucketA\": {\"Type\": \"AWS::S3::Bucket\", \"Properties\": {}}, \"BucketB\": {\"Type\": \"AWS::S3::Bucket\", \"Properties\": {\"ObjectLockEnabled\": true, \"ObjectLockConfiguration\": {\"ObjectLockEnabled\": \"Enabled\"}}}, \"BucketPlain\": {\"Type\": \"AWS::S3::Bucket\", \"Properties\": {}}}, \"Outputs\": {\"BucketA\": {\"Value\": {\"Ref\": \"BucketA\"}}, \"BucketB\": {\"Value\": {\"Ref\": \"BucketB\"}}, \"BucketPlain\": {\"Value\": {\"Ref\": \"BucketPlain\"}}}}"
+  },
+  "response": {
+   "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+   "OperationId": "<uuid>"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:04:24 GMT",
+    "content-type": "text/xml",
+    "content-length": "456",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.23
+ },
+ {
+  "label": "update: A drops ObjectLockEnabled -> DescribeStacks",
+  "op": "DescribeStacks",
+  "request": {
+   "StackName": "ms-parity-rec-lock"
+  },
+  "response": {
+   "Stacks": [
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+     "StackName": "ms-parity-rec-lock",
+     "CreationTime": "2026-12-14T20:03:31.508000+00:00",
+     "LastUpdatedTime": "2026-12-14T20:04:23.997000+00:00",
+     "RollbackConfiguration": {},
+     "StackStatus": "UPDATE_COMPLETE",
+     "DisableRollback": false,
+     "NotificationARNs": [],
+     "Outputs": [
+      {
+       "OutputKey": "BucketA",
+       "OutputValue": "ms-parity-rec-lock-bucketa-jlbfsrflwpvz"
+      },
+      {
+       "OutputKey": "BucketPlain",
+       "OutputValue": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg"
+      },
+      {
+       "OutputKey": "BucketB",
+       "OutputValue": "ms-parity-rec-lock-bucketb-qx7d3cdaw2kl"
+      }
+     ],
+     "Tags": [
+      {
+       "Key": "purpose",
+       "Value": "ministack-parity-recording"
+      }
+     ],
+     "EnableTerminationProtection": false,
+     "DriftInformation": {
+      "StackDriftStatus": "NOT_CHECKED"
+     },
+     "LastOperations": [
+      {
+       "OperationType": "UPDATE_STACK",
+       "OperationId": "<uuid>"
+      }
+     ]
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:04:54 GMT",
+    "content-type": "text/xml",
+    "content-length": "2033",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.06
+ },
+ {
+  "label": "update: A drops ObjectLockEnabled -> DescribeStackResources",
+  "op": "DescribeStackResources",
+  "request": {
+   "StackName": "ms-parity-rec-lock"
+  },
+  "response": {
+   "StackResources": [
+    {
+     "StackName": "ms-parity-rec-lock",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+     "LogicalResourceId": "BucketA",
+     "PhysicalResourceId": "ms-parity-rec-lock-bucketa-jlbfsrflwpvz",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:04:50.267000+00:00",
+     "ResourceStatus": "UPDATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    },
+    {
+     "StackName": "ms-parity-rec-lock",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+     "LogicalResourceId": "BucketB",
+     "PhysicalResourceId": "ms-parity-rec-lock-bucketb-qx7d3cdaw2kl",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:04:19.672000+00:00",
+     "ResourceStatus": "UPDATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    },
+    {
+     "StackName": "ms-parity-rec-lock",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+     "LogicalResourceId": "BucketPlain",
+     "PhysicalResourceId": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:03:48.741000+00:00",
+     "ResourceStatus": "CREATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:04:54 GMT",
+    "content-type": "text/xml",
+    "content-length": "2320",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.07
+ },
+ {
+  "label": "after update: A drops ObjectLockEnabled: GetObjectLockConfiguration BucketA",
+  "op": "GetObjectLockConfiguration",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketa-jlbfsrflwpvz"
+  },
+  "response": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:04:55 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.11
+ },
+ {
+  "label": "after update: A drops ObjectLockEnabled: GetBucketVersioning BucketA",
+  "op": "GetBucketVersioning",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketa-jlbfsrflwpvz"
+  },
+  "response": {
+   "Status": "Enabled",
+   "MFADelete": "Disabled"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:04:55 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.03
+ },
+ {
+  "label": "after update: A drops ObjectLockEnabled: GetObjectLockConfiguration BucketB",
+  "op": "GetObjectLockConfiguration",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketb-qx7d3cdaw2kl"
+  },
+  "response": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:04:55 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.1
+ },
+ {
+  "label": "after update: A drops ObjectLockEnabled: GetBucketVersioning BucketB",
+  "op": "GetBucketVersioning",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketb-qx7d3cdaw2kl"
+  },
+  "response": {
+   "Status": "Enabled",
+   "MFADelete": "Disabled"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:04:55 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.03
+ },
+ {
+  "label": "after update: A drops ObjectLockEnabled: GetObjectLockConfiguration BucketPlain",
+  "op": "GetObjectLockConfiguration",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg"
+  },
+  "response": {
+   "error": {
+    "Error": {
+     "Code": "ObjectLockConfigurationNotFoundError",
+     "Message": "Object Lock configuration does not exist for this bucket",
+     "BucketName": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg"
+    }
+   }
+  },
+  "http": {
+   "status": 404,
+   "headers": {
+    "server": "AmazonS3",
+    "x-amz-request-id": "<redacted>",
+    "x-amz-id-2": "<redacted>",
+    "content-type": "application/xml",
+    "transfer-encoding": "chunked",
+    "date": "Mon, 14 Dec 2026 20:04:54 GMT"
+   }
+  },
+  "seconds": 0.09
+ },
+ {
+  "label": "after update: A drops ObjectLockEnabled: GetBucketVersioning BucketPlain",
+  "op": "GetBucketVersioning",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg"
+  },
+  "response": {},
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:04:56 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.03
+ },
+ {
+  "label": "update: B back to GOVERNANCE 2 days",
+  "op": "UpdateStack",
+  "request": {
+   "StackName": "ms-parity-rec-lock",
+   "TemplateBody": "{\"Resources\": {\"BucketA\": {\"Type\": \"AWS::S3::Bucket\", \"Properties\": {\"ObjectLockEnabled\": true}}, \"BucketB\": {\"Type\": \"AWS::S3::Bucket\", \"Properties\": {\"ObjectLockEnabled\": true, \"ObjectLockConfiguration\": {\"ObjectLockEnabled\": \"Enabled\", \"Rule\": {\"DefaultRetention\": {\"Mode\": \"GOVERNANCE\", \"Days\": 2}}}}}, \"BucketPlain\": {\"Type\": \"AWS::S3::Bucket\", \"Properties\": {}}}, \"Outputs\": {\"BucketA\": {\"Value\": {\"Ref\": \"BucketA\"}}, \"BucketB\": {\"Value\": {\"Ref\": \"BucketB\"}}, \"BucketPlain\": {\"Value\": {\"Ref\": \"BucketPlain\"}}}}"
+  },
+  "response": {
+   "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+   "OperationId": "<uuid>"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:04:55 GMT",
+    "content-type": "text/xml",
+    "content-length": "456",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.23
+ },
+ {
+  "label": "update: B back to GOVERNANCE 2 days -> DescribeStacks",
+  "op": "DescribeStacks",
+  "request": {
+   "StackName": "ms-parity-rec-lock"
+  },
+  "response": {
+   "Stacks": [
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+     "StackName": "ms-parity-rec-lock",
+     "CreationTime": "2026-12-14T20:03:31.508000+00:00",
+     "LastUpdatedTime": "2026-12-14T20:04:55.240000+00:00",
+     "RollbackConfiguration": {},
+     "StackStatus": "UPDATE_COMPLETE",
+     "DisableRollback": false,
+     "NotificationARNs": [],
+     "Outputs": [
+      {
+       "OutputKey": "BucketA",
+       "OutputValue": "ms-parity-rec-lock-bucketa-jlbfsrflwpvz"
+      },
+      {
+       "OutputKey": "BucketPlain",
+       "OutputValue": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg"
+      },
+      {
+       "OutputKey": "BucketB",
+       "OutputValue": "ms-parity-rec-lock-bucketb-qx7d3cdaw2kl"
+      }
+     ],
+     "Tags": [
+      {
+       "Key": "purpose",
+       "Value": "ministack-parity-recording"
+      }
+     ],
+     "EnableTerminationProtection": false,
+     "DriftInformation": {
+      "StackDriftStatus": "NOT_CHECKED"
+     },
+     "LastOperations": [
+      {
+       "OperationType": "UPDATE_STACK",
+       "OperationId": "<uuid>"
+      }
+     ]
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:05:25 GMT",
+    "content-type": "text/xml",
+    "content-length": "2033",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.06
+ },
+ {
+  "label": "update: B back to GOVERNANCE 2 days -> DescribeStackResources",
+  "op": "DescribeStackResources",
+  "request": {
+   "StackName": "ms-parity-rec-lock"
+  },
+  "response": {
+   "StackResources": [
+    {
+     "StackName": "ms-parity-rec-lock",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+     "LogicalResourceId": "BucketA",
+     "PhysicalResourceId": "ms-parity-rec-lock-bucketa-jlbfsrflwpvz",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:05:21.375000+00:00",
+     "ResourceStatus": "UPDATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    },
+    {
+     "StackName": "ms-parity-rec-lock",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+     "LogicalResourceId": "BucketB",
+     "PhysicalResourceId": "ms-parity-rec-lock-bucketb-qx7d3cdaw2kl",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:05:22.109000+00:00",
+     "ResourceStatus": "UPDATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    },
+    {
+     "StackName": "ms-parity-rec-lock",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-lock/<uuid>",
+     "LogicalResourceId": "BucketPlain",
+     "PhysicalResourceId": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg",
+     "ResourceType": "AWS::S3::Bucket",
+     "Timestamp": "2026-12-14T20:03:48.741000+00:00",
+     "ResourceStatus": "CREATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:05:25 GMT",
+    "content-type": "text/xml",
+    "content-length": "2320",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.07
+ },
+ {
+  "label": "after update: B back to GOVERNANCE 2 days: GetObjectLockConfiguration BucketA",
+  "op": "GetObjectLockConfiguration",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketa-jlbfsrflwpvz"
+  },
+  "response": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:05:27 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.13
+ },
+ {
+  "label": "after update: B back to GOVERNANCE 2 days: GetBucketVersioning BucketA",
+  "op": "GetBucketVersioning",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketa-jlbfsrflwpvz"
+  },
+  "response": {
+   "Status": "Enabled",
+   "MFADelete": "Disabled"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:05:27 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.03
+ },
+ {
+  "label": "after update: B back to GOVERNANCE 2 days: GetObjectLockConfiguration BucketB",
+  "op": "GetObjectLockConfiguration",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketb-qx7d3cdaw2kl"
+  },
+  "response": {
+   "ObjectLockConfiguration": {
+    "ObjectLockEnabled": "Enabled",
+    "Rule": {
+     "DefaultRetention": {
+      "Mode": "GOVERNANCE",
+      "Days": 2
+     }
+    }
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:05:27 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.11
+ },
+ {
+  "label": "after update: B back to GOVERNANCE 2 days: GetBucketVersioning BucketB",
+  "op": "GetBucketVersioning",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketb-qx7d3cdaw2kl"
+  },
+  "response": {
+   "Status": "Enabled",
+   "MFADelete": "Disabled"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:05:27 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.03
+ },
+ {
+  "label": "after update: B back to GOVERNANCE 2 days: GetObjectLockConfiguration BucketPlain",
+  "op": "GetObjectLockConfiguration",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg"
+  },
+  "response": {
+   "error": {
+    "Error": {
+     "Code": "ObjectLockConfigurationNotFoundError",
+     "Message": "Object Lock configuration does not exist for this bucket",
+     "BucketName": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg"
+    }
+   }
+  },
+  "http": {
+   "status": 404,
+   "headers": {
+    "server": "AmazonS3",
+    "x-amz-request-id": "<redacted>",
+    "x-amz-id-2": "<redacted>",
+    "content-type": "application/xml",
+    "transfer-encoding": "chunked",
+    "date": "Mon, 14 Dec 2026 20:05:26 GMT"
+   }
+  },
+  "seconds": 0.11
+ },
+ {
+  "label": "after update: B back to GOVERNANCE 2 days: GetBucketVersioning BucketPlain",
+  "op": "GetBucketVersioning",
+  "request": {
+   "Bucket": "ms-parity-rec-lock-bucketplain-uyjrhlfsw0mg"
+  },
+  "response": {},
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amz-id-2": "<redacted>",
+    "x-amz-request-id": "<redacted>",
+    "server": "AmazonS3",
+    "date": "Mon, 14 Dec 2026 20:05:27 GMT",
+    "transfer-encoding": "chunked"
+   }
+  },
+  "seconds": 0.03
+ },
+ {
+  "label": "delete stack",
+  "op": "DeleteStack",
+  "request": {
+   "StackName": "ms-parity-rec-lock"
+  },
+  "response": {},
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:05:26 GMT",
+    "content-type": "text/xml",
+    "content-length": "212",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.19
+ }
+]

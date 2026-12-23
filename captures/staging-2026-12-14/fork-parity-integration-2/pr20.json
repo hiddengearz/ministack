@@ -1,0 +1,272 @@
+[
+ {
+  "label": "select 1",
+  "response": {
+   "records": [
+    [
+     {
+      "longValue": 1
+     }
+    ]
+   ],
+   "numberOfRecordsUpdated": 0,
+   "generatedFields": []
+  },
+  "seconds": 0.05
+ },
+ {
+  "label": "select 1 with metadata",
+  "response": {
+   "records": [
+    [
+     {
+      "longValue": 1
+     }
+    ]
+   ],
+   "columnMetadata": [
+    {
+     "name": "one",
+     "type": 23,
+     "typeName": "VARCHAR",
+     "label": "one",
+     "schemaName": "",
+     "tableName": "",
+     "isAutoIncrement": false,
+     "isSigned": true,
+     "isCurrency": false,
+     "isCaseSensitive": true,
+     "nullable": 1,
+     "precision": 0,
+     "scale": 0,
+     "arrayBaseColumnType": 0
+    }
+   ],
+   "numberOfRecordsUpdated": 0,
+   "generatedFields": []
+  },
+  "seconds": 0.01
+ },
+ {
+  "label": "select typed row",
+  "response": {
+   "records": [
+    [
+     {
+      "longValue": 1
+     },
+     {
+      "stringValue": "a"
+     },
+     {
+      "booleanValue": true
+     },
+     {
+      "doubleValue": 1.5
+     },
+     {
+      "isNull": true
+     }
+    ]
+   ],
+   "columnMetadata": [
+    {
+     "name": "i",
+     "type": 23,
+     "typeName": "VARCHAR",
+     "label": "i",
+     "schemaName": "",
+     "tableName": "",
+     "isAutoIncrement": false,
+     "isSigned": true,
+     "isCurrency": false,
+     "isCaseSensitive": true,
+     "nullable": 1,
+     "precision": 0,
+     "scale": 0,
+     "arrayBaseColumnType": 0
+    },
+    {
+     "name": "t",
+     "type": 25,
+     "typeName": "VARCHAR",
+     "label": "t",
+     "schemaName": "",
+     "tableName": "",
+     "isAutoIncrement": false,
+     "isSigned": true,
+     "isCurrency": false,
+     "isCaseSensitive": true,
+     "nullable": 1,
+     "precision": 0,
+     "scale": 0,
+     "arrayBaseColumnType": 0
+    },
+    {
+     "name": "b",
+     "type": 16,
+     "typeName": "VARCHAR",
+     "label": "b",
+     "schemaName": "",
+     "tableName": "",
+     "isAutoIncrement": false,
+     "isSigned": true,
+     "isCurrency": false,
+     "isCaseSensitive": true,
+     "nullable": 1,
+     "precision": 0,
+     "scale": 0,
+     "arrayBaseColumnType": 0
+    },
+    {
+     "name": "f",
+     "type": 701,
+     "typeName": "VARCHAR",
+     "label": "f",
+     "schemaName": "",
+     "tableName": "",
+     "isAutoIncrement": false,
+     "isSigned": true,
+     "isCurrency": false,
+     "isCaseSensitive": true,
+     "nullable": 1,
+     "precision": 0,
+     "scale": 0,
+     "arrayBaseColumnType": 0
+    },
+    {
+     "name": "n",
+     "type": 25,
+     "typeName": "VARCHAR",
+     "label": "n",
+     "schemaName": "",
+     "tableName": "",
+     "isAutoIncrement": false,
+     "isSigned": true,
+     "isCurrency": false,
+     "isCaseSensitive": true,
+     "nullable": 1,
+     "precision": 0,
+     "scale": 0,
+     "arrayBaseColumnType": 0
+    }
+   ],
+   "numberOfRecordsUpdated": 0,
+   "generatedFields": []
+  },
+  "seconds": 0.01
+ },
+ {
+  "label": "select 1 json",
+  "response": {
+   "records": [
+    [
+     {
+      "longValue": 1
+     },
+     {
+      "stringValue": "x"
+     }
+    ]
+   ],
+   "numberOfRecordsUpdated": 0,
+   "generatedFields": []
+  },
+  "seconds": 0.01
+ },
+ {
+  "label": "select with parameter",
+  "response": {
+   "records": [
+    [
+     {
+      "longValue": 7
+     }
+    ]
+   ],
+   "numberOfRecordsUpdated": 0,
+   "generatedFields": []
+  },
+  "seconds": 0.01
+ },
+ {
+  "label": "sql error",
+  "response": {
+   "error": {
+    "Message": "Database error: relation \"ms_parity_rec_no_such_table\" does not exist\nLINE 1: SELECT * FROM ms_parity_rec_no_such_table\n                      ^\n",
+    "Code": "BadRequestException"
+   },
+   "status": 400
+  },
+  "seconds": 0.01
+ },
+ {
+  "label": "batch select",
+  "response": {
+   "updateResults": [
+    {
+     "generatedFields": []
+    },
+    {
+     "generatedFields": []
+    }
+   ]
+  },
+  "seconds": 0.01
+ },
+ {
+  "label": "nonexistent cluster arn",
+  "response": {
+   "error": {
+    "Message": "HttpEndpoint is not enabled for resource arn:aws:rds:us-east-1:000000000000:cluster:ms-parity-rec-no-such-cluster.",
+    "Code": "HttpEndpointNotEnabledException"
+   },
+   "status": 400
+  },
+  "seconds": 0.0
+ },
+ {
+  "label": "nonexistent secret arn",
+  "response": {
+   "error": {
+    "Message": "Secret not found for ARN: arn:aws:secretsmanager:us-east-1:000000000000:secret:ms-parity-rec-no-such-secret-AbCdEf",
+    "Code": "SecretsErrorException"
+   },
+   "status": 400
+  },
+  "seconds": 0.0
+ },
+ {
+  "label": "garbage resource arn",
+  "response": {
+   "error": {
+    "Message": "Database cluster not found for ARN: not-an-arn-at-all",
+    "Code": "BadRequestException"
+   },
+   "status": 400
+  },
+  "seconds": 0.0
+ },
+ {
+  "label": "pg_sleep 50 default",
+  "response": {
+   "error": {
+    "Message": "The SQL statement did not finish within 45 seconds.",
+    "Code": "StatementTimeoutException"
+   },
+   "status": 400
+  },
+  "seconds": 45.01
+ },
+ {
+  "label": "pg_sleep 50 continueAfterTimeout",
+  "response": {
+   "error": {
+    "Message": "The SQL statement did not finish within 45 seconds.",
+    "Code": "StatementTimeoutException"
+   },
+   "status": 400
+  },
+  "seconds": 45.01
+ }
+]

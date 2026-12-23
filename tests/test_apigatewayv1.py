@@ -2708,7 +2708,7 @@ def _http_proxy_api(apigw_v1, uri, **integration_args):
     apigw_v1.put_method(restApiId=api_id, resourceId=resource_id, httpMethod="GET", authorizationType="NONE")
     apigw_v1.put_integration(
         restApiId=api_id, resourceId=resource_id, httpMethod="GET",
-        type="HTTP_PROXY", integrationHttpMethod="GET", uri=uri, **integration_args,
+        type=integration_args.pop("type", "HTTP_PROXY"), integrationHttpMethod="GET", uri=uri, **integration_args,
     )
     apigw_v1.create_deployment(restApiId=api_id, stageName="test")
     return api_id, resource_id
@@ -7171,3 +7171,37 @@ def test_apigwv1_ms_custom_id_must_be_one_hostname_label(apigw_v1, custom_id):
     with pytest.raises(ClientError) as exc_info:
         apigw_v1.create_rest_api(name="v1-bad-custom-id", tags={"ms-custom-id": custom_id})
     assert exc_info.value.response["Error"]["Code"] == "BadRequestException"
+
+
+@pytest.mark.parametrize(("mode", "index"), [("HTTP_PROXY", 12), ("HTTP", 13), ("v2", 16)])
+def test_recorded_api_gateway_integration_timeout(apigw_v1, apigw, mode, index):
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "captures/staging-2026-12-14/pr31-apigateway-integration-timeout.json"
+    capture = json.loads(path.read_text())[index]
+    with _slow_upstream(5) as backend:
+        if mode == "v2":
+            api_id = apigw.create_api(Name="recorded-proxy-timeout", ProtocolType="HTTP")["ApiId"]
+            try:
+                integration_id = apigw.create_integration(
+                    ApiId=api_id, IntegrationType="HTTP_PROXY", IntegrationMethod="GET",
+                    IntegrationUri=backend, TimeoutInMillis=1000,
+                )["IntegrationId"]
+                apigw.create_route(ApiId=api_id, RouteKey="GET /slow", Target=f"integrations/{integration_id}")
+                apigw.create_stage(ApiId=api_id, StageName="test", AutoDeploy=True)
+                status, headers, body, elapsed = _invoke_slow(api_id)
+            finally:
+                apigw.delete_api(ApiId=api_id)
+        else:
+            api_id, _ = _http_proxy_api(apigw_v1, backend, type=mode, timeoutInMillis=1000)
+            try:
+                status, headers, body, elapsed = _invoke_slow(api_id)
+            finally:
+                apigw_v1.delete_rest_api(restApiId=api_id)
+    assert status == capture["http"]["status"]
+    assert body == capture["response"]["body"].encode()
+    expected_headers = capture["http"]["headers"]
+    for name in ("Content-Type", "Content-Length", "x-amzn-ErrorType"):
+        assert headers.get(name) == expected_headers.get(name)
+    assert headers["apigw-requestid" if mode == "v2" else "x-amz-apigw-id"]
+    assert 0.8 < elapsed < 3

@@ -1,0 +1,2097 @@
+[
+ {
+  "label": "create (durable {3600,7} + plain)",
+  "op": "CreateStack",
+  "request": {
+   "StackName": "ms-parity-rec-durable",
+   "TemplateBody": "{\"Resources\": {\"Durable\": {\"Type\": \"AWS::Lambda::Function\", \"Properties\": {\"FunctionName\": \"ms-parity-rec-durable-fn\", \"Runtime\": \"nodejs22.x\", \"Handler\": \"index.handler\", \"Role\": \"arn:aws:iam::111111111111:role/ms-parity-rec-role\", \"Code\": {\"ZipFile\": \"exports.handler = async () => ({ ok: true });\"}, \"DurableConfig\": {\"ExecutionTimeout\": 3600, \"RetentionPeriodInDays\": 7}}}, \"Plain\": {\"Type\": \"AWS::Lambda::Function\", \"Properties\": {\"FunctionName\": \"ms-parity-rec-plain-fn\", \"Runtime\": \"nodejs22.x\", \"Handler\": \"index.handler\", \"Role\": \"arn:aws:iam::111111111111:role/ms-parity-rec-role\", \"Code\": {\"ZipFile\": \"exports.handler = async () => ({ ok: true });\"}}}}, \"Outputs\": {\"DurableArn\": {\"Value\": {\"Fn::GetAtt\": [\"Durable\", \"Arn\"]}}}}",
+   "Tags": [
+    {
+     "Key": "purpose",
+     "Value": "ministack-parity-recording"
+    }
+   ]
+  },
+  "response": {
+   "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+   "OperationId": "<uuid>"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:01:32 GMT",
+    "content-type": "text/xml",
+    "content-length": "459",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.3
+ },
+ {
+  "label": "create (durable {3600,7} + plain) -> DescribeStacks",
+  "op": "DescribeStacks",
+  "request": {
+   "StackName": "ms-parity-rec-durable"
+  },
+  "response": {
+   "Stacks": [
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "StackName": "ms-parity-rec-durable",
+     "CreationTime": "2026-12-14T20:01:32.217000+00:00",
+     "RollbackConfiguration": {},
+     "StackStatus": "CREATE_COMPLETE",
+     "DisableRollback": false,
+     "NotificationARNs": [],
+     "Outputs": [
+      {
+       "OutputKey": "DurableArn",
+       "OutputValue": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable-fn"
+      }
+     ],
+     "Tags": [
+      {
+       "Key": "purpose",
+       "Value": "ministack-parity-recording"
+      }
+     ],
+     "EnableTerminationProtection": false,
+     "DriftInformation": {
+      "StackDriftStatus": "NOT_CHECKED"
+     },
+     "LastOperations": [
+      {
+       "OperationType": "CREATE_STACK",
+       "OperationId": "<uuid>"
+      }
+     ]
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:01:47 GMT",
+    "content-type": "text/xml",
+    "content-length": "1676",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.05
+ },
+ {
+  "label": "create (durable {3600,7} + plain) -> DescribeStackResources",
+  "op": "DescribeStackResources",
+  "request": {
+   "StackName": "ms-parity-rec-durable"
+  },
+  "response": {
+   "StackResources": [
+    {
+     "StackName": "ms-parity-rec-durable",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "LogicalResourceId": "Durable",
+     "PhysicalResourceId": "ms-parity-rec-durable-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:01:44.548000+00:00",
+     "ResourceStatus": "CREATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    },
+    {
+     "StackName": "ms-parity-rec-durable",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "LogicalResourceId": "Plain",
+     "PhysicalResourceId": "ms-parity-rec-plain-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:01:44.654000+00:00",
+     "ResourceStatus": "CREATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:01:47 GMT",
+    "content-type": "text/xml",
+    "content-length": "1646",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.07
+ },
+ {
+  "label": "after create: GetFunction ms-parity-rec-durable-fn",
+  "op": "GetFunction",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable-fn"
+  },
+  "response": {
+   "Configuration": {
+    "FunctionName": "ms-parity-rec-durable-fn",
+    "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable-fn",
+    "Runtime": "nodejs22.x",
+    "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+    "Handler": "index.handler",
+    "CodeSize": 177,
+    "Description": "",
+    "Timeout": 900,
+    "MemorySize": 128,
+    "LastModified": "2026-12-14T20:01:38.158+0000",
+    "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+    "Version": "$LATEST",
+    "TracingConfig": {
+     "Mode": "PassThrough"
+    },
+    "RevisionId": "<uuid>",
+    "State": "Active",
+    "LastUpdateStatus": "Successful",
+    "PackageType": "Zip",
+    "Architectures": [
+     "x86_64"
+    ],
+    "EphemeralStorage": {
+     "Size": 512
+    },
+    "SnapStart": {
+     "ApplyOn": "None",
+     "OptimizationStatus": "Off"
+    },
+    "RuntimeVersionConfig": {
+     "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:2cedb995c1f027f27a0d12d75f8108b19def10a022e14407d9f601baf23d5cff"
+    },
+    "LoggingConfig": {
+     "LogFormat": "JSON",
+     "ApplicationLogLevel": "INFO",
+     "SystemLogLevel": "INFO",
+     "LogGroup": "/aws/lambda/ms-parity-rec-durable-fn"
+    },
+    "DurableConfig": {
+     "RetentionPeriodInDays": 7,
+     "ExecutionTimeout": 3600
+    }
+   },
+   "Code": {
+    "RepositoryType": "S3",
+    "Location": "<redacted>"
+   },
+   "Tags": {
+    "aws:cloudformation:stack-name": "ms-parity-rec-durable",
+    "aws:cloudformation:stack-id": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+    "purpose": "ministack-parity-recording",
+    "aws:cloudformation:logical-id": "Durable"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:01:47 GMT",
+    "content-type": "application/json",
+    "content-length": "3256",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.23
+ },
+ {
+  "label": "after create: GetFunctionConfiguration ms-parity-rec-durable-fn",
+  "op": "GetFunctionConfiguration",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable-fn"
+  },
+  "response": {
+   "FunctionName": "ms-parity-rec-durable-fn",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable-fn",
+   "Runtime": "nodejs22.x",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Handler": "index.handler",
+   "CodeSize": 177,
+   "Description": "",
+   "Timeout": 900,
+   "MemorySize": 128,
+   "LastModified": "2026-12-14T20:01:38.158+0000",
+   "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+   "Version": "$LATEST",
+   "TracingConfig": {
+    "Mode": "PassThrough"
+   },
+   "RevisionId": "<uuid>",
+   "State": "Active",
+   "LastUpdateStatus": "Successful",
+   "PackageType": "Zip",
+   "Architectures": [
+    "x86_64"
+   ],
+   "EphemeralStorage": {
+    "Size": 512
+   },
+   "SnapStart": {
+    "ApplyOn": "None",
+    "OptimizationStatus": "Off"
+   },
+   "RuntimeVersionConfig": {
+    "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:2cedb995c1f027f27a0d12d75f8108b19def10a022e14407d9f601baf23d5cff"
+   },
+   "LoggingConfig": {
+    "LogFormat": "JSON",
+    "ApplicationLogLevel": "INFO",
+    "SystemLogLevel": "INFO",
+    "LogGroup": "/aws/lambda/ms-parity-rec-durable-fn"
+   },
+   "DurableConfig": {
+    "RetentionPeriodInDays": 7,
+    "ExecutionTimeout": 3600
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:01:48 GMT",
+    "content-type": "application/json",
+    "content-length": "1500",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.17
+ },
+ {
+  "label": "after create: GetFunction ms-parity-rec-plain-fn",
+  "op": "GetFunction",
+  "request": {
+   "FunctionName": "ms-parity-rec-plain-fn"
+  },
+  "response": {
+   "Configuration": {
+    "FunctionName": "ms-parity-rec-plain-fn",
+    "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-plain-fn",
+    "Runtime": "nodejs22.x",
+    "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+    "Handler": "index.handler",
+    "CodeSize": 177,
+    "Description": "",
+    "Timeout": 3,
+    "MemorySize": 128,
+    "LastModified": "2026-12-14T20:01:38.158+0000",
+    "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+    "Version": "$LATEST",
+    "TracingConfig": {
+     "Mode": "PassThrough"
+    },
+    "RevisionId": "<uuid>",
+    "State": "Active",
+    "LastUpdateStatus": "Successful",
+    "PackageType": "Zip",
+    "Architectures": [
+     "x86_64"
+    ],
+    "EphemeralStorage": {
+     "Size": 512
+    },
+    "SnapStart": {
+     "ApplyOn": "None",
+     "OptimizationStatus": "Off"
+    },
+    "RuntimeVersionConfig": {
+     "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:f68bda84dcd0418d48747f0e789ab9f3930ed72858fdfbf058ff74ab270d8c52"
+    },
+    "LoggingConfig": {
+     "LogFormat": "Text",
+     "LogGroup": "/aws/lambda/ms-parity-rec-plain-fn"
+    }
+   },
+   "Code": {
+    "RepositoryType": "S3",
+    "Location": "<redacted>"
+   },
+   "Tags": {
+    "aws:cloudformation:stack-name": "ms-parity-rec-durable",
+    "aws:cloudformation:stack-id": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+    "purpose": "ministack-parity-recording",
+    "aws:cloudformation:logical-id": "Plain"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:01:48 GMT",
+    "content-type": "application/json",
+    "content-length": "3164",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.09
+ },
+ {
+  "label": "after create: GetFunctionConfiguration ms-parity-rec-plain-fn",
+  "op": "GetFunctionConfiguration",
+  "request": {
+   "FunctionName": "ms-parity-rec-plain-fn"
+  },
+  "response": {
+   "FunctionName": "ms-parity-rec-plain-fn",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-plain-fn",
+   "Runtime": "nodejs22.x",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Handler": "index.handler",
+   "CodeSize": 177,
+   "Description": "",
+   "Timeout": 3,
+   "MemorySize": 128,
+   "LastModified": "2026-12-14T20:01:38.158+0000",
+   "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+   "Version": "$LATEST",
+   "TracingConfig": {
+    "Mode": "PassThrough"
+   },
+   "RevisionId": "<uuid>",
+   "State": "Active",
+   "LastUpdateStatus": "Successful",
+   "PackageType": "Zip",
+   "Architectures": [
+    "x86_64"
+   ],
+   "EphemeralStorage": {
+    "Size": 512
+   },
+   "SnapStart": {
+    "ApplyOn": "None",
+    "OptimizationStatus": "Off"
+   },
+   "RuntimeVersionConfig": {
+    "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:f68bda84dcd0418d48747f0e789ab9f3930ed72858fdfbf058ff74ab270d8c52"
+   },
+   "LoggingConfig": {
+    "LogFormat": "Text",
+    "LogGroup": "/aws/lambda/ms-parity-rec-plain-fn"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:01:48 GMT",
+    "content-type": "application/json",
+    "content-length": "1424",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.1
+ },
+ {
+  "label": "Invoke ms-parity-rec-durable-fn unqualified",
+  "op": "Invoke",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable-fn",
+   "Payload": {
+    "_bytes_b64": "e30="
+   }
+  },
+  "response": {
+   "error": {
+    "Error": {
+     "Message": "You cannot invoke a durable function using an unqualified ARN.",
+     "Code": "InvalidParameterValueException"
+    },
+    "Type": "User",
+    "message": "You cannot invoke a durable function using an unqualified ARN."
+   }
+  },
+  "http": {
+   "status": 400,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:01:48 GMT",
+    "content-type": "application/json",
+    "content-length": "90",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>",
+    "x-amzn-errortype": "InvalidParameterValueException"
+   }
+  },
+  "seconds": 0.04
+ },
+ {
+  "label": "Invoke ms-parity-rec-plain-fn unqualified",
+  "op": "Invoke",
+  "request": {
+   "FunctionName": "ms-parity-rec-plain-fn",
+   "Payload": {
+    "_bytes_b64": "e30="
+   }
+  },
+  "response": {
+   "StatusCode": 200,
+   "ExecutedVersion": "$LATEST",
+   "Payload": {
+    "_stream": "{\"ok\":true}"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:01:48 GMT",
+    "content-type": "application/json",
+    "content-length": "11",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>",
+    "x-amzn-remapped-content-length": "0",
+    "x-amz-executed-version": "$LATEST",
+    "x-amzn-trace-id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>"
+   }
+  },
+  "seconds": 0.32
+ },
+ {
+  "label": "Invoke durable fn with Qualifier $LATEST",
+  "op": "Invoke",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable-fn",
+   "Qualifier": "$LATEST",
+   "Payload": {
+    "_bytes_b64": "e30="
+   }
+  },
+  "response": {
+   "error": {
+    "Error": {
+     "Message": "You cannot synchronously invoke a durable function with an executionTimeout greater than 30 minutes.",
+     "Code": "InvalidParameterValueException"
+    },
+    "Type": "User",
+    "message": "You cannot synchronously invoke a durable function with an executionTimeout greater than 30 minutes."
+   }
+  },
+  "http": {
+   "status": 400,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:01:48 GMT",
+    "content-type": "application/json",
+    "content-length": "128",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>",
+    "x-amzn-errortype": "InvalidParameterValueException"
+   }
+  },
+  "seconds": 0.05
+ },
+ {
+  "label": "PublishVersion durable fn",
+  "op": "PublishVersion",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable-fn"
+  },
+  "response": {
+   "FunctionName": "ms-parity-rec-durable-fn",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable-fn:1",
+   "Runtime": "nodejs22.x",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Handler": "index.handler",
+   "CodeSize": 177,
+   "Description": "",
+   "Timeout": 900,
+   "MemorySize": 128,
+   "LastModified": "2026-12-14T20:01:38.158+0000",
+   "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+   "Version": "1",
+   "TracingConfig": {
+    "Mode": "PassThrough"
+   },
+   "RevisionId": "<uuid>",
+   "State": "Active",
+   "LastUpdateStatus": "Successful",
+   "PackageType": "Zip",
+   "Architectures": [
+    "x86_64"
+   ],
+   "EphemeralStorage": {
+    "Size": 512
+   },
+   "SnapStart": {
+    "ApplyOn": "None",
+    "OptimizationStatus": "Off"
+   },
+   "RuntimeVersionConfig": {
+    "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:2cedb995c1f027f27a0d12d75f8108b19def10a022e14407d9f601baf23d5cff"
+   },
+   "LoggingConfig": {
+    "LogFormat": "JSON",
+    "ApplicationLogLevel": "INFO",
+    "SystemLogLevel": "INFO",
+    "LogGroup": "/aws/lambda/ms-parity-rec-durable-fn"
+   },
+   "DurableConfig": {
+    "RetentionPeriodInDays": 7,
+    "ExecutionTimeout": 3600
+   }
+  },
+  "http": {
+   "status": 201,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:01:48 GMT",
+    "content-type": "application/json",
+    "content-length": "1496",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.21
+ },
+ {
+  "label": "Invoke durable fn version 1",
+  "op": "Invoke",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable-fn",
+   "Qualifier": "1",
+   "Payload": {
+    "_bytes_b64": "e30="
+   }
+  },
+  "response": {
+   "error": {
+    "Error": {
+     "Message": "You cannot synchronously invoke a durable function with an executionTimeout greater than 30 minutes.",
+     "Code": "InvalidParameterValueException"
+    },
+    "Type": "User",
+    "message": "You cannot synchronously invoke a durable function with an executionTimeout greater than 30 minutes."
+   }
+  },
+  "http": {
+   "status": 400,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:01:48 GMT",
+    "content-type": "application/json",
+    "content-length": "128",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>",
+    "x-amzn-errortype": "InvalidParameterValueException"
+   }
+  },
+  "seconds": 0.04
+ },
+ {
+  "label": "update to {120,3}",
+  "op": "UpdateStack",
+  "request": {
+   "StackName": "ms-parity-rec-durable",
+   "TemplateBody": "{\"Resources\": {\"Durable\": {\"Type\": \"AWS::Lambda::Function\", \"Properties\": {\"FunctionName\": \"ms-parity-rec-durable-fn\", \"Runtime\": \"nodejs22.x\", \"Handler\": \"index.handler\", \"Role\": \"arn:aws:iam::111111111111:role/ms-parity-rec-role\", \"Code\": {\"ZipFile\": \"exports.handler = async () => ({ ok: true });\"}, \"DurableConfig\": {\"ExecutionTimeout\": 120, \"RetentionPeriodInDays\": 3}}}, \"Plain\": {\"Type\": \"AWS::Lambda::Function\", \"Properties\": {\"FunctionName\": \"ms-parity-rec-plain-fn\", \"Runtime\": \"nodejs22.x\", \"Handler\": \"index.handler\", \"Role\": \"arn:aws:iam::111111111111:role/ms-parity-rec-role\", \"Code\": {\"ZipFile\": \"exports.handler = async () => ({ ok: true });\"}}}}, \"Outputs\": {\"DurableArn\": {\"Value\": {\"Fn::GetAtt\": [\"Durable\", \"Arn\"]}}}}"
+  },
+  "response": {
+   "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+   "OperationId": "<uuid>"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:01:49 GMT",
+    "content-type": "text/xml",
+    "content-length": "459",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.24
+ },
+ {
+  "label": "update to {120,3} -> DescribeStacks",
+  "op": "DescribeStacks",
+  "request": {
+   "StackName": "ms-parity-rec-durable"
+  },
+  "response": {
+   "Stacks": [
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "StackName": "ms-parity-rec-durable",
+     "CreationTime": "2026-12-14T20:01:32.217000+00:00",
+     "LastUpdatedTime": "2026-12-14T20:01:49.164000+00:00",
+     "RollbackConfiguration": {},
+     "StackStatus": "UPDATE_COMPLETE",
+     "DisableRollback": false,
+     "NotificationARNs": [],
+     "Outputs": [
+      {
+       "OutputKey": "DurableArn",
+       "OutputValue": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable-fn"
+      }
+     ],
+     "Tags": [
+      {
+       "Key": "purpose",
+       "Value": "ministack-parity-recording"
+      }
+     ],
+     "EnableTerminationProtection": false,
+     "DriftInformation": {
+      "StackDriftStatus": "NOT_CHECKED"
+     },
+     "LastOperations": [
+      {
+       "OperationType": "UPDATE_STACK",
+       "OperationId": "<uuid>"
+      }
+     ]
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:02:04 GMT",
+    "content-type": "text/xml",
+    "content-length": "1744",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.05
+ },
+ {
+  "label": "update to {120,3} -> DescribeStackResources",
+  "op": "DescribeStackResources",
+  "request": {
+   "StackName": "ms-parity-rec-durable"
+  },
+  "response": {
+   "StackResources": [
+    {
+     "StackName": "ms-parity-rec-durable",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "LogicalResourceId": "Durable",
+     "PhysicalResourceId": "ms-parity-rec-durable-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:02:00.626000+00:00",
+     "ResourceStatus": "UPDATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    },
+    {
+     "StackName": "ms-parity-rec-durable",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "LogicalResourceId": "Plain",
+     "PhysicalResourceId": "ms-parity-rec-plain-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:01:44.654000+00:00",
+     "ResourceStatus": "CREATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:02:04 GMT",
+    "content-type": "text/xml",
+    "content-length": "1646",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.08
+ },
+ {
+  "label": "after update to {120,3}: GetFunction ms-parity-rec-durable-fn",
+  "op": "GetFunction",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable-fn"
+  },
+  "response": {
+   "Configuration": {
+    "FunctionName": "ms-parity-rec-durable-fn",
+    "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable-fn",
+    "Runtime": "nodejs22.x",
+    "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+    "Handler": "index.handler",
+    "CodeSize": 177,
+    "Description": "",
+    "Timeout": 3,
+    "MemorySize": 128,
+    "LastModified": "2026-12-14T20:01:54.000+0000",
+    "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+    "Version": "$LATEST",
+    "VpcConfig": {
+     "SubnetIds": [],
+     "SecurityGroupIds": [],
+     "VpcId": "",
+     "Ipv6AllowedForDualStack": false
+    },
+    "TracingConfig": {
+     "Mode": "PassThrough"
+    },
+    "RevisionId": "<uuid>",
+    "State": "Active",
+    "LastUpdateStatus": "Successful",
+    "PackageType": "Zip",
+    "Architectures": [
+     "x86_64"
+    ],
+    "EphemeralStorage": {
+     "Size": 512
+    },
+    "SnapStart": {
+     "ApplyOn": "None",
+     "OptimizationStatus": "Off"
+    },
+    "RuntimeVersionConfig": {
+     "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:2cedb995c1f027f27a0d12d75f8108b19def10a022e14407d9f601baf23d5cff"
+    },
+    "LoggingConfig": {
+     "LogFormat": "JSON",
+     "ApplicationLogLevel": "INFO",
+     "SystemLogLevel": "INFO",
+     "LogGroup": "/aws/lambda/ms-parity-rec-durable-fn"
+    },
+    "DurableConfig": {
+     "RetentionPeriodInDays": 3,
+     "ExecutionTimeout": 120
+    }
+   },
+   "Code": {
+    "RepositoryType": "S3",
+    "Location": "<redacted>"
+   },
+   "Tags": {
+    "aws:cloudformation:stack-name": "ms-parity-rec-durable",
+    "aws:cloudformation:stack-id": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+    "purpose": "ministack-parity-recording",
+    "aws:cloudformation:logical-id": "Durable"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:02:04 GMT",
+    "content-type": "application/json",
+    "content-length": "3312",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.09
+ },
+ {
+  "label": "after update to {120,3}: GetFunctionConfiguration ms-parity-rec-durable-fn",
+  "op": "GetFunctionConfiguration",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable-fn"
+  },
+  "response": {
+   "FunctionName": "ms-parity-rec-durable-fn",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable-fn",
+   "Runtime": "nodejs22.x",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Handler": "index.handler",
+   "CodeSize": 177,
+   "Description": "",
+   "Timeout": 3,
+   "MemorySize": 128,
+   "LastModified": "2026-12-14T20:01:54.000+0000",
+   "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+   "Version": "$LATEST",
+   "VpcConfig": {
+    "SubnetIds": [],
+    "SecurityGroupIds": [],
+    "VpcId": "",
+    "Ipv6AllowedForDualStack": false
+   },
+   "TracingConfig": {
+    "Mode": "PassThrough"
+   },
+   "RevisionId": "<uuid>",
+   "State": "Active",
+   "LastUpdateStatus": "Successful",
+   "PackageType": "Zip",
+   "Architectures": [
+    "x86_64"
+   ],
+   "EphemeralStorage": {
+    "Size": 512
+   },
+   "SnapStart": {
+    "ApplyOn": "None",
+    "OptimizationStatus": "Off"
+   },
+   "RuntimeVersionConfig": {
+    "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:2cedb995c1f027f27a0d12d75f8108b19def10a022e14407d9f601baf23d5cff"
+   },
+   "LoggingConfig": {
+    "LogFormat": "JSON",
+    "ApplicationLogLevel": "INFO",
+    "SystemLogLevel": "INFO",
+    "LogGroup": "/aws/lambda/ms-parity-rec-durable-fn"
+   },
+   "DurableConfig": {
+    "RetentionPeriodInDays": 3,
+    "ExecutionTimeout": 120
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:02:04 GMT",
+    "content-type": "application/json",
+    "content-length": "1574",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.18
+ },
+ {
+  "label": "after update to {120,3}: GetFunction ms-parity-rec-plain-fn",
+  "op": "GetFunction",
+  "request": {
+   "FunctionName": "ms-parity-rec-plain-fn"
+  },
+  "response": {
+   "Configuration": {
+    "FunctionName": "ms-parity-rec-plain-fn",
+    "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-plain-fn",
+    "Runtime": "nodejs22.x",
+    "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+    "Handler": "index.handler",
+    "CodeSize": 177,
+    "Description": "",
+    "Timeout": 3,
+    "MemorySize": 128,
+    "LastModified": "2026-12-14T20:01:38.158+0000",
+    "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+    "Version": "$LATEST",
+    "TracingConfig": {
+     "Mode": "PassThrough"
+    },
+    "RevisionId": "<uuid>",
+    "State": "Active",
+    "LastUpdateStatus": "Successful",
+    "PackageType": "Zip",
+    "Architectures": [
+     "x86_64"
+    ],
+    "EphemeralStorage": {
+     "Size": 512
+    },
+    "SnapStart": {
+     "ApplyOn": "None",
+     "OptimizationStatus": "Off"
+    },
+    "RuntimeVersionConfig": {
+     "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:f68bda84dcd0418d48747f0e789ab9f3930ed72858fdfbf058ff74ab270d8c52"
+    },
+    "LoggingConfig": {
+     "LogFormat": "Text",
+     "LogGroup": "/aws/lambda/ms-parity-rec-plain-fn"
+    }
+   },
+   "Code": {
+    "RepositoryType": "S3",
+    "Location": "<redacted>"
+   },
+   "Tags": {
+    "aws:cloudformation:stack-name": "ms-parity-rec-durable",
+    "aws:cloudformation:stack-id": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+    "purpose": "ministack-parity-recording",
+    "aws:cloudformation:logical-id": "Plain"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:02:04 GMT",
+    "content-type": "application/json",
+    "content-length": "3164",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.1
+ },
+ {
+  "label": "after update to {120,3}: GetFunctionConfiguration ms-parity-rec-plain-fn",
+  "op": "GetFunctionConfiguration",
+  "request": {
+   "FunctionName": "ms-parity-rec-plain-fn"
+  },
+  "response": {
+   "FunctionName": "ms-parity-rec-plain-fn",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-plain-fn",
+   "Runtime": "nodejs22.x",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Handler": "index.handler",
+   "CodeSize": 177,
+   "Description": "",
+   "Timeout": 3,
+   "MemorySize": 128,
+   "LastModified": "2026-12-14T20:01:38.158+0000",
+   "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+   "Version": "$LATEST",
+   "TracingConfig": {
+    "Mode": "PassThrough"
+   },
+   "RevisionId": "<uuid>",
+   "State": "Active",
+   "LastUpdateStatus": "Successful",
+   "PackageType": "Zip",
+   "Architectures": [
+    "x86_64"
+   ],
+   "EphemeralStorage": {
+    "Size": 512
+   },
+   "SnapStart": {
+    "ApplyOn": "None",
+    "OptimizationStatus": "Off"
+   },
+   "RuntimeVersionConfig": {
+    "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:f68bda84dcd0418d48747f0e789ab9f3930ed72858fdfbf058ff74ab270d8c52"
+   },
+   "LoggingConfig": {
+    "LogFormat": "Text",
+    "LogGroup": "/aws/lambda/ms-parity-rec-plain-fn"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:02:05 GMT",
+    "content-type": "application/json",
+    "content-length": "1424",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.1
+ },
+ {
+  "label": "update removing DurableConfig",
+  "op": "UpdateStack",
+  "request": {
+   "StackName": "ms-parity-rec-durable",
+   "TemplateBody": "{\"Resources\": {\"Durable\": {\"Type\": \"AWS::Lambda::Function\", \"Properties\": {\"FunctionName\": \"ms-parity-rec-durable-fn\", \"Runtime\": \"nodejs22.x\", \"Handler\": \"index.handler\", \"Role\": \"arn:aws:iam::111111111111:role/ms-parity-rec-role\", \"Code\": {\"ZipFile\": \"exports.handler = async () => ({ ok: true });\"}}}, \"Plain\": {\"Type\": \"AWS::Lambda::Function\", \"Properties\": {\"FunctionName\": \"ms-parity-rec-plain-fn\", \"Runtime\": \"nodejs22.x\", \"Handler\": \"index.handler\", \"Role\": \"arn:aws:iam::111111111111:role/ms-parity-rec-role\", \"Code\": {\"ZipFile\": \"exports.handler = async () => ({ ok: true });\"}}}}, \"Outputs\": {\"DurableArn\": {\"Value\": {\"Fn::GetAtt\": [\"Durable\", \"Arn\"]}}}}"
+  },
+  "response": {
+   "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+   "OperationId": "<uuid>"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:02:05 GMT",
+    "content-type": "text/xml",
+    "content-length": "459",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.21
+ },
+ {
+  "label": "update removing DurableConfig -> DescribeStacks",
+  "op": "DescribeStacks",
+  "request": {
+   "StackName": "ms-parity-rec-durable"
+  },
+  "response": {
+   "Stacks": [
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "StackName": "ms-parity-rec-durable",
+     "CreationTime": "2026-12-14T20:01:32.217000+00:00",
+     "LastUpdatedTime": "2026-12-14T20:02:05.250000+00:00",
+     "RollbackConfiguration": {},
+     "StackStatus": "UPDATE_ROLLBACK_COMPLETE",
+     "DisableRollback": false,
+     "NotificationARNs": [],
+     "Outputs": [
+      {
+       "OutputKey": "DurableArn",
+       "OutputValue": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable-fn"
+      }
+     ],
+     "Tags": [
+      {
+       "Key": "purpose",
+       "Value": "ministack-parity-recording"
+      }
+     ],
+     "EnableTerminationProtection": false,
+     "DriftInformation": {
+      "StackDriftStatus": "NOT_CHECKED"
+     },
+     "LastOperations": [
+      {
+       "OperationType": "ROLLBACK",
+       "OperationId": "<uuid>"
+      },
+      {
+       "OperationType": "UPDATE_STACK",
+       "OperationId": "<uuid>"
+      }
+     ]
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:02:15 GMT",
+    "content-type": "text/xml",
+    "content-length": "1920",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.05
+ },
+ {
+  "label": "update removing DurableConfig -> DescribeStackResources",
+  "op": "DescribeStackResources",
+  "request": {
+   "StackName": "ms-parity-rec-durable"
+  },
+  "response": {
+   "StackResources": [
+    {
+     "StackName": "ms-parity-rec-durable",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "LogicalResourceId": "Durable",
+     "PhysicalResourceId": "ms-parity-rec-durable-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:02:12.604000+00:00",
+     "ResourceStatus": "UPDATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    },
+    {
+     "StackName": "ms-parity-rec-durable",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "LogicalResourceId": "Plain",
+     "PhysicalResourceId": "ms-parity-rec-plain-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:01:44.654000+00:00",
+     "ResourceStatus": "CREATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:02:15 GMT",
+    "content-type": "text/xml",
+    "content-length": "1646",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.08
+ },
+ {
+  "label": "update removing DurableConfig -> DescribeStackEvents",
+  "op": "DescribeStackEvents",
+  "request": {
+   "StackName": "ms-parity-rec-durable"
+  },
+  "response": {
+   "StackEvents": [
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "<uuid>",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "ms-parity-rec-durable",
+     "PhysicalResourceId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "ResourceType": "AWS::CloudFormation::Stack",
+     "Timestamp": "2026-12-14T20:02:13.710000+00:00",
+     "ResourceStatus": "UPDATE_ROLLBACK_COMPLETE",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "<uuid>",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "ms-parity-rec-durable",
+     "PhysicalResourceId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "ResourceType": "AWS::CloudFormation::Stack",
+     "Timestamp": "2026-12-14T20:02:12.932000+00:00",
+     "ResourceStatus": "UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "Durable-UPDATE_COMPLETE-2026-12-14T20:02:12.604Z",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "Durable",
+     "PhysicalResourceId": "ms-parity-rec-durable-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:02:12.604000+00:00",
+     "ResourceStatus": "UPDATE_COMPLETE",
+     "ResourceProperties": "{\"Role\":\"arn:aws:iam::111111111111:role/ms-parity-rec-role\",\"FunctionName\":\"ms-parity-rec-durable-fn\",\"Runtime\":\"nodejs22.x\",\"DurableConfig\":{\"ExecutionTimeout\":\"120\",\"RetentionPeriodInDays\":\"3\"},\"Handler\":\"index.handler\",\"Code\":{\"ZipFile\":\"exports.handler = async () => ({ ok: true });\"}}",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "<uuid>",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "ms-parity-rec-durable",
+     "PhysicalResourceId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "ResourceType": "AWS::CloudFormation::Stack",
+     "Timestamp": "2026-12-14T20:02:10.483000+00:00",
+     "ResourceStatus": "UPDATE_ROLLBACK_IN_PROGRESS",
+     "ResourceStatusReason": "The following resource(s) failed to update: [Durable]. ",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "Durable-UPDATE_FAILED-2026-12-14T20:02:10.192Z",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "Durable",
+     "PhysicalResourceId": "ms-parity-rec-durable-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:02:10.192000+00:00",
+     "ResourceStatus": "UPDATE_FAILED",
+     "ResourceStatusReason": "CloudFormation cannot update a stack when a custom-named resource requires replacing. Rename ms-parity-rec-durable-fn and update the stack again.",
+     "ResourceProperties": "{\"Role\":\"arn:aws:iam::111111111111:role/ms-parity-rec-role\",\"FunctionName\":\"ms-parity-rec-durable-fn\",\"Runtime\":\"nodejs22.x\",\"Handler\":\"index.handler\",\"Code\":{\"ZipFile\":\"exports.handler = async () => ({ ok: true });\"}}",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "Durable-UPDATE_IN_PROGRESS-2026-12-14T20:02:08.958Z",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "Durable",
+     "PhysicalResourceId": "ms-parity-rec-durable-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:02:08.958000+00:00",
+     "ResourceStatus": "UPDATE_IN_PROGRESS",
+     "ResourceProperties": "{\"Role\":\"arn:aws:iam::111111111111:role/ms-parity-rec-role\",\"FunctionName\":\"ms-parity-rec-durable-fn\",\"Runtime\":\"nodejs22.x\",\"Handler\":\"index.handler\",\"Code\":{\"ZipFile\":\"exports.handler = async () => ({ ok: true });\"}}",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "<uuid>",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "ms-parity-rec-durable",
+     "PhysicalResourceId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "ResourceType": "AWS::CloudFormation::Stack",
+     "Timestamp": "2026-12-14T20:02:05.250000+00:00",
+     "ResourceStatus": "UPDATE_IN_PROGRESS",
+     "ResourceStatusReason": "User Initiated",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "<uuid>",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "ms-parity-rec-durable",
+     "PhysicalResourceId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "ResourceType": "AWS::CloudFormation::Stack",
+     "Timestamp": "2026-12-14T20:02:02.333000+00:00",
+     "ResourceStatus": "UPDATE_COMPLETE",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "<uuid>",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "ms-parity-rec-durable",
+     "PhysicalResourceId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "ResourceType": "AWS::CloudFormation::Stack",
+     "Timestamp": "2026-12-14T20:02:01.548000+00:00",
+     "ResourceStatus": "UPDATE_COMPLETE_CLEANUP_IN_PROGRESS",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "Durable-UPDATE_COMPLETE-2026-12-14T20:02:00.626Z",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "Durable",
+     "PhysicalResourceId": "ms-parity-rec-durable-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:02:00.626000+00:00",
+     "ResourceStatus": "UPDATE_COMPLETE",
+     "ResourceProperties": "{\"Role\":\"arn:aws:iam::111111111111:role/ms-parity-rec-role\",\"FunctionName\":\"ms-parity-rec-durable-fn\",\"Runtime\":\"nodejs22.x\",\"DurableConfig\":{\"ExecutionTimeout\":\"120\",\"RetentionPeriodInDays\":\"3\"},\"Handler\":\"index.handler\",\"Code\":{\"ZipFile\":\"exports.handler = async () => ({ ok: true });\"}}",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "Durable-UPDATE_IN_PROGRESS-2026-12-14T20:01:53.031Z",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "Durable",
+     "PhysicalResourceId": "ms-parity-rec-durable-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:01:53.031000+00:00",
+     "ResourceStatus": "UPDATE_IN_PROGRESS",
+     "ResourceProperties": "{\"Role\":\"arn:aws:iam::111111111111:role/ms-parity-rec-role\",\"FunctionName\":\"ms-parity-rec-durable-fn\",\"Runtime\":\"nodejs22.x\",\"DurableConfig\":{\"ExecutionTimeout\":\"120\",\"RetentionPeriodInDays\":\"3\"},\"Handler\":\"index.handler\",\"Code\":{\"ZipFile\":\"exports.handler = async () => ({ ok: true });\"}}",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "<uuid>",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "ms-parity-rec-durable",
+     "PhysicalResourceId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "ResourceType": "AWS::CloudFormation::Stack",
+     "Timestamp": "2026-12-14T20:01:49.164000+00:00",
+     "ResourceStatus": "UPDATE_IN_PROGRESS",
+     "ResourceStatusReason": "User Initiated",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "<uuid>",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "ms-parity-rec-durable",
+     "PhysicalResourceId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "ResourceType": "AWS::CloudFormation::Stack",
+     "Timestamp": "2026-12-14T20:01:45.427000+00:00",
+     "ResourceStatus": "CREATE_COMPLETE",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "Plain-CREATE_COMPLETE-2026-12-14T20:01:44.654Z",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "Plain",
+     "PhysicalResourceId": "ms-parity-rec-plain-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:01:44.654000+00:00",
+     "ResourceStatus": "CREATE_COMPLETE",
+     "ResourceProperties": "{\"Role\":\"arn:aws:iam::111111111111:role/ms-parity-rec-role\",\"FunctionName\":\"ms-parity-rec-plain-fn\",\"Runtime\":\"nodejs22.x\",\"Handler\":\"index.handler\",\"Code\":{\"ZipFile\":\"exports.handler = async () => ({ ok: true });\"}}",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "Durable-CREATE_COMPLETE-2026-12-14T20:01:44.548Z",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "Durable",
+     "PhysicalResourceId": "ms-parity-rec-durable-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:01:44.548000+00:00",
+     "ResourceStatus": "CREATE_COMPLETE",
+     "ResourceProperties": "{\"Role\":\"arn:aws:iam::111111111111:role/ms-parity-rec-role\",\"FunctionName\":\"ms-parity-rec-durable-fn\",\"Runtime\":\"nodejs22.x\",\"DurableConfig\":{\"ExecutionTimeout\":\"3600\",\"RetentionPeriodInDays\":\"7\"},\"Handler\":\"index.handler\",\"Code\":{\"ZipFile\":\"exports.handler = async () => ({ ok: true });\"}}",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "Durable-CREATE_IN_PROGRESS-2026-12-14T20:01:36.661Z",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "Durable",
+     "PhysicalResourceId": "ms-parity-rec-durable-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:01:36.661000+00:00",
+     "ResourceStatus": "CREATE_IN_PROGRESS",
+     "ResourceStatusReason": "Resource creation Initiated",
+     "ResourceProperties": "{\"Role\":\"arn:aws:iam::111111111111:role/ms-parity-rec-role\",\"FunctionName\":\"ms-parity-rec-durable-fn\",\"Runtime\":\"nodejs22.x\",\"DurableConfig\":{\"ExecutionTimeout\":\"3600\",\"RetentionPeriodInDays\":\"7\"},\"Handler\":\"index.handler\",\"Code\":{\"ZipFile\":\"exports.handler = async () => ({ ok: true });\"}}",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "Plain-CREATE_IN_PROGRESS-2026-12-14T20:01:36.625Z",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "Plain",
+     "PhysicalResourceId": "ms-parity-rec-plain-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:01:36.625000+00:00",
+     "ResourceStatus": "CREATE_IN_PROGRESS",
+     "ResourceStatusReason": "Resource creation Initiated",
+     "ResourceProperties": "{\"Role\":\"arn:aws:iam::111111111111:role/ms-parity-rec-role\",\"FunctionName\":\"ms-parity-rec-plain-fn\",\"Runtime\":\"nodejs22.x\",\"Handler\":\"index.handler\",\"Code\":{\"ZipFile\":\"exports.handler = async () => ({ ok: true });\"}}",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "Plain-CREATE_IN_PROGRESS-2026-12-14T20:01:35.356Z",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "Plain",
+     "PhysicalResourceId": "",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:01:35.356000+00:00",
+     "ResourceStatus": "CREATE_IN_PROGRESS",
+     "ResourceProperties": "{\"Role\":\"arn:aws:iam::111111111111:role/ms-parity-rec-role\",\"FunctionName\":\"ms-parity-rec-plain-fn\",\"Runtime\":\"nodejs22.x\",\"Handler\":\"index.handler\",\"Code\":{\"ZipFile\":\"exports.handler = async () => ({ ok: true });\"}}",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "Durable-CREATE_IN_PROGRESS-2026-12-14T20:01:35.320Z",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "Durable",
+     "PhysicalResourceId": "",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:01:35.320000+00:00",
+     "ResourceStatus": "CREATE_IN_PROGRESS",
+     "ResourceProperties": "{\"Role\":\"arn:aws:iam::111111111111:role/ms-parity-rec-role\",\"FunctionName\":\"ms-parity-rec-durable-fn\",\"Runtime\":\"nodejs22.x\",\"DurableConfig\":{\"ExecutionTimeout\":\"3600\",\"RetentionPeriodInDays\":\"7\"},\"Handler\":\"index.handler\",\"Code\":{\"ZipFile\":\"exports.handler = async () => ({ ok: true });\"}}",
+     "ClientRequestToken": "<uuid>"
+    },
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "EventId": "<uuid>",
+     "StackName": "ms-parity-rec-durable",
+     "OperationId": "<uuid>",
+     "LogicalResourceId": "ms-parity-rec-durable",
+     "PhysicalResourceId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "ResourceType": "AWS::CloudFormation::Stack",
+     "Timestamp": "2026-12-14T20:01:32.217000+00:00",
+     "ResourceStatus": "CREATE_IN_PROGRESS",
+     "ResourceStatusReason": "User Initiated",
+     "ClientRequestToken": "<uuid>"
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:02:15 GMT",
+    "content-type": "text/xml",
+    "content-length": "21898",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.08
+ },
+ {
+  "label": "after update removing DurableConfig: GetFunction ms-parity-rec-durable-fn",
+  "op": "GetFunction",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable-fn"
+  },
+  "response": {
+   "Configuration": {
+    "FunctionName": "ms-parity-rec-durable-fn",
+    "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable-fn",
+    "Runtime": "nodejs22.x",
+    "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+    "Handler": "index.handler",
+    "CodeSize": 177,
+    "Description": "",
+    "Timeout": 3,
+    "MemorySize": 128,
+    "LastModified": "2026-12-14T20:01:54.000+0000",
+    "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+    "Version": "$LATEST",
+    "VpcConfig": {
+     "SubnetIds": [],
+     "SecurityGroupIds": [],
+     "VpcId": "",
+     "Ipv6AllowedForDualStack": false
+    },
+    "TracingConfig": {
+     "Mode": "PassThrough"
+    },
+    "RevisionId": "<uuid>",
+    "State": "Active",
+    "LastUpdateStatus": "Successful",
+    "PackageType": "Zip",
+    "Architectures": [
+     "x86_64"
+    ],
+    "EphemeralStorage": {
+     "Size": 512
+    },
+    "SnapStart": {
+     "ApplyOn": "None",
+     "OptimizationStatus": "Off"
+    },
+    "RuntimeVersionConfig": {
+     "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:2cedb995c1f027f27a0d12d75f8108b19def10a022e14407d9f601baf23d5cff"
+    },
+    "LoggingConfig": {
+     "LogFormat": "JSON",
+     "ApplicationLogLevel": "INFO",
+     "SystemLogLevel": "INFO",
+     "LogGroup": "/aws/lambda/ms-parity-rec-durable-fn"
+    },
+    "DurableConfig": {
+     "RetentionPeriodInDays": 3,
+     "ExecutionTimeout": 120
+    }
+   },
+   "Code": {
+    "RepositoryType": "S3",
+    "Location": "<redacted>"
+   },
+   "Tags": {
+    "aws:cloudformation:stack-name": "ms-parity-rec-durable",
+    "aws:cloudformation:stack-id": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+    "purpose": "ministack-parity-recording",
+    "aws:cloudformation:logical-id": "Durable"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:02:15 GMT",
+    "content-type": "application/json",
+    "content-length": "3322",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.11
+ },
+ {
+  "label": "after update removing DurableConfig: GetFunctionConfiguration ms-parity-rec-durable-fn",
+  "op": "GetFunctionConfiguration",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable-fn"
+  },
+  "response": {
+   "FunctionName": "ms-parity-rec-durable-fn",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable-fn",
+   "Runtime": "nodejs22.x",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Handler": "index.handler",
+   "CodeSize": 177,
+   "Description": "",
+   "Timeout": 3,
+   "MemorySize": 128,
+   "LastModified": "2026-12-14T20:01:54.000+0000",
+   "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+   "Version": "$LATEST",
+   "VpcConfig": {
+    "SubnetIds": [],
+    "SecurityGroupIds": [],
+    "VpcId": "",
+    "Ipv6AllowedForDualStack": false
+   },
+   "TracingConfig": {
+    "Mode": "PassThrough"
+   },
+   "RevisionId": "<uuid>",
+   "State": "Active",
+   "LastUpdateStatus": "Successful",
+   "PackageType": "Zip",
+   "Architectures": [
+    "x86_64"
+   ],
+   "EphemeralStorage": {
+    "Size": 512
+   },
+   "SnapStart": {
+    "ApplyOn": "None",
+    "OptimizationStatus": "Off"
+   },
+   "RuntimeVersionConfig": {
+    "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:2cedb995c1f027f27a0d12d75f8108b19def10a022e14407d9f601baf23d5cff"
+   },
+   "LoggingConfig": {
+    "LogFormat": "JSON",
+    "ApplicationLogLevel": "INFO",
+    "SystemLogLevel": "INFO",
+    "LogGroup": "/aws/lambda/ms-parity-rec-durable-fn"
+   },
+   "DurableConfig": {
+    "RetentionPeriodInDays": 3,
+    "ExecutionTimeout": 120
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:02:15 GMT",
+    "content-type": "application/json",
+    "content-length": "1574",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.15
+ },
+ {
+  "label": "after update removing DurableConfig: GetFunction ms-parity-rec-plain-fn",
+  "op": "GetFunction",
+  "request": {
+   "FunctionName": "ms-parity-rec-plain-fn"
+  },
+  "response": {
+   "Configuration": {
+    "FunctionName": "ms-parity-rec-plain-fn",
+    "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-plain-fn",
+    "Runtime": "nodejs22.x",
+    "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+    "Handler": "index.handler",
+    "CodeSize": 177,
+    "Description": "",
+    "Timeout": 3,
+    "MemorySize": 128,
+    "LastModified": "2026-12-14T20:01:38.158+0000",
+    "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+    "Version": "$LATEST",
+    "TracingConfig": {
+     "Mode": "PassThrough"
+    },
+    "RevisionId": "<uuid>",
+    "State": "Active",
+    "LastUpdateStatus": "Successful",
+    "PackageType": "Zip",
+    "Architectures": [
+     "x86_64"
+    ],
+    "EphemeralStorage": {
+     "Size": 512
+    },
+    "SnapStart": {
+     "ApplyOn": "None",
+     "OptimizationStatus": "Off"
+    },
+    "RuntimeVersionConfig": {
+     "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:f68bda84dcd0418d48747f0e789ab9f3930ed72858fdfbf058ff74ab270d8c52"
+    },
+    "LoggingConfig": {
+     "LogFormat": "Text",
+     "LogGroup": "/aws/lambda/ms-parity-rec-plain-fn"
+    }
+   },
+   "Code": {
+    "RepositoryType": "S3",
+    "Location": "<redacted>"
+   },
+   "Tags": {
+    "aws:cloudformation:stack-name": "ms-parity-rec-durable",
+    "aws:cloudformation:stack-id": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+    "purpose": "ministack-parity-recording",
+    "aws:cloudformation:logical-id": "Plain"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:02:16 GMT",
+    "content-type": "application/json",
+    "content-length": "3174",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.09
+ },
+ {
+  "label": "after update removing DurableConfig: GetFunctionConfiguration ms-parity-rec-plain-fn",
+  "op": "GetFunctionConfiguration",
+  "request": {
+   "FunctionName": "ms-parity-rec-plain-fn"
+  },
+  "response": {
+   "FunctionName": "ms-parity-rec-plain-fn",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-plain-fn",
+   "Runtime": "nodejs22.x",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Handler": "index.handler",
+   "CodeSize": 177,
+   "Description": "",
+   "Timeout": 3,
+   "MemorySize": 128,
+   "LastModified": "2026-12-14T20:01:38.158+0000",
+   "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+   "Version": "$LATEST",
+   "TracingConfig": {
+    "Mode": "PassThrough"
+   },
+   "RevisionId": "<uuid>",
+   "State": "Active",
+   "LastUpdateStatus": "Successful",
+   "PackageType": "Zip",
+   "Architectures": [
+    "x86_64"
+   ],
+   "EphemeralStorage": {
+    "Size": 512
+   },
+   "SnapStart": {
+    "ApplyOn": "None",
+    "OptimizationStatus": "Off"
+   },
+   "RuntimeVersionConfig": {
+    "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:f68bda84dcd0418d48747f0e789ab9f3930ed72858fdfbf058ff74ab270d8c52"
+   },
+   "LoggingConfig": {
+    "LogFormat": "Text",
+    "LogGroup": "/aws/lambda/ms-parity-rec-plain-fn"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:02:16 GMT",
+    "content-type": "application/json",
+    "content-length": "1424",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.1
+ },
+ {
+  "label": "update adding {300}",
+  "op": "UpdateStack",
+  "request": {
+   "StackName": "ms-parity-rec-durable",
+   "TemplateBody": "{\"Resources\": {\"Durable\": {\"Type\": \"AWS::Lambda::Function\", \"Properties\": {\"FunctionName\": \"ms-parity-rec-durable-fn\", \"Runtime\": \"nodejs22.x\", \"Handler\": \"index.handler\", \"Role\": \"arn:aws:iam::111111111111:role/ms-parity-rec-role\", \"Code\": {\"ZipFile\": \"exports.handler = async () => ({ ok: true });\"}, \"DurableConfig\": {\"ExecutionTimeout\": 300}}}, \"Plain\": {\"Type\": \"AWS::Lambda::Function\", \"Properties\": {\"FunctionName\": \"ms-parity-rec-plain-fn\", \"Runtime\": \"nodejs22.x\", \"Handler\": \"index.handler\", \"Role\": \"arn:aws:iam::111111111111:role/ms-parity-rec-role\", \"Code\": {\"ZipFile\": \"exports.handler = async () => ({ ok: true });\"}}}}, \"Outputs\": {\"DurableArn\": {\"Value\": {\"Fn::GetAtt\": [\"Durable\", \"Arn\"]}}}}"
+  },
+  "response": {
+   "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+   "OperationId": "<uuid>"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:02:16 GMT",
+    "content-type": "text/xml",
+    "content-length": "459",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.25
+ },
+ {
+  "label": "update adding {300} -> DescribeStacks",
+  "op": "DescribeStacks",
+  "request": {
+   "StackName": "ms-parity-rec-durable"
+  },
+  "response": {
+   "Stacks": [
+    {
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "StackName": "ms-parity-rec-durable",
+     "CreationTime": "2026-12-14T20:01:32.217000+00:00",
+     "LastUpdatedTime": "2026-12-14T20:02:16.354000+00:00",
+     "RollbackConfiguration": {},
+     "StackStatus": "UPDATE_COMPLETE",
+     "DisableRollback": false,
+     "NotificationARNs": [],
+     "Outputs": [
+      {
+       "OutputKey": "DurableArn",
+       "OutputValue": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable-fn"
+      }
+     ],
+     "Tags": [
+      {
+       "Key": "purpose",
+       "Value": "ministack-parity-recording"
+      }
+     ],
+     "EnableTerminationProtection": false,
+     "DriftInformation": {
+      "StackDriftStatus": "NOT_CHECKED"
+     },
+     "LastOperations": [
+      {
+       "OperationType": "UPDATE_STACK",
+       "OperationId": "<uuid>"
+      }
+     ]
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:02:31 GMT",
+    "content-type": "text/xml",
+    "content-length": "1744",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.05
+ },
+ {
+  "label": "update adding {300} -> DescribeStackResources",
+  "op": "DescribeStackResources",
+  "request": {
+   "StackName": "ms-parity-rec-durable"
+  },
+  "response": {
+   "StackResources": [
+    {
+     "StackName": "ms-parity-rec-durable",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "LogicalResourceId": "Durable",
+     "PhysicalResourceId": "ms-parity-rec-durable-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:02:27.817000+00:00",
+     "ResourceStatus": "UPDATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    },
+    {
+     "StackName": "ms-parity-rec-durable",
+     "StackId": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+     "LogicalResourceId": "Plain",
+     "PhysicalResourceId": "ms-parity-rec-plain-fn",
+     "ResourceType": "AWS::Lambda::Function",
+     "Timestamp": "2026-12-14T20:01:44.654000+00:00",
+     "ResourceStatus": "CREATE_COMPLETE",
+     "DriftInformation": {
+      "StackResourceDriftStatus": "NOT_CHECKED"
+     }
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:02:31 GMT",
+    "content-type": "text/xml",
+    "content-length": "1646",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.08
+ },
+ {
+  "label": "after update adding {300}: GetFunction ms-parity-rec-durable-fn",
+  "op": "GetFunction",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable-fn"
+  },
+  "response": {
+   "Configuration": {
+    "FunctionName": "ms-parity-rec-durable-fn",
+    "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable-fn",
+    "Runtime": "nodejs22.x",
+    "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+    "Handler": "index.handler",
+    "CodeSize": 177,
+    "Description": "",
+    "Timeout": 3,
+    "MemorySize": 128,
+    "LastModified": "2026-12-14T20:02:21.000+0000",
+    "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+    "Version": "$LATEST",
+    "VpcConfig": {
+     "SubnetIds": [],
+     "SecurityGroupIds": [],
+     "VpcId": "",
+     "Ipv6AllowedForDualStack": false
+    },
+    "TracingConfig": {
+     "Mode": "PassThrough"
+    },
+    "RevisionId": "<uuid>",
+    "State": "Active",
+    "LastUpdateStatus": "Successful",
+    "PackageType": "Zip",
+    "Architectures": [
+     "x86_64"
+    ],
+    "EphemeralStorage": {
+     "Size": 512
+    },
+    "SnapStart": {
+     "ApplyOn": "None",
+     "OptimizationStatus": "Off"
+    },
+    "RuntimeVersionConfig": {
+     "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:2cedb995c1f027f27a0d12d75f8108b19def10a022e14407d9f601baf23d5cff"
+    },
+    "LoggingConfig": {
+     "LogFormat": "JSON",
+     "ApplicationLogLevel": "INFO",
+     "SystemLogLevel": "INFO",
+     "LogGroup": "/aws/lambda/ms-parity-rec-durable-fn"
+    },
+    "DurableConfig": {
+     "RetentionPeriodInDays": 14,
+     "ExecutionTimeout": 300
+    }
+   },
+   "Code": {
+    "RepositoryType": "S3",
+    "Location": "<redacted>"
+   },
+   "Tags": {
+    "aws:cloudformation:stack-name": "ms-parity-rec-durable",
+    "aws:cloudformation:stack-id": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+    "purpose": "ministack-parity-recording",
+    "aws:cloudformation:logical-id": "Durable"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:02:31 GMT",
+    "content-type": "application/json",
+    "content-length": "3325",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.1
+ },
+ {
+  "label": "after update adding {300}: GetFunctionConfiguration ms-parity-rec-durable-fn",
+  "op": "GetFunctionConfiguration",
+  "request": {
+   "FunctionName": "ms-parity-rec-durable-fn"
+  },
+  "response": {
+   "FunctionName": "ms-parity-rec-durable-fn",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-durable-fn",
+   "Runtime": "nodejs22.x",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Handler": "index.handler",
+   "CodeSize": 177,
+   "Description": "",
+   "Timeout": 3,
+   "MemorySize": 128,
+   "LastModified": "2026-12-14T20:02:21.000+0000",
+   "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+   "Version": "$LATEST",
+   "VpcConfig": {
+    "SubnetIds": [],
+    "SecurityGroupIds": [],
+    "VpcId": "",
+    "Ipv6AllowedForDualStack": false
+   },
+   "TracingConfig": {
+    "Mode": "PassThrough"
+   },
+   "RevisionId": "<uuid>",
+   "State": "Active",
+   "LastUpdateStatus": "Successful",
+   "PackageType": "Zip",
+   "Architectures": [
+    "x86_64"
+   ],
+   "EphemeralStorage": {
+    "Size": 512
+   },
+   "SnapStart": {
+    "ApplyOn": "None",
+    "OptimizationStatus": "Off"
+   },
+   "RuntimeVersionConfig": {
+    "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:2cedb995c1f027f27a0d12d75f8108b19def10a022e14407d9f601baf23d5cff"
+   },
+   "LoggingConfig": {
+    "LogFormat": "JSON",
+    "ApplicationLogLevel": "INFO",
+    "SystemLogLevel": "INFO",
+    "LogGroup": "/aws/lambda/ms-parity-rec-durable-fn"
+   },
+   "DurableConfig": {
+    "RetentionPeriodInDays": 14,
+    "ExecutionTimeout": 300
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:02:32 GMT",
+    "content-type": "application/json",
+    "content-length": "1575",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.13
+ },
+ {
+  "label": "after update adding {300}: GetFunction ms-parity-rec-plain-fn",
+  "op": "GetFunction",
+  "request": {
+   "FunctionName": "ms-parity-rec-plain-fn"
+  },
+  "response": {
+   "Configuration": {
+    "FunctionName": "ms-parity-rec-plain-fn",
+    "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-plain-fn",
+    "Runtime": "nodejs22.x",
+    "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+    "Handler": "index.handler",
+    "CodeSize": 177,
+    "Description": "",
+    "Timeout": 3,
+    "MemorySize": 128,
+    "LastModified": "2026-12-14T20:01:38.158+0000",
+    "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+    "Version": "$LATEST",
+    "TracingConfig": {
+     "Mode": "PassThrough"
+    },
+    "RevisionId": "<uuid>",
+    "State": "Active",
+    "LastUpdateStatus": "Successful",
+    "PackageType": "Zip",
+    "Architectures": [
+     "x86_64"
+    ],
+    "EphemeralStorage": {
+     "Size": 512
+    },
+    "SnapStart": {
+     "ApplyOn": "None",
+     "OptimizationStatus": "Off"
+    },
+    "RuntimeVersionConfig": {
+     "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:f68bda84dcd0418d48747f0e789ab9f3930ed72858fdfbf058ff74ab270d8c52"
+    },
+    "LoggingConfig": {
+     "LogFormat": "Text",
+     "LogGroup": "/aws/lambda/ms-parity-rec-plain-fn"
+    }
+   },
+   "Code": {
+    "RepositoryType": "S3",
+    "Location": "<redacted>"
+   },
+   "Tags": {
+    "aws:cloudformation:stack-name": "ms-parity-rec-durable",
+    "aws:cloudformation:stack-id": "arn:aws:cloudformation:us-east-1:111111111111:stack/ms-parity-rec-durable/<uuid>",
+    "purpose": "ministack-parity-recording",
+    "aws:cloudformation:logical-id": "Plain"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:02:32 GMT",
+    "content-type": "application/json",
+    "content-length": "3160",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.12
+ },
+ {
+  "label": "after update adding {300}: GetFunctionConfiguration ms-parity-rec-plain-fn",
+  "op": "GetFunctionConfiguration",
+  "request": {
+   "FunctionName": "ms-parity-rec-plain-fn"
+  },
+  "response": {
+   "FunctionName": "ms-parity-rec-plain-fn",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-plain-fn",
+   "Runtime": "nodejs22.x",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Handler": "index.handler",
+   "CodeSize": 177,
+   "Description": "",
+   "Timeout": 3,
+   "MemorySize": 128,
+   "LastModified": "2026-12-14T20:01:38.158+0000",
+   "CodeSha256": "BxzVsN4RxD9bWyTUphU/nb3BTT+zygqey3fpRHyKF1M=",
+   "Version": "$LATEST",
+   "TracingConfig": {
+    "Mode": "PassThrough"
+   },
+   "RevisionId": "<uuid>",
+   "State": "Active",
+   "LastUpdateStatus": "Successful",
+   "PackageType": "Zip",
+   "Architectures": [
+    "x86_64"
+   ],
+   "EphemeralStorage": {
+    "Size": 512
+   },
+   "SnapStart": {
+    "ApplyOn": "None",
+    "OptimizationStatus": "Off"
+   },
+   "RuntimeVersionConfig": {
+    "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:f68bda84dcd0418d48747f0e789ab9f3930ed72858fdfbf058ff74ab270d8c52"
+   },
+   "LoggingConfig": {
+    "LogFormat": "Text",
+    "LogGroup": "/aws/lambda/ms-parity-rec-plain-fn"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:02:32 GMT",
+    "content-type": "application/json",
+    "content-length": "1424",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.14
+ },
+ {
+  "label": "delete stack",
+  "op": "DeleteStack",
+  "request": {
+   "StackName": "ms-parity-rec-durable"
+  },
+  "response": {},
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "strict-transport-security": "max-age=47304000; includeSubDomains",
+    "cache-control": "no-store, no-cache",
+    "date": "Mon, 14 Dec 2026 20:02:32 GMT",
+    "content-type": "text/xml",
+    "content-length": "212",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.22
+ }
+]

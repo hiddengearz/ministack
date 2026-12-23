@@ -30,12 +30,11 @@ logger = logging.getLogger("rds-data")
 _transactions: dict = {}
 _lock = threading.Lock()
 
-# AWS cancels a Data API call that has not finished within 45 seconds and
-# returns StatementTimeoutException; ExecuteStatement's continueAfterTimeout
-# leaves the statement running. Calls run off the event loop, so a statement
-# waiting on a lock holds one worker thread, not the whole gateway.
-# https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/data-api-timeouts.html
+# The staging ExecuteStatement captures time out after about 49 seconds.
+# Other Data API calls keep the existing deadline.
 STATEMENT_TIMEOUT_SECONDS = 45
+EXECUTE_TIMEOUT_SECONDS = 49
+_POSTGRES_ENGINES = ("postgres", "aurora-postgresql")
 
 # The running call's database connection id and how to cancel its statement,
 # set by _track from the worker thread and read by handle_request on timeout.
@@ -55,6 +54,14 @@ _stub_grants = AccountRegionScopedDict()      # cluster_id -> {username -> list 
 
 def _error(code, message, status=400):
     return error_response_json(code, message, status)
+
+
+def _execute_error(code, message, **fields):
+    namespace = "com.amazon.coral.validate" if code == "ValidationException" else "com.amazon.rdsdataservice"
+    return 400, {
+        "Content-Type": "application/json",
+        "x-amzn-errortype": f"{code}:http://internal.amazon.com/coral/{namespace}/",
+    }, json.dumps({"message": message, **fields}, ensure_ascii=False, separators=(",", ":")).encode()
 
 
 def _transient_database_error(message):
@@ -432,11 +439,13 @@ def _get_secret_credentials(secret_arn):
     return _credentials_from_secret(secret)
 
 
-def _require_secret_credentials(secret_arn):
+def _require_secret_credentials(secret_arn, *, execute=False):
     from ministack.services import secretsmanager
 
     _name, secret = secretsmanager._resolve(secret_arn, use_arn_scope=True)
     if not secret:
+        if execute:
+            return None, None, _execute_error("SecretsErrorException", f"The secret {secret_arn} wasn't found.")
         return None, None, _error(
             "SecretsErrorException",
             f"Secret not found for ARN: {secret_arn}",
@@ -573,7 +582,7 @@ def _column_metadata(description, engine):
     for col in description:
         name = col[0]
         type_code = col[1]
-        metadata.append({
+        entry = {
             "arrayBaseColumnType": 0,
             "isAutoIncrement": False,
             "isCaseSensitive": True,
@@ -588,8 +597,23 @@ def _column_metadata(description, engine):
             "tableName": "",
             "type": type_code if isinstance(type_code, int) else 12,
             "typeName": "VARCHAR",
-        })
+        }
+        # PostgreSQL exposes type OIDs through DB-API. The Data API reports the
+        # JDBC type, name and metadata for these types in the staging capture.
+        if engine in _POSTGRES_ENGINES and type_code in _POSTGRES_COLUMN_TYPES:
+            jdbc_type, type_name, signed, case_sensitive, precision, scale = _POSTGRES_COLUMN_TYPES[type_code]
+            entry.update(type=jdbc_type, typeName=type_name, isSigned=signed, isCaseSensitive=case_sensitive,
+                         precision=precision, scale=scale)
+        metadata.append(entry)
     return metadata
+
+
+_POSTGRES_COLUMN_TYPES = {
+    16: (-7, "bool", False, False, 1, 0),
+    23: (4, "int4", True, False, 10, 0),
+    25: (12, "text", False, True, 2147483647, 0),
+    701: (8, "float8", True, False, 17, 17),
+}
 
 
 # A :name placeholder: a colon (not part of a "::" cast) followed by a word
@@ -675,16 +699,25 @@ async def handle_request(method, path, headers, body, query_params):
         work = asyncio.ensure_future(run_offloop(handler, data))
     finally:
         _current_call.reset(token)
-    done, _pending = await asyncio.wait({work}, timeout=STATEMENT_TIMEOUT_SECONDS)
+    execute = handler is _execute_statement
+    timeout = EXECUTE_TIMEOUT_SECONDS if execute else STATEMENT_TIMEOUT_SECONDS
+    done, _pending = await asyncio.wait({work}, timeout=timeout)
     if work in done:
         return work.result()
-    if not (handler is _execute_statement and data.get("continueAfterTimeout")):
+    continuing = execute and data.get("continueAfterTimeout")
+    if not continuing:
         cancel = call.get("cancel")
         if cancel:
             try:
                 await run_offloop(cancel)
             except Exception as exc:
                 logger.warning("Cancelling a timed-out Data API statement failed: %s", exc)
+    if execute:
+        return _execute_error(
+            "StatementTimeoutException",
+            "Request timed out" if continuing else "canceling statement due to statement timeout",
+            dbConnectionId=call.get("connection_id", 0) if continuing else 0,
+        )
     extra = {}
     if call.get("connection_id") is not None:
         extra["dbConnectionId"] = call["connection_id"]
@@ -740,8 +773,13 @@ def _execute_statement(data):
     if endpoint_error:
         return endpoint_error
     if not instance:
+        if cluster is None and not engine:
+            try:
+                parse_arn(resource_arn)
+            except ArnParseError:
+                return _execute_error("ValidationException", f"Invalid cluster arn: {resource_arn}")
         return _missing_target_error(resource_arn, engine, cluster)
-    secret_user, password, secret_error = _require_secret_credentials(secret_arn)
+    secret_user, password, secret_error = _require_secret_credentials(secret_arn, execute=True)
     if secret_error:
         return secret_error
 
@@ -779,15 +817,18 @@ def _execute_statement(data):
         cursor.execute(exec_sql, params or None)
 
         updated = max(cursor.rowcount, 0)
-        if engine in ("postgres", "aurora-postgresql"):
+        postgres = engine in _POSTGRES_ENGINES
+        pg_select = False
+        if postgres:
             status = getattr(cursor, "statusmessage", None)
             command = status.split()[:1] if isinstance(status, str) else []
             # psycopg2 counts returned rows for SELECT, not affected rows.
             # Use the command tag, not SQL text or description: DML RETURNING
             # also returns rows. This is not an audit of side effects in CTEs.
-            if command == ["SELECT"]:
+            pg_select = command == ["SELECT"]
+            if pg_select:
                 updated = 0
-        mysql_result_set = engine not in ("postgres", "aurora-postgresql") and cursor.description
+        mysql_result_set = not postgres and cursor.description
         if mysql_result_set:
             # PyMySQL counts returned rows; AWS reports 0 for a SELECT.
             updated = 0
@@ -796,10 +837,14 @@ def _execute_statement(data):
             "numberOfRecordsUpdated": updated,
             "generatedFields": _generated_fields(cursor, engine),
         }
-        if mysql_result_set and not response["generatedFields"]:
+        if pg_select or (mysql_result_set and not response["generatedFields"]):
             del response["generatedFields"]
 
-        if cursor.description:
+        if pg_select and cursor.description and data.get("formatRecordsAs") == "JSON":
+            names = [column[0] for column in cursor.description]
+            rows = [dict(zip(names, row)) for row in cursor.fetchall()]
+            response["formattedRecords"] = json.dumps(rows, ensure_ascii=False, separators=(",", ":"), default=str)
+        elif cursor.description:
             rows = cursor.fetchall()
             records = []
             for row in rows:
@@ -817,7 +862,7 @@ def _execute_statement(data):
         if own_conn:
             conn.close()
 
-        return json_response(response)
+        return json_response(response, content_type="application/json") if pg_select else json_response(response)
 
     except ImportError as e:
         if own_conn and conn:
@@ -826,6 +871,12 @@ def _execute_statement(data):
     except Exception as e:
         if own_conn and conn:
             conn.close()
+        diag = getattr(e, "diag", None)
+        if engine in _POSTGRES_ENGINES and diag is not None and e.pgcode:
+            message = f"{diag.severity}: {diag.message_primary}"
+            if diag.statement_position:
+                message += f"; Position: {diag.statement_position}"
+            return _execute_error("DatabaseErrorException", f"{message}; SQLState: {e.pgcode}")
         return _sql_execution_error(e, cluster)
 
 
