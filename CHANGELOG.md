@@ -10,6 +10,66 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ### Added
 - **CodeArtifact — domains, repositories and the CloudFormation types** — a stack with `AWS::CodeArtifact::Domain` or `AWS::CodeArtifact::Repository` failed with "Unrecognized resource types". Both are now provisioned (`Ref` is the ARN; a domain has `Arn`, `Name`, `Owner` and `EncryptionKey`, a repository `Arn`, `Name`, `DomainName` and `DomainOwner`), with `Upstreams`, `ExternalConnections`, `Description` and `Tags` updating in place and the names and the encryption key requiring replacement. The API answers `CreateDomain`, `DescribeDomain`, `ListDomains`, `DeleteDomain` (refused with `ConflictException` while the domain holds repositories), `CreateRepository`, `DescribeRepository`, `ListRepositories`, `ListRepositoriesInDomain`, `UpdateRepository`, `DeleteRepository`, `AssociateExternalConnection`, `DisassociateExternalConnection`, `GetAuthorizationToken` and the three tag operations. Control plane only: no package registry is served, so installing through a repository does not work, and resource policies (`PermissionsPolicyDocument`) fail the resource. A repository takes one external connection (a second is a `ValidationException`; associating the same one again succeeds), a domain without `EncryptionKey` reports one shared AWS managed key ARN per account and region, and `DescribeDomain` omits `s3BucketArn` because AWS's service-owned asset bucket does not exist here.
 
+## [1.6.4] — 2026-12-22
+
+### Fixed
+- **API Gateway — `AWS_IAM` caller account** — an `AWS_IAM` proxy event called by an assumed role from another account had the API owner's account in `requestContext.identity.accountId`. It now has the caller's account. Contributed by @kharabasz.
+- **Application Auto Scaling — ECS service capacity** — `RegisterScalableTarget` now moves an ECS service's `desiredCount` into the new `MinCapacity` and `MaxCapacity` range, starting or stopping its tasks. Contributed by @kharabasz.
+- **Cognito — `prompt` on managed login** — on a `ManagedLoginVersion` 2 domain, `prompt=login` now shows the sign-in again despite a live session, and `prompt=none` without a session redirects with `error=login_required`. The classic hosted UI still ignores `prompt`. Reported by @kjdev.
+- **EventBridge Scheduler — one-time schedules fire again** — an `at()` schedule that had fired never fired again after `/_ministack/reset`, delete and re-create (API or CloudFormation), or an update to another time. Contributed by @jankreimeier.
+- **EventBridge Scheduler — `rate()` schedules run right away** — a new `rate()` schedule now runs at once, or at its `StartDate`, instead of one interval later, and an update to another expression starts it over. Contributed by @jankreimeier.
+- **EventBridge Scheduler — schedules after a restart** — with `PERSIST_STATE=1`, a completed one-time schedule ran again after each restart and every `rate()` schedule ran at once. Their last run is now saved. Contributed by @jankreimeier.
+- **S3 Tables — `CreateTable` writes the first metadata file** — `GetObject` on a new table's `metadataLocation` answered `NoSuchKey`. `CreateTable` with `metadata` now writes the file, with its `partitionSpec` and `writeOrder`, and a table created without `metadata` has no `metadataLocation` until its first commit. Reported by @anatollius.
+- **Secrets Manager — versions without a staging label** — a version that lost its last label was deleted, so reading it by `VersionId` or moving a label back to it answered `ResourceNotFoundException`. It is now kept, listed only with `IncludeDeprecated`, and a `PutSecretValue` repeating its token and value labels it again. Contributed by @kharabasz.
+
+## [1.6.3] — 2026-12-17
+
+### Added
+- **ELBv2 — mutual TLS** — trust stores (`CreateTrustStore`, `DescribeTrustStores`, `ModifyTrustStore`, `DeleteTrustStore`, `DescribeTrustStoreAssociations`, `GetTrustStoreCaCertificatesBundle`), with the CA bundle read from MiniStack's S3. An HTTPS listener in `verify` mode checks the client certificate against its trust store and forwards the `X-Amzn-Mtls-Clientcert-*` headers. Contributed by @himangshuj.
+- **EventBridge Pipes — event bus targets** — a pipe with an event bus `Target` now delivers its DynamoDB stream records, one `PutEvents` per batch (`BatchSize` up to 10), with `Source`, `DetailType`, `Resources`, `Time` and `EndpointId` from `EventBridgeEventBusParameters`, fixed or as JSON paths into the record. Contributed by @kbcralphs.
+- **EventBridge Pipes — `FilterCriteria` and `InputTemplate`** — records no filter matches are dropped without counting toward the batch, and an event bus target's `detail` is the `InputTemplate` with its `<$.path>` and `<aws.pipes.*>` placeholders filled in. Contributed by @kbcralphs.
+- **CloudFormation — `AWS::Kinesis::ResourcePolicy`** — the resource puts its policy on the stream or consumer through Kinesis `PutResourcePolicy`, updates it in place and deletes it with the resource. Contributed by @kbcralphs.
+- **KMS — ML-DSA keys** — `ML_DSA_44`, `ML_DSA_65` and `ML_DSA_87` keys sign and verify with `ML_DSA_SHAKE_256`, and `GetPublicKey` returns the key. They need `cryptography` 48 or later, which the Docker image has. Reported by @aldex32.
+- **OpenSearch — `DescribeDryRunProgress`** — `UpdateDomainConfig` with `DryRunMode` `Verbose` returns `DryRunProgressStatus`, and `DescribeDryRunProgress` returns its results.
+
+### Fixed
+- **OpenSearch — `UpdateDomainConfig` merge and `DryRun`** — a partial update replaced whole option blocks, and `DryRun` changed the domain. Updates now merge, a dry run returns `DryRunResults` without changing anything, `DomainStatus` has `DomainProcessingStatus`, and missing-domain tag and progress calls answer 400. Contributed by @Areson.
+- **OpenSearch — domain defaults and EBS limits** — domains carry the default `AdvancedOptions` and gp3 `Iops` 3000 and `Throughput` 125, and a volume size outside the instance type's limits answers 409 `LimitExceededException`.
+- **ELBv2 — caller-sent `X-Amzn-Mtls-*` headers** — a caller could send them and the target received them as if verified. They are now dropped on every listener. Contributed by @himangshuj.
+- **ELBv2 — listener mutual TLS checks** — `CreateListener` and `ModifyListener` refuse `verify` without a trust store, `passthrough` or `off` with one, and mutual TLS on an HTTP listener. Contributed by @himangshuj.
+- **CloudFormation — `AWS::Pipes::Pipe` parameters** — a pipe from a template kept only its `StartingPosition`. It now keeps every property, and a request Pipes refuses fails the resource. Contributed by @kbcralphs.
+- **CloudFormation — `AWS::Kinesis::Stream` `StreamEncryption`** — the property was ignored. Streams now take its `EncryptionType` and `KeyId`, and a stack update adds, changes or removes encryption in place. Contributed by @kbcralphs.
+- **CloudFormation — `AWS::OpenSearchService::Domain` with an engine image not pulled yet** — the resource completed while the engine was still starting, so `DomainEndpoint` was a placeholder. It now completes once the domain stops processing. Contributed by @kbcralphs.
+- **Step Functions — `aws-sdk:opensearch` tasks** — they failed with `States.Runtime` and now run, with `OpenSearch.<ErrorCode>` errors. Contributed by @Areson.
+- **Step Functions — `aws-sdk:applicationautoscaling` tasks** — they failed with `States.Runtime` and now run, with `ApplicationAutoScaling.<ErrorCode>` errors. Reported by @jayjanssen.
+- **Aurora DSQL — `CREATE DOMAIN`** — with `DSQL_STRICT=1` it was refused. Domains now work, including as column types, and the clauses DSQL refuses answer `0A000`. Reported by @carpet-monster.
+- **Aurora DSQL — DDL errors in a transaction** — a second DDL statement now answers `0A000` "multiple ddl statements not supported in a transaction", and DDL after DML `0A000` "ddl and dml are not supported in the same transaction".
+- **AppSync — JS resolver sandbox** — resolver code could reach the Node worker's `process` through the objects its sandbox was built from. The sandbox now holds only objects created inside it, `eval` and `Function` are off, and `import()` is refused. Reported by @0xGenesi.
+- **Athena — DuckDB file access** — a query could read and write any file the MiniStack process can. It now reaches only the caller's S3 data and the files MiniStack copies for that query. Reported by @0xGenesi.
+- **ECS — task role credentials under `USE_SSL=1`** — a task's request to `169.254.170.2` was never answered, so the SDK found no credentials. The relay now answers it. Reported by @kharabasz.
+- **EventBridge — `PutEvents` with the `EndpointId` of a deleted global endpoint** — the events were delivered as if no `EndpointId` had been given. Now it answers 500 `InternalFailure` and delivers nothing. Contributed by @kharabasz.
+
+## [1.6.2] — 2026-12-15
+
+### Added
+- **Cognito — `GetUserAuthFactors`, `AdminGetUserAuthFactors`, `ListWebAuthnCredentials`** — return `ConfiguredUserAuthFactors` (`PASSWORD`, `EMAIL_OTP` for any `email` attribute, `SOFTWARE_TOKEN` once a TOTP code is verified) with the MFA settings, and an empty `Credentials` list. `VerifySoftwareToken` with an access token no longer turns TOTP on; it stays off until `SetUserMFAPreference`.
+- **Auto Scaling — `SetInstanceProtection`** — `terraform destroy` of a group with `protect_from_scale_in = true` failed with `InvalidAction`. It now sets `ProtectedFromScaleIn` on the group's instances, and scale-in keeps protected instances until their protection is removed. Contributed by @kharabasz.
+- **Application Auto Scaling — `ListTagsForResource`** — Terraform's `aws_appautoscaling_target` failed with `UnknownOperationException`. It now returns the target's tags, and an unknown ARN answers `ResourceNotFoundException` "Scalable Target not found". Contributed by @kharabasz.
+
+### Changed
+- **ECS — task role credentials** — a task with a `taskRoleArn` got random keys tied to no role. It now gets an STS session for its role (`assumed-role/<role>/<task id>`), renewed before it expires and dropped when the task stops. `awsvpc` and `bridge` tasks read it from `169.254.170.2` through `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`; `host` tasks keep `AWS_CONTAINER_CREDENTIALS_FULL_URI`.
+
+### Fixed
+- **Lambda — SnapStart versions, state reasons and Docker code mounts** — a SnapStart version reported `LastUpdateStatus` while `Pending` and after `Failed`; it now has none until `Active`. With Docker running the function, a failing init left the version `Active`; Python, Java and .NET now init once at publish, and a failing init ends `Failed` with `FunctionError` and "An error occurred during function initialization." An `Active` function no longer reports empty `StateReason`, `StateReasonCode`, `LastUpdateStatusReason` and `LastUpdateStatusReasonCode`, and code Docker Desktop refused to bind-mount ("bind source path does not exist") is copied in. Contributed by @kharabasz.
+- **SQS — `RedrivePolicy` refused by the DLQ's `byQueue` `RedriveAllowPolicy`** — it was stored and messages moved into the DLQ. `CreateQueue` and `SetQueueAttributes` now refuse it with `InvalidParameterValueException` (400) and the AWS message. Contributed by @kharabasz.
+- **Step Functions — `events:putEvents` with a role that has no policy** — under `AUTH=true` only an explicit deny failed the task. A role with no allowing policy now fails it with `EventBridge.AmazonEventBridgeException` "... because no identity-based policy allows the events:PutEvents action", and Catch and Retry apply. Contributed by @kharabasz.
+- **EventBridge — event bus or Step Functions target whose role is denied** — under `AUTH=true` the event was dropped or the execution started anyway. Both now start nothing and send the event to the target's dead-letter queue with `ERROR_CODE` `NO_PERMISSIONS` and AWS's `ERROR_MESSAGE`. Contributed by @kharabasz.
+- **AppConfig — deployment key disabled or pending deletion** — `GetLatestConfiguration` kept serving the hosted configuration. It now answers 400 `BadRequestException` "Misconfigured resources required to decrypt configuration" until the key is enabled; the profile's key does not matter. Contributed by @kharabasz.
+- **ELBv2 — a `lambda` target group holds one target** — `RegisterTargets` added a second function. It now answers 400 `TooManyTargets` "The maximum number of targets on target group '<arn>' has been reached". Contributed by @kharabasz.
+- **IAM — the permission checked for REST services under `AUTH=true`** — an `Action` parameter or `X-Amz-Target` header replaced the action derived from the method and path, so a `PutObject` could pass as `s3:ListAllMyBuckets`. REST services now ignore both. Reported by @hiddengearz.
+- **MWAA — an Airflow container that starts after its environment is gone** — a `DeleteEnvironment` or reset during the start left the container running. The start now removes its container, volumes and host port. Contributed by @kharabasz.
+- **TLS — the generated certificate is readable by other users** — under `USE_SSL=1`, `server.crt`, `ca-bundle.pem` and `truststore.p12` were `0600`, so a non-root container could not use them through `AWS_CA_BUNDLE`. They are now `0644`; `server.key` stays `0600`. Reported by @tt4g.
+
 ## [1.6.1] — 2026-12-10
 
 ### Added
