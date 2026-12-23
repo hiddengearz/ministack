@@ -20,6 +20,7 @@ real AWS hop-limit-1, IMDSv2-only instances.
 import json
 import os
 import secrets
+import threading
 import time
 
 from ministack.core.responses import get_account_id, get_region, new_uuid
@@ -42,10 +43,87 @@ _INSTANCE_PROFILE_ID = (
 )
 
 _tokens: dict[str, float] = {}
+_task_credentials: dict[str, dict] = {}  # credentials id of an ECS task -> its role session
 
 
 def reset():
     _tokens.clear()
+    for cred_id in list(_task_credentials):
+        unregister_task_credentials(cred_id)
+
+
+_TASK_CREDENTIALS_TTL = 3600
+_TASK_CREDENTIALS_RENEW = 900  # a fetch inside the last 15 minutes gets the next keys
+
+
+def register_task_credentials(cred_id: str, task_arn: str, role_arn: str) -> None:
+    """Give an ECS task its role session at /v2/credentials/<cred_id>, registered with STS like Lambda's role."""
+    _task_credentials[cred_id] = {"TaskArn": task_arn, "RoleArn": role_arn, "keys": []}
+    _issue_task_session(_task_credentials[cred_id])
+
+
+def _issue_task_session(record: dict) -> None:
+    from ministack.services import sts as sts_svc
+
+    role_arn = record["RoleArn"]
+    role_name = role_arn.rsplit("/", 1)[-1]
+    session_name = record["TaskArn"].rsplit("/", 1)[-1]
+    record.update(
+        AccessKeyId=_gen_session_access_key(),
+        SecretAccessKey=_gen_secret(),
+        Token=_gen_session_token(),
+        Expiration=int(time.time()) + _TASK_CREDENTIALS_TTL,
+    )
+    record["keys"].append(record["AccessKeyId"])
+    sts_svc.register_session(record["AccessKeyId"], {
+        "Arn": f"arn:aws:sts::{role_arn.split(':')[4]}:assumed-role/{role_name}/{session_name}",
+        "UserId": f"{role_name}:{session_name}",
+        "SecretAccessKey": record["SecretAccessKey"],
+        "SessionToken": record["Token"],
+        "Expiration": record["Expiration"],
+    })
+
+
+def unregister_task_credentials(cred_id: str) -> None:
+    from ministack.services import sts as sts_svc
+
+    record = _task_credentials.pop(cred_id, None)
+    for key in (record or {}).get("keys", []):
+        sts_svc._sessions.pop(key, None)
+
+
+_plain_server = None
+_plain_lock = threading.Lock()
+
+
+def plain_credentials_port(bind_host: str) -> int:
+    """A plain-HTTP listener serving only /v2/credentials/<id>, which SDKs fetch over http while a USE_SSL
+    gateway speaks only https; started once, returns its port."""
+    global _plain_server
+    with _plain_lock:
+        if _plain_server is None:
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+            class _Handler(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    path = self.path.split("?", 1)[0].rstrip("/")
+                    record = _task_credentials.get(path[len("/v2/credentials/"):]) \
+                        if path.startswith("/v2/credentials/") else None
+                    status, headers, body = _json_resp(_ecs_task_credentials_doc(record)) if record else _not_found()
+                    self.send_response(status)
+                    for name, value in headers.items():
+                        self.send_header(name, value)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args):
+                    pass
+
+            _plain_server = ThreadingHTTPServer((bind_host, 0), _Handler)
+            _plain_server.daemon_threads = True
+            threading.Thread(target=_plain_server.serve_forever, daemon=True, name="ecs-task-credentials").start()
+        return _plain_server.server_address[1]
 
 
 def _text(body: str, status: int = 200):
@@ -109,20 +187,16 @@ def _credentials_doc() -> dict:
     }
 
 
-def _ecs_task_credentials_doc() -> dict:
-    """ECS task IAM role credentials document shape (`/v2/credentials/<uuid>`).
-
-    Strict per AWS docs: AccessKeyId, SecretAccessKey, Token, Expiration, RoleArn.
-    No Code / Type / LastUpdated — those are EC2 IMDS-only and confuse strict
-    consumers that distinguish the two endpoints (e.g. some Go SDK behaviour
-    around iam.RoleName extraction).
-    """
+def _ecs_task_credentials_doc(record: dict) -> dict:
+    """ECS task role document: AccessKeyId, SecretAccessKey, Token, Expiration, RoleArn (no IMDS-only fields)."""
+    if time.time() > record["Expiration"] - _TASK_CREDENTIALS_RENEW:
+        _issue_task_session(record)
     return {
-        "AccessKeyId": _gen_session_access_key(),
-        "SecretAccessKey": _gen_secret(),
-        "Token": _gen_session_token(),
-        "Expiration": _future(3600),
-        "RoleArn": f"arn:aws:iam::{get_account_id()}:role/ministack-ecs-task-role",
+        "AccessKeyId": record["AccessKeyId"],
+        "SecretAccessKey": record["SecretAccessKey"],
+        "Token": record["Token"],
+        "Expiration": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(record["Expiration"])),
+        "RoleArn": record["RoleArn"],
     }
 
 
@@ -167,7 +241,8 @@ async def handle_request(method, path, headers, body, query_params):
     if path.startswith("/v2/credentials/"):
         if method != "GET":
             return _text("Method Not Allowed", 405)
-        return _json_resp(_ecs_task_credentials_doc())
+        record = _task_credentials.get(path[len("/v2/credentials/"):])
+        return _json_resp(_ecs_task_credentials_doc(record)) if record else _not_found()
 
     if path.startswith("/latest/api/token"):
         if method != "PUT":
