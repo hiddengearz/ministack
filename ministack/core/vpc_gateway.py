@@ -272,11 +272,10 @@ async def _route(ep, method, path, headers, body, params, request_id, raw_path, 
         # Every Docker client starts with this version check. It names no repository, so no policy covers it.
         ping = method in ("GET", "HEAD") and path.rstrip("/") == "/v2"
         key, checks = ecr.endpoint_access_key(headers), _registry_checks(method, path, params)
-        allowed = ping or (bool(checks) and allows(doc, key, checks, verify=True))
-        # Docker sends its saved login only after this challenge, so it can't depend on AUTH.
-        if not key and (app.AUTH or ping or not allowed):
+        # A private registry needs a login whatever AUTH says, and Docker sends its saved one only after this.
+        if not key:
             return 401, {"WWW-Authenticate": 'Basic realm="ecr"', "Docker-Distribution-Api-Version": "registry/2.0"}, b""
-        if not allowed:
+        if not ping and (not checks or not allows(doc, key, checks, verify=True)):
             return DENIED
         if app.AUTH and any(iam_evaluator.enforce(key, action, "ecr", get_region(), resource_arn=arn)
                             for action, arn in checks):

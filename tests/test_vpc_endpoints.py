@@ -473,13 +473,13 @@ def test_access_point_needs_both_resources(vpc, monkeypatch):
 
 
 @pytest.mark.auth_contract
-def test_registry_needs_a_caller_with_auth(vpc, auth_enabled):
+def test_registry_needs_a_login(vpc):
     from ministack.core.responses import get_account_id
     args = (vpc, "ecr.dkr", f"{get_account_id()}.dkr.ecr.us-east-1.amazonaws.com")
     manifest = "/v2/team/app/manifests/tag"
-    assert (request(*args, manifest)[0] == 401) == auth_enabled
-    # Docker sends its saved login only after a 401, so ECR's challenge can't depend on AUTH.
+    # A private registry serves nobody without a login, and Docker sends its saved one only after a 401.
     assert request(*args, "/v2/")[0] == 401
+    assert request(*args, manifest)[0] == 401
     needs_account = policy("ecr:BatchGetImage", **{"aws:PrincipalAccount": get_account_id()})
     assert request(*args, manifest, needs_account)[0] == 401
 
