@@ -290,7 +290,10 @@ def _create(client, cidr):
     )
     network = Network(router, cidr)
     try:
-        _exec(router, "ip", "link", "add", "br0", "type", "bridge")
+        # Without its own address a bridge takes one from its ports, so it changes as workloads come and go and
+        # the others keep sending DNS and endpoint traffic to the old one until their neighbor entry expires.
+        # A workload's address starts 02:00, so none can be this one.
+        _exec(router, "ip", "link", "add", "br0", "address", "02:01:00:00:00:01", "type", "bridge")
         _exec(router, "ip", "link", "set", "br0", "up")
         return network
     except Exception:
