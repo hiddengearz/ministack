@@ -257,6 +257,22 @@ else: raise AssertionError()
 
 
 @pytest.mark.data_plane
+def test_interpreter_metadata_needs_a_token_and_names_execution_role(workload):
+    run_python(workload("interpreter"), """
+import json,urllib.request as u
+url='http://169.254.169.254/latest/'
+try: u.urlopen(url+'meta-data/iam/security-credentials/')
+except u.HTTPError as e: assert e.code==401
+else: raise AssertionError()
+token=u.urlopen(u.Request(url+'api/token',method='PUT',headers={'X-aws-ec2-metadata-token-ttl-seconds':'60'})).read()
+get=lambda p: u.urlopen(u.Request(url+'meta-data/iam/security-credentials/'+p,
+ headers={'X-aws-ec2-metadata-token':token.decode()})).read().decode()
+assert get('')=='execution_role'
+assert json.loads(get('execution_role'))['Token']
+""")
+
+
+@pytest.mark.data_plane
 def test_runtime_owner_command_stop_and_subnets(workload):
     runtime = ac._runtimes["runtime"]
     ec2._subnets["subnet-b"] = dict(ec2._subnets["subnet-a"], SubnetId="subnet-b", CidrBlock="172.31.101.0/28")

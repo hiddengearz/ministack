@@ -353,7 +353,10 @@ def _create(client, cidr):
     )
     network = Network(router, cidr)
     try:
-        _exec(router, "ip", "link", "add", "br0", "type", "bridge")
+        # Without its own address a bridge takes one from its ports, so it changes as workloads come and go and
+        # the others keep sending DNS and endpoint traffic to the old one until their neighbor entry expires.
+        # A workload's address starts 02:00, so none can be this one.
+        _exec(router, "ip", "link", "add", "br0", "address", "02:01:00:00:00:01", "type", "bridge")
         from ministack.core.vpc_relay import Relay
         resolver = str(IPv4Network(cidr)[2])
         for address in (resolver, "169.254.169.253", "169.254.170.2", "169.254.169.254"):

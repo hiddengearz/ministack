@@ -423,6 +423,25 @@ with socket.create_connection((sys.argv[1], 8080), 3) as sock:
 
 
 @pytest.mark.data_plane
+def test_bridge_address_survives_other_workloads(launch):
+    """The others' neighbor entries for the resolver and endpoints point at it."""
+    sg = group("sg-bridge")
+    launch([sg])
+    network, = net._networks.values()
+
+    def address():
+        return network.router.exec_run(["cat", "/sys/class/net/br0/address"]).output.strip().decode()
+
+    seen = {address()}
+    for _ in range(3):
+        _, _, arn = launch([sg])
+        seen.add(address())
+        ecs._stop_task({"task": arn})
+        seen.add(address())
+    assert seen == {"02:01:00:00:00:01"}
+
+
+@pytest.mark.data_plane
 def test_duplicate_cidr_and_source_identity(launch, subnet):
     sg = group("sg-first")
     a, source, _ = launch([sg])
