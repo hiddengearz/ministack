@@ -367,7 +367,7 @@ def test_codeartifact_catalog(vpc):
 
 
 @pytest.mark.auth_contract
-def test_ecr_token_principal(vpc, auth_enabled):
+def test_ecr_token_principal(vpc):
     import json
 
     from ministack.core.responses import get_account_id
@@ -382,7 +382,7 @@ def test_ecr_token_principal(vpc, auth_enabled):
     args = (vpc, "ecr.dkr", f"{account}.dkr.ecr.us-east-1.amazonaws.com", "/v2/team/app/manifests/tag")
     doc = policy("ecr:BatchGetImage", **{"aws:PrincipalAccount": account})
     assert request(*args, doc, headers={"authorization": "Basic " + token})[0] == 404
-    assert request(*args, doc, headers={"authorization": "Basic invalid"})[0] == (401 if auth_enabled else 403)
+    assert request(*args, doc, headers={"authorization": "Basic invalid"})[0] == 401
 
 
 @pytest.mark.auth_contract
@@ -477,8 +477,12 @@ def test_access_point_needs_both_resources(vpc, monkeypatch):
 def test_registry_needs_a_caller_with_auth(vpc, auth_enabled):
     from ministack.core.responses import get_account_id
     args = (vpc, "ecr.dkr", f"{get_account_id()}.dkr.ecr.us-east-1.amazonaws.com")
-    for path in ("/v2/", "/v2/team/app/manifests/tag"):
-        assert (request(*args, path)[0] == 401) == auth_enabled
+    manifest = "/v2/team/app/manifests/tag"
+    assert (request(*args, manifest)[0] == 401) == auth_enabled
+    # Docker sends its saved login only after a 401, so ECR's challenge can't depend on AUTH.
+    assert request(*args, "/v2/")[0] == 401
+    needs_account = policy("ecr:BatchGetImage", **{"aws:PrincipalAccount": get_account_id()})
+    assert request(*args, manifest, needs_account)[0] == 401
 
 
 @pytest.mark.parametrize("message", [{"body": b"x"}, {"body": b"", "more_body": True}])
