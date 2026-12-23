@@ -1414,7 +1414,7 @@ def _deliver_to_lambda(endpoint: str, envelope: str, topic_arn: str, sub_arn: st
     }
     try:
         exec_record = _lambda_svc._execution_record_for_config(func, config)
-        _lambda_svc._execute_function_with_config_scope(exec_record, event)
+        _lambda_svc.deliver_event(exec_record, event)
         logger.info("SNS fanout → Lambda %s", func_name)
     except Exception as exc:
         logger.error("SNS fanout → Lambda %s failed: %s", func_name, exc)

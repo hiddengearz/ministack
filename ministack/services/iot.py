@@ -9268,7 +9268,7 @@ def _dispatch_rule_to_lambda(
         return
     exec_record = lambda_svc._execution_record_for_config(func, config)
     threading.Thread(
-        target=lambda_svc._execute_function_with_config_scope,
+        target=lambda_svc.deliver_event,
         args=(exec_record, event),
         daemon=True,
     ).start()
