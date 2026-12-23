@@ -41183,7 +41183,8 @@ def test_cfn_ecs_task_definition_reaches_the_ecs_api_shape(cfn):
                 "DependsOn": [{"ContainerName": "side", "Condition": "START"}],
                 "DockerLabels": {"Team": "payments"},
                 "LogConfiguration": {"LogDriver": "awslogs", "Options": {"awslogs-group": "g", "Mode": "x"},
-                                     "SecretOptions": [{"Name": "Key", "ValueFrom": "arn"}]}}]}}}}))
+                                     "SecretOptions": [{"Name": "Key", "ValueFrom": "arn"}]}},
+                {"Name": "side", "Image": "alpine:3.22", "Essential": True}]}}}}))
     try:
         assert _wait_stack(cfn, stack)["StackStatus"] == "CREATE_COMPLETE"
         td = ecs.describe_task_definition(taskDefinition=family)["taskDefinition"]
