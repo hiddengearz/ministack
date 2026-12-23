@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **CloudFormation and RDS Data API — Aurora cluster members** — Creating an Aurora member now starts the cluster database and waits for it to become available. Data API calls run off the event loop, and `ExecuteStatement` returns PostgreSQL result metadata and reports a timeout after 49 seconds.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed

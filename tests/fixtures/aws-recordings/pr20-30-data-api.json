@@ -1,0 +1,444 @@
+[
+ {
+  "label": "select 1",
+  "op": "ExecuteStatement",
+  "request": {
+   "sql": "SELECT 1",
+   "resourceArn": "arn:aws:rds:us-east-1:111111111111:cluster:ms-example-cluster",
+   "secretArn": "arn:aws:secretsmanager:us-east-1:111111111111:secret:ms-example-secret-AbCdEf",
+   "database": "portal"
+  },
+  "response": {
+   "records": [
+    [
+     {
+      "longValue": 1
+     }
+    ]
+   ],
+   "numberOfRecordsUpdated": 0
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "date": "Mon, 14 Dec 2026 19:58:08 GMT",
+    "content-type": "application/json",
+    "content-length": "127",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.69
+ },
+ {
+  "label": "select 1 with metadata",
+  "op": "ExecuteStatement",
+  "request": {
+   "sql": "SELECT 1 AS one",
+   "includeResultMetadata": true,
+   "resourceArn": "arn:aws:rds:us-east-1:111111111111:cluster:ms-example-cluster",
+   "secretArn": "arn:aws:secretsmanager:us-east-1:111111111111:secret:ms-example-secret-AbCdEf",
+   "database": "portal"
+  },
+  "response": {
+   "records": [
+    [
+     {
+      "longValue": 1
+     }
+    ]
+   ],
+   "columnMetadata": [
+    {
+     "name": "one",
+     "type": 4,
+     "typeName": "int4",
+     "label": "one",
+     "schemaName": "",
+     "tableName": "",
+     "isAutoIncrement": false,
+     "isSigned": true,
+     "isCurrency": false,
+     "isCaseSensitive": false,
+     "nullable": 1,
+     "precision": 10,
+     "scale": 0,
+     "arrayBaseColumnType": 0
+    }
+   ],
+   "numberOfRecordsUpdated": 0
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "date": "Mon, 14 Dec 2026 19:58:08 GMT",
+    "content-type": "application/json",
+    "content-length": "356",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.08
+ },
+ {
+  "label": "select typed row",
+  "op": "ExecuteStatement",
+  "request": {
+   "sql": "SELECT 1 AS i, 'a'::text AS t, true AS b, 1.5::float8 AS f, NULL AS n",
+   "includeResultMetadata": true,
+   "resourceArn": "arn:aws:rds:us-east-1:111111111111:cluster:ms-example-cluster",
+   "secretArn": "arn:aws:secretsmanager:us-east-1:111111111111:secret:ms-example-secret-AbCdEf",
+   "database": "portal"
+  },
+  "response": {
+   "records": [
+    [
+     {
+      "longValue": 1
+     },
+     {
+      "stringValue": "a"
+     },
+     {
+      "booleanValue": true
+     },
+     {
+      "doubleValue": 1.5
+     },
+     {
+      "isNull": true
+     }
+    ]
+   ],
+   "columnMetadata": [
+    {
+     "name": "i",
+     "type": 4,
+     "typeName": "int4",
+     "label": "i",
+     "schemaName": "",
+     "tableName": "",
+     "isAutoIncrement": false,
+     "isSigned": true,
+     "isCurrency": false,
+     "isCaseSensitive": false,
+     "nullable": 1,
+     "precision": 10,
+     "scale": 0,
+     "arrayBaseColumnType": 0
+    },
+    {
+     "name": "t",
+     "type": 12,
+     "typeName": "text",
+     "label": "t",
+     "schemaName": "",
+     "tableName": "",
+     "isAutoIncrement": false,
+     "isSigned": false,
+     "isCurrency": false,
+     "isCaseSensitive": true,
+     "nullable": 1,
+     "precision": 2147483647,
+     "scale": 0,
+     "arrayBaseColumnType": 0
+    },
+    {
+     "name": "b",
+     "type": -7,
+     "typeName": "bool",
+     "label": "b",
+     "schemaName": "",
+     "tableName": "",
+     "isAutoIncrement": false,
+     "isSigned": false,
+     "isCurrency": false,
+     "isCaseSensitive": false,
+     "nullable": 1,
+     "precision": 1,
+     "scale": 0,
+     "arrayBaseColumnType": 0
+    },
+    {
+     "name": "f",
+     "type": 8,
+     "typeName": "float8",
+     "label": "f",
+     "schemaName": "",
+     "tableName": "",
+     "isAutoIncrement": false,
+     "isSigned": true,
+     "isCurrency": false,
+     "isCaseSensitive": false,
+     "nullable": 1,
+     "precision": 17,
+     "scale": 17,
+     "arrayBaseColumnType": 0
+    },
+    {
+     "name": "n",
+     "type": 12,
+     "typeName": "text",
+     "label": "n",
+     "schemaName": "",
+     "tableName": "",
+     "isAutoIncrement": false,
+     "isSigned": false,
+     "isCurrency": false,
+     "isCaseSensitive": true,
+     "nullable": 1,
+     "precision": 2147483647,
+     "scale": 0,
+     "arrayBaseColumnType": 0
+    }
+   ],
+   "numberOfRecordsUpdated": 0
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "date": "Mon, 14 Dec 2026 19:58:09 GMT",
+    "content-type": "application/json",
+    "content-length": "1364",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.08
+ },
+ {
+  "label": "select 1 json",
+  "op": "ExecuteStatement",
+  "request": {
+   "sql": "SELECT 1 AS one, 'x' AS s",
+   "formatRecordsAs": "JSON",
+   "resourceArn": "arn:aws:rds:us-east-1:111111111111:cluster:ms-example-cluster",
+   "secretArn": "arn:aws:secretsmanager:us-east-1:111111111111:secret:ms-example-secret-AbCdEf",
+   "database": "portal"
+  },
+  "response": {
+   "numberOfRecordsUpdated": 0,
+   "formattedRecords": "[{\"one\":1,\"s\":\"x\"}]"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "date": "Mon, 14 Dec 2026 19:58:09 GMT",
+    "content-type": "application/json",
+    "content-length": "135",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.07
+ },
+ {
+  "label": "select with parameter",
+  "op": "ExecuteStatement",
+  "request": {
+   "sql": "SELECT :p::int AS p",
+   "parameters": [
+    {
+     "name": "p",
+     "value": {
+      "longValue": 7
+     }
+    }
+   ],
+   "resourceArn": "arn:aws:rds:us-east-1:111111111111:cluster:ms-example-cluster",
+   "secretArn": "arn:aws:secretsmanager:us-east-1:111111111111:secret:ms-example-secret-AbCdEf",
+   "database": "portal"
+  },
+  "response": {
+   "records": [
+    [
+     {
+      "longValue": 7
+     }
+    ]
+   ],
+   "numberOfRecordsUpdated": 0
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "date": "Mon, 14 Dec 2026 19:58:09 GMT",
+    "content-type": "application/json",
+    "content-length": "127",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.07
+ },
+ {
+  "label": "sql error",
+  "op": "ExecuteStatement",
+  "request": {
+   "sql": "SELECT * FROM ms_parity_rec_no_such_table",
+   "resourceArn": "arn:aws:rds:us-east-1:111111111111:cluster:ms-example-cluster",
+   "secretArn": "arn:aws:secretsmanager:us-east-1:111111111111:secret:ms-example-secret-AbCdEf",
+   "database": "portal"
+  },
+  "response": {
+   "error": {
+    "Error": {
+     "Message": "ERROR: relation \"ms_parity_rec_no_such_table\" does not exist; Position: 15; SQLState: 42P01",
+     "Code": "DatabaseErrorException"
+    },
+    "message": "ERROR: relation \"ms_parity_rec_no_such_table\" does not exist; Position: 15; SQLState: 42P01"
+   }
+  },
+  "http": {
+   "status": 400,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "x-amzn-errortype": "DatabaseErrorException:http://internal.amazon.com/coral/com.amazon.rdsdataservice/",
+    "date": "Mon, 14 Dec 2026 19:58:09 GMT",
+    "content-type": "application/json",
+    "content-length": "107",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.07
+ },
+ {
+  "label": "batch select (read-only)",
+  "op": "BatchExecuteStatement",
+  "request": {
+   "sql": "SELECT :p::int AS p",
+   "parameterSets": [
+    [
+     {
+      "name": "p",
+      "value": {
+       "longValue": 1
+      }
+     }
+    ],
+    [
+     {
+      "name": "p",
+      "value": {
+       "longValue": 2
+      }
+     }
+    ]
+   ],
+   "resourceArn": "arn:aws:rds:us-east-1:111111111111:cluster:ms-example-cluster",
+   "secretArn": "arn:aws:secretsmanager:us-east-1:111111111111:secret:ms-example-secret-AbCdEf",
+   "database": "portal"
+  },
+  "response": {
+   "updateResults": [
+    {
+     "generatedFields": []
+    },
+    {
+     "generatedFields": []
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "date": "Mon, 14 Dec 2026 19:58:09 GMT",
+    "content-type": "application/json",
+    "content-length": "65",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.03
+ },
+ {
+  "label": "nonexistent cluster arn",
+  "op": "ExecuteStatement",
+  "request": {
+   "resourceArn": "arn:aws:rds:us-east-1:111111111111:cluster:ms-parity-rec-no-such-cluster",
+   "secretArn": "arn:aws:secretsmanager:us-east-1:111111111111:secret:ms-example-secret-AbCdEf",
+   "sql": "SELECT 1"
+  },
+  "response": {
+   "error": {
+    "Error": {
+     "Message": "HttpEndpoint is not enabled for resource arn:aws:rds:us-east-1:111111111111:cluster:ms-parity-rec-no-such-cluster.",
+     "Code": "HttpEndpointNotEnabledException"
+    },
+    "message": "HttpEndpoint is not enabled for resource arn:aws:rds:us-east-1:111111111111:cluster:ms-parity-rec-no-such-cluster."
+   }
+  },
+  "http": {
+   "status": 400,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "x-amzn-errortype": "HttpEndpointNotEnabledException:http://internal.amazon.com/coral/com.amazon.rdsdataservice/",
+    "date": "Mon, 14 Dec 2026 19:58:09 GMT",
+    "content-type": "application/json",
+    "content-length": "128",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.03
+ },
+ {
+  "label": "nonexistent secret arn",
+  "op": "ExecuteStatement",
+  "request": {
+   "resourceArn": "arn:aws:rds:us-east-1:111111111111:cluster:ms-example-cluster",
+   "database": "portal",
+   "secretArn": "arn:aws:secretsmanager:us-east-1:111111111111:secret:ms-parity-rec-no-such-secret-AbCdEf",
+   "sql": "SELECT 1"
+  },
+  "response": {
+   "error": {
+    "Error": {
+     "Message": "The secret arn:aws:secretsmanager:us-east-1:111111111111:secret:ms-parity-rec-no-such-secret-AbCdEf wasn't found.",
+     "Code": "SecretsErrorException"
+    },
+    "message": "The secret arn:aws:secretsmanager:us-east-1:111111111111:secret:ms-parity-rec-no-such-secret-AbCdEf wasn't found."
+   }
+  },
+  "http": {
+   "status": 400,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "x-amzn-errortype": "SecretsErrorException:http://internal.amazon.com/coral/com.amazon.rdsdataservice/",
+    "date": "Mon, 14 Dec 2026 19:58:09 GMT",
+    "content-type": "application/json",
+    "content-length": "127",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.06
+ },
+ {
+  "label": "garbage resource arn",
+  "op": "ExecuteStatement",
+  "request": {
+   "resourceArn": "not-an-arn-at-all",
+   "secretArn": "arn:aws:secretsmanager:us-east-1:111111111111:secret:ms-example-secret-AbCdEf",
+   "sql": "SELECT 1"
+  },
+  "response": {
+   "error": {
+    "Error": {
+     "Message": "Invalid cluster arn: not-an-arn-at-all",
+     "Code": "ValidationException"
+    }
+   }
+  },
+  "http": {
+   "status": 400,
+   "headers": {
+    "x-amzn-requestid": "<redacted>",
+    "x-amzn-errortype": "ValidationException:http://internal.amazon.com/coral/com.amazon.coral.validate/",
+    "date": "Mon, 14 Dec 2026 19:58:09 GMT",
+    "content-type": "application/json",
+    "content-length": "52",
+    "connection": "keep-alive"
+   }
+  },
+  "seconds": 0.02
+ }
+]
