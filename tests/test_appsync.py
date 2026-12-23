@@ -2041,6 +2041,25 @@ def test_appsync_evaluate_code_reports_a_resolver_error(appsync):
     assert out["error"]["message"] == "nope"
 
 
+@pytest.mark.parametrize("body", [
+    "return { p: typeof Object.constructor('return process')() }",
+    "return { p: typeof util.autoId.constructor('return process')() }",
+    "return { p: typeof console.log.constructor('return process')() }",
+    "return { p: typeof ctx.constructor.constructor('return process')() }",
+    "import('fs').catch((e) => e.constructor.constructor('return process')()); return {}",
+])
+def test_appsync_evaluate_code_cannot_reach_the_worker_process(appsync, body):
+    """Resolver code sees only objects made inside its sandbox, never the worker's process."""
+    out = appsync.evaluate_code(
+        runtime={"name": "APPSYNC_JS", "runtimeVersion": "1.0.0"},
+        code="export function request(ctx) { " + body + " }",
+        context=json.dumps({"arguments": {}}),
+        function="request",
+    )
+    assert "evaluationResult" not in out
+    assert out["error"]["message"]
+
+
 def test_appsync_js_util_surface_matches_what_appsync_provides(appsync):
     """The util namespaces a resolver can reach.
 
@@ -2677,23 +2696,23 @@ def test_appsync_js_worker_timeout_kills_and_recovers():
     """An infinite loop in a resolver must not wedge evaluation for the whole
     service: the evaluation is bounded, the stuck process is killed, and the
     next evaluation runs on a fresh worker."""
-    from ministack.core import appsync_js
+    from ministack.services import appsync as appsync_svc
 
-    if not appsync_js.available():
+    if not appsync_svc.available():
         pytest.skip("node is not available")
 
     code = "export function request(ctx) { return { payload: ctx.args.x } }"
     try:
-        with pytest.raises(appsync_js.AppSyncJsTimeout):
-            appsync_js.evaluate(
+        with pytest.raises(appsync_svc.AppSyncJsTimeout):
+            appsync_svc.evaluate(
                 "export function request(ctx) { while (true) {} }",
                 "request", {"args": {}, "stash": {}}, timeout=2)
 
-        status, value, _appended, _stash, _skip = appsync_js.evaluate(
+        status, value, _appended, _stash, _skip = appsync_svc.evaluate(
             code, "request", {"args": {"x": 7}, "stash": {}})
         assert status == "ok" and value == {"payload": 7}
     finally:
-        appsync_js.reset()
+        appsync_svc.reset_js_workers()
 
 
 def test_appsync_js_resolver_honors_dynamodb_data_source_region(appsync, ddb):
