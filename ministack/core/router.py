@@ -358,6 +358,10 @@ SERVICE_PATTERNS = {
         "host_patterns": [r"codebuild\."],
         "credential_scope": "codebuild",
     },
+    "codeartifact": {
+        "host_patterns": [r"codeartifact\."],
+        "credential_scope": "codeartifact",
+    },
     "codedeploy": {
         "target_prefixes": ["CodeDeploy_20141006"],
         "host_patterns": [r"codedeploy\."],
@@ -892,6 +896,7 @@ def detect_service(method: str, path: str, headers: dict, query_params: dict) ->
                 "kms": "kms",
                 "cloudfront": "cloudfront",
                 "codebuild": "codebuild",
+                "codeartifact": "codeartifact",
                 "codedeploy": "codedeploy",
                 "transfer": "transfer",
                 "iot": "iot",
