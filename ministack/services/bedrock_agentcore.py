@@ -56,7 +56,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import unquote
 
-from ministack.core import container_reaper, emulated_hosts
+from ministack.core import container_reaper, emulated_hosts, vpc_network, vpc_service
 from ministack.core.iam_actions import agentcore_qualifier, agentcore_runtime_route
 from ministack.core.responses import (
     AccountRegionScopedDict,
@@ -1999,7 +1999,10 @@ def _invoke_agent_runtime_in_owner(runtime, headers, body):
         except (RuntimeError, ValueError) as error:
             logger.warning("AgentCore runtime container failed: %s", error)
             return error_response_json("RuntimeClientError", str(error), 424)
-        return _invoke_container(url, body, headers, content_type, session_id)
+        return _during_session(url, _invoke_container, url, body, headers, content_type, session_id)
+
+    if _isolated(runtime):
+        return error_response_json("RuntimeClientError", "VPC runtimes require a Docker container", 424)
 
     # Deterministic echo: return the request payload back under a stable shape
     # so contract tests can assert Invoke request/response handling without a
@@ -2070,15 +2073,41 @@ def _session_seconds(value, default):
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else default
 
 
-def _reap_expired_sessions():
+_expiry_thread = None
+
+
+def _ensure_vpc_expiry():
+    """Do not keep an idle ENI until the next service call. Caller holds _container_lock."""
+    global _expiry_thread
+    if _expiry_thread is not None:
+        return
+
+    def expire():
+        global _expiry_thread
+        while True:
+            time.sleep(1)
+            with _container_lock:
+                if not any(getattr(c, "_vpc_workload", None)
+                           for pool in (_containers, _ci_containers) for c in pool.values()):
+                    _expiry_thread = None
+                    return
+                _reap_expired_sessions(isolated_only=True)
+                _ci_expire(isolated_only=True)
+
+    _expiry_thread = threading.Thread(target=expire, daemon=True, name="agentcore-vpc-expiry")
+    _expiry_thread.start()
+
+
+def _reap_expired_sessions(*, isolated_only=False):
     """End sessions idle past idleRuntimeSessionTimeout or older than maxLifetime. Runs on each AgentCore call."""
     now = _session_clock()
     for key, container in list(_containers.items()):
-        if not key[4]:
+        if (isolated_only or not key[4]) and not getattr(container, "_vpc_workload", None):
             continue
         try:
-            expired = (now - container._ministack_last_used > container._ministack_idle_timeout
-                       or now - container._ministack_started > container._ministack_max_lifetime)
+            idle = now - container._ministack_last_used > container._ministack_idle_timeout
+            active = getattr(container, "_vpc_active", 0)
+            expired = (idle and not active) or now - container._ministack_started > container._ministack_max_lifetime
         except Exception:
             logger.exception("Could not evaluate AgentCore session lifetime")
             continue
@@ -2091,6 +2120,10 @@ def _remove_container(container):
         container.remove(force=True)
     except Exception:
         logger.exception("Could not remove AgentCore runtime container")
+    finally:
+        workload = getattr(container, "_vpc_workload", None)
+        if workload:
+            workload.close()
 
 
 def _remove_orphan_containers(client, labels):
@@ -2117,11 +2150,100 @@ def _stop_container(runtime_id):
 _ADVERTISED_NAME_RE = re.compile(r"(?=.*[a-z])[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
 
 
+def _isolated(resource):
+    return vpc_network.enabled() and resource["networkConfiguration"]["networkMode"] == "VPC"
+
+
+def _attach_session(client, resource, kwargs, *, interpreter=False):
+    from ministack.core.vpc_gateway import MMDS
+
+    network = resource["networkConfiguration"]["vpcConfig" if interpreter else "networkModeConfig"]
+    role = resource.get("executionRoleArn" if interpreter else "roleArn")
+    # requireMMDSV2 is a runtime setting. A Code Interpreter session always needs the token, and its
+    # metadata names the role execution_role whatever its IAM name.
+    required = interpreter or (resource.get("metadataConfiguration") or {}).get("requireMMDSV2", False)
+    owner = resource["codeInterpreterId" if interpreter else "agentRuntimeId"]
+    workload = vpc_network.Workload(
+        client, network["subnets"], network["securityGroups"], f"Amazon Bedrock AgentCore {owner}",
+        "agentic_ai", kwargs["labels"], MMDS(role, required, "execution_role" if interpreter else None) if role else None)
+    workload.configure(kwargs)
+    return workload
+
+
+def _runtime_network(client, run_kwargs, account):
+    environment = run_kwargs["environment"]
+    network = None
+    address = None
+    try:
+        self_container = client.containers.get(os.environ.get("HOSTNAME", ""))
+        self_container.reload()
+        networks = self_container.attrs["NetworkSettings"]["Networks"]
+        # DOCKER_NETWORK names MiniStack's own network, as for Lambda containers; else its first one.
+        network = os.environ.get("DOCKER_NETWORK") or next(iter(networks), None)
+        address = (networks.get(network) or {}).get("IPAddress") if network else None
+    except Exception:
+        pass  # MiniStack is running directly on the host.
+    if network:
+        run_kwargs["network"] = network
+    else:
+        run_kwargs["ports"] = {"8080/tcp": ("127.0.0.1", None)}
+    # Reach MiniStack as a Lambda or ECS container does: AWS_ENDPOINT_URL for the SDKs, and the
+    # AWS names of the APIs and Function URLs it emulates resolving to it rather than to AWS.
+    from ministack.core import tls
+
+    port = os.environ.get("GATEWAY_PORT") or os.environ.get("EDGE_PORT") or "4566"
+    scheme = "https" if tls.use_ssl_enabled() else "http"
+    # On MiniStack's network, by the DNS name it advertises (MINISTACK_HOST) when it has one, so a URL
+    # the runtime builds from its endpoint works in any container that resolves that name.
+    advertised = os.environ.get("MINISTACK_HOST", "").strip().lower().rsplit(":", 1)[0]
+    if not (address and _ADVERTISED_NAME_RE.fullmatch(advertised) and advertised != "localhost"):
+        advertised = None
+    environment["AWS_ENDPOINT_URL"] = f"{scheme}://{advertised or address or 'host.docker.internal'}:{port}"
+    hosts_address = address or emulated_hosts.HOST_GATEWAY
+    hosts_mapped = emulated_hosts.add_to(run_kwargs, hosts_address, account)
+    if advertised:
+        run_kwargs.setdefault("extra_hosts", {})[advertised] = address
+    return network, hosts_address, hosts_mapped
+
+
 def _container_invocations_url(runtime, session_id=None):
     return _runtime_container(runtime, session_id)._ministack_invocations_url
 
 
 def _runtime_container(runtime, session_id=None):
+    container = _start_runtime_container(runtime, session_id)
+    if not _isolated(runtime):
+        return container
+
+    # Never wait for an untrusted HTTP peer under the global session lock.
+    with container._vpc_ready_lock:
+        if container._vpc_ready:
+            return container
+        deadline = time.monotonic() + 30
+        try:
+            while True:
+                try:
+                    ping = vpc_service.Response(container._vpc_workload.holder, "/ping", None, {}, 1, 65536)
+                except ConnectionRefusedError:
+                    container.reload()
+                    if container.status != "running" or time.monotonic() >= deadline:
+                        raise RuntimeError("Container did not become ready on port 8080")
+                    time.sleep(0.1)
+                    continue
+                ping.close()
+                if not 200 <= ping.status < 300:
+                    raise RuntimeError("Unhealthy runtime")
+                container._vpc_ready = True
+                return container
+        except Exception as exc:
+            key = _container_key(runtime["agentRuntimeId"], runtime["agentRuntimeVersion"], session_id)
+            with _container_lock:
+                if _containers.get(key) is container:
+                    _remove_container(_containers.pop(key))
+            raise RuntimeError("VPC runtime failed its health check") from exc
+
+
+def _start_runtime_container(runtime, session_id=None):
     """Start the declared image once per runtime version and session, then use its port 8080.
 
     Each runtimeSessionId gets its own container, as AWS gives each session its own microVM; calls
@@ -2145,7 +2267,7 @@ def _runtime_container(runtime, session_id=None):
             except Exception as error:
                 raise RuntimeError(f"Could not inspect runtime container: {error}") from error
         if container is None:
-            client = None
+            client = workload = None
             from ministack.core.container_reaper import own_labels
 
             labels = own_labels("agentcore", **{
@@ -2162,41 +2284,13 @@ def _runtime_container(runtime, session_id=None):
                     "environment": environment,
                     "labels": labels,
                 }
-                network = None
-                address = None
-                try:
-                    self_container = client.containers.get(os.environ.get("HOSTNAME", ""))
-                    self_container.reload()
-                    networks = self_container.attrs["NetworkSettings"]["Networks"]
-                    # DOCKER_NETWORK names MiniStack's own network, as for Lambda containers; else its first one.
-                    network = os.environ.get("DOCKER_NETWORK") or next(iter(networks), None)
-                    address = (networks.get(network) or {}).get("IPAddress") if network else None
-                except Exception:
-                    pass  # MiniStack is running directly on the host.
-                if network:
-                    run_kwargs["network"] = network
-                else:
-                    run_kwargs["ports"] = {"8080/tcp": ("127.0.0.1", None)}
-                # Reach MiniStack as a Lambda or ECS container does: AWS_ENDPOINT_URL for the SDKs, and the
-                # AWS names of the APIs and Function URLs it emulates resolving to it rather than to AWS.
-                from ministack.core import tls
                 from ministack.services import lambda_svc
-
-                port = os.environ.get("GATEWAY_PORT") or os.environ.get("EDGE_PORT") or "4566"
-                scheme = "https" if tls.use_ssl_enabled() else "http"
-                # On MiniStack's network, by the DNS name it advertises (MINISTACK_HOST) when it has one, so a URL
-                # the runtime builds from its endpoint works in any container that resolves that name.
-                advertised = os.environ.get("MINISTACK_HOST", "").strip().lower().rsplit(":", 1)[0]
-                if not (address and _ADVERTISED_NAME_RE.fullmatch(advertised) and advertised != "localhost"):
-                    advertised = None
-                environment["AWS_ENDPOINT_URL"] = f"{scheme}://{advertised or address or 'host.docker.internal'}:{port}"
-                hosts_address = address or emulated_hosts.HOST_GATEWAY
-                hosts_mapped = emulated_hosts.add_to(run_kwargs, hosts_address, key[0])
-                if advertised:
-                    run_kwargs.setdefault("extra_hosts", {})[advertised] = address
+                isolated = _isolated(runtime)
+                if not isolated:
+                    network, hosts_address, hosts_mapped = _runtime_network(client, run_kwargs, key[0])
                 # Under USE_SSL the container trusts the gateway's certificate, as a Lambda container does.
                 trust_copies = []
-                lambda_svc._wire_cognito_issuer_host(run_kwargs, environment, [], copies=trust_copies)
+                lambda_svc._wire_cognito_issuer_host(run_kwargs, environment, [], copies=trust_copies, isolated=isolated)
                 from ministack.services import ecr
                 run_image = image
                 if ecr._held_image(image) is not None:
@@ -2204,16 +2298,26 @@ def _runtime_container(runtime, session_id=None):
                     run_image = ecr.load_held_image(client, image)
                     if run_image is None:
                         raise RuntimeError("not found in this MiniStack's ECR for the host platform")
+                if isolated:
+                    workload = _attach_session(client, runtime, run_kwargs)
                 try:
                     container = client.containers.create(run_image, **run_kwargs)
                 except docker.errors.ImageNotFound:
                     client.images.pull(run_image)
                     container = client.containers.create(run_image, **run_kwargs)
+                if workload:
+                    container._vpc_workload = workload
+                    container._vpc_ready_lock = threading.Lock()
+                    container._vpc_ready = False
+                    container._vpc_active = 0
+                    workload.container = container
                 for target, source in trust_copies:
                     lambda_svc._docker_cp_file(container, source, target)
                 container.start()
                 container.reload()
-                if network:
+                if workload:
+                    url = workload
+                elif network:
                     address = container.attrs["NetworkSettings"]["Networks"][network]["IPAddress"]
                     if not address:
                         raise RuntimeError("Container has no address on MiniStack's network")
@@ -2223,16 +2327,17 @@ def _runtime_container(runtime, session_id=None):
                     if not bindings:
                         raise RuntimeError("Container port 8080 was not published")
                     url = f"http://127.0.0.1:{bindings[0]['HostPort']}/invocations"
-                deadline = time.monotonic() + 30
-                while True:
-                    try:
-                        with _local_open(url.removesuffix("/invocations") + "/ping", timeout=1):
-                            break
-                    except (urllib.error.URLError, TimeoutError, ConnectionError):
-                        container.reload()
-                        if container.status == "exited" or time.monotonic() >= deadline:
-                            raise RuntimeError("Container did not become ready on port 8080")
-                        time.sleep(0.1)
+                if not isolated:
+                    deadline = time.monotonic() + 30
+                    while True:
+                        try:
+                            with _local_open(url.removesuffix("/invocations") + "/ping", timeout=1):
+                                break
+                        except (urllib.error.URLError, TimeoutError, ConnectionError):
+                            container.reload()
+                            if container.status == "exited" or time.monotonic() >= deadline:
+                                raise RuntimeError("Container did not become ready on port 8080")
+                            time.sleep(0.1)
                 container._ministack_invocations_url = url
                 lifecycle = runtime.get("lifecycleConfiguration")
                 lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
@@ -2242,15 +2347,51 @@ def _runtime_container(runtime, session_id=None):
                     lifecycle.get("idleRuntimeSessionTimeout"), min(_DEFAULT_IDLE_SESSION_TIMEOUT, max_lifetime))
                 container._ministack_started = _session_clock()
                 _containers[key] = container
-                emulated_hosts.track(container, hosts_address, key[0], hosts_mapped)
+                if isolated:
+                    _ensure_vpc_expiry()
+                else:
+                    emulated_hosts.track(container, hosts_address, key[0], hosts_mapped)
             except Exception as error:
                 if container is not None:
                     _remove_container(container)
                 elif client is not None:
+                    if workload:
+                        workload.close()
                     _remove_orphan_containers(client, labels)
                 raise RuntimeError(f"Could not start runtime image {image}: {error}") from error
         container._ministack_last_used = _session_clock()
         return container
+
+
+def _during_session(workload, call, *args):
+    """An invocation stays active until the last response or command byte."""
+    if not isinstance(workload, vpc_network.Workload):
+        return call(*args)
+    container = workload.container
+    with _container_lock:
+        container._vpc_active += 1
+
+    def release():
+        with _container_lock:
+            container._ministack_last_used = _session_clock()
+            container._vpc_active -= 1
+
+    try:
+        status, headers, body = call(*args)
+    except Exception:
+        release()
+        raise
+    if not isinstance(body, StreamingResponse):
+        release()
+        return status, headers, body
+
+    async def stream(send, receive):
+        try:
+            await body.runner(send, receive)
+        finally:
+            release()
+
+    return status, headers, StreamingResponse(stream)
 
 
 def _invoke_container(url, body, headers, content_type, session_id):
@@ -2260,20 +2401,31 @@ def _invoke_container(url, body, headers, content_type, session_id):
         "x-amzn-bedrock-agentcore-runtime-session-id": session_id,
     }
     forwarded_headers.update({name: headers[name] for name in _WORKER_REQUEST_HEADERS if name in headers})
-    request = urllib.request.Request(
-        url, data=body or b"", method="POST",
-        headers=forwarded_headers,
-    )
-    try:
-        response = _local_open(request, timeout=30)
-    except urllib.error.HTTPError as error:
-        error.close()
-        return error_response_json("RuntimeClientError",
-                                   f"Received error ({error.code}) from runtime.", 424)
-    except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
-        logger.warning("AgentCore container unavailable: %s", error)
-        return error_response_json("RuntimeClientError",
-                                   "AgentCore runtime container is unavailable", 424)
+    if isinstance(url, vpc_network.Workload):
+        try:
+            response = vpc_service.Response(url.holder, "/invocations", body or b"", forwarded_headers,
+                                            3600, vpc_service.MAX_BODY)
+            if not 200 <= response.status < 300:
+                response.close()
+                return error_response_json("RuntimeClientError", f"Received error ({response.status}) from runtime.", 424)
+        except Exception as error:
+            logger.warning("Isolated runtime unavailable: %s", error)
+            return error_response_json("RuntimeClientError", "AgentCore runtime container is unavailable", 424)
+    else:
+        request = urllib.request.Request(
+            url, data=body or b"", method="POST",
+            headers=forwarded_headers,
+        )
+        try:
+            response = _local_open(request, timeout=30)
+        except urllib.error.HTTPError as error:
+            error.close()
+            return error_response_json("RuntimeClientError",
+                                       f"Received error ({error.code}) from runtime.", 424)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            logger.warning("AgentCore container unavailable: %s", error)
+            return error_response_json("RuntimeClientError",
+                                       "AgentCore runtime container is unavailable", 424)
 
     out_headers = {
         "Content-Type": response.headers.get("Content-Type", "application/octet-stream"),
@@ -2406,8 +2558,8 @@ def _invoke_agent_runtime_command(runtime_arn, headers, body, query_params=None)
         "x-amzn-bedrock-agentcore-runtime-session-id": session_id,
     }
     out_headers.update({name: headers[name] for name in _WORKER_RESPONSE_HEADERS if name in headers})
-    return 200, out_headers, StreamingResponse(
-        _command_stream(api, exec_id, output, token, container.id, timeout))
+    stream = StreamingResponse(_command_stream(api, exec_id, output, token, container.id, timeout))
+    return _during_session(getattr(container, "_vpc_workload", None), lambda: (200, out_headers, stream))
 
 
 _EXEC_TOKEN_VAR = "MINISTACK_EXEC_ID"
@@ -2546,11 +2698,13 @@ def _ci_end(record, key):
     _ci_tasks.pop(key, None)
 
 
-def _ci_expire():
+def _ci_expire(*, isolated_only=False):
     """sessionTimeoutSeconds is a time-to-live from the start, whatever the activity. Runs on each AgentCore call."""
     now = _ci_clock()
     with _container_lock:
         for key, record in _ci_sessions.all_items():
+            if isolated_only and not getattr(_ci_containers.get(key), "_vpc_workload", None):
+                continue
             if record["status"] == "READY" and now >= record["_expiresAt"]:
                 _ci_end(record, key)
 
@@ -2628,12 +2782,13 @@ def _ci_start_container(interpreter, session_id):
     # its own internal network holds only it and MiniStack, under MiniStack's advertised name, and no other container
     # or the internet. A SANDBOX session gets no network, and so does a VPC one when MiniStack runs on the host.
     mode = interpreter.get("networkConfiguration", {}).get("networkMode")
-    session_network = None
+    session_network = workload = None
+    isolated = _isolated(interpreter)
     if mode == "PUBLIC":
         network = os.environ.get("DOCKER_NETWORK") or ministack_network
         if network:
             run_kwargs["network"] = network
-    elif mode == "VPC" and self_container is not None:
+    elif mode == "VPC" and not isolated and self_container is not None:
         host = os.environ.get("MINISTACK_HOST", "").strip().lower().rsplit(":", 1)[0]
         aliases = ["ministack"] + ([host] if _CI_ALIAS_RE.fullmatch(host) and host not in ("ministack", "localhost") else [])
         session_network = client.networks.create(f"ministack-ci-{session_id.lower()}", driver="bridge",
@@ -2645,19 +2800,23 @@ def _ci_start_container(interpreter, session_id):
             _ci_remove_network(session_network)
             raise
         run_kwargs["network"] = session_network.name
-    else:
+    elif not isolated:
         run_kwargs["network_mode"] = "none"
     # Under USE_SSL the session trusts the gateway's certificate, as a Lambda container does.
     from ministack.services import lambda_svc
     trust_copies = []
-    lambda_svc._wire_cognito_issuer_host(run_kwargs, environment, [], copies=trust_copies)
+    lambda_svc._wire_cognito_issuer_host(run_kwargs, environment, [], copies=trust_copies, isolated=isolated)
     container = None
     try:
+        if isolated:
+            workload = _attach_session(client, interpreter, run_kwargs, interpreter=True)
         try:
             container = client.containers.create(image, **run_kwargs)
         except docker.errors.ImageNotFound:
             client.images.pull(image)
             container = client.containers.create(image, **run_kwargs)
+        if workload:
+            container._vpc_workload = workload
         for target, source in trust_copies:
             lambda_svc._docker_cp_file(container, source, target)
         container.start()
@@ -2672,6 +2831,8 @@ def _ci_start_container(interpreter, session_id):
         if container is not None:
             _remove_container(container)
         else:
+            if workload:
+                workload.close()
             _remove_orphan_containers(client, labels)
         if session_network is not None:
             _ci_remove_network(session_network)
@@ -2740,6 +2901,8 @@ def _start_code_interpreter_session(code_interpreter_id, body):
         _ci_sessions[session_id] = record
         _ci_containers[_ci_key(session_id)] = container
         _ci_tasks[_ci_key(session_id)] = {}
+        if _isolated(interpreter):
+            _ensure_vpc_expiry()
     return json_response(_ci_started(record))
 
 

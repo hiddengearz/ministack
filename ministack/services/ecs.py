@@ -2130,7 +2130,10 @@ def _start_task_holder(task, td, docker_client, ecs_network, ministack_net_ip, t
     # Publish the holder and ENI together. StopTask must not remove the
     # holder while the attachment helper is using its PID.
     try:
-        eni = vpc_network.attach(docker_client, holder, task) if isolated else None
+        eni = vpc_network.attach(
+            docker_client, holder, task["_subnet"], task["_vpc_groups"],
+            f"ECS task {task_arn}", "interface", task,
+        ) if isolated else None
     except Exception:
         _remove_docker_container(docker_client, holder)
         raise

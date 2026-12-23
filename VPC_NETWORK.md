@@ -1,12 +1,78 @@
-# Isolated ECS tasks
+# Isolated ECS tasks, AgentCore sessions and Lambda functions
 
-Set `MINISTACK_VPC_NETWORK=1` on the Docker gateway. Run an `awsvpc` task in
-an IPv4 subnet. To use CloudWatch Logs, for example, create an interface
+Set `MINISTACK_VPC_NETWORK=1` on the Docker gateway and choose an IPv4
+subnet. For ECS, use `awsvpc`. To use CloudWatch Logs, create an interface
 endpoint for `com.amazonaws.us-east-1.logs` in the same VPC, enable private
-DNS and allow TCP 443 out of the task and into the endpoint. The SDK can
+DNS and allow TCP 443 out of the workload and into the endpoint. The SDK can
 then use `logs.us-east-1.amazonaws.com`. Without private DNS the endpoint's
 own Regional and zonal names still resolve. The endpoint needs no running
-task when created.
+workload when created.
+
+## Connecting AgentCore and Lambda
+
+The same flag, Docker gateway and Linux bridge requirements apply to all
+three services. With the flag unset, existing networking and executor
+selection stay unchanged.
+
+* For [AgentCore Runtime and Code Interpreter](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/agentcore-vpc.html),
+  set `networkConfiguration.networkMode` to `VPC`. Set `subnets` and
+  `securityGroups` under `networkModeConfig` for a runtime or `vpcConfig`
+  for an interpreter. PUBLIC and SANDBOX keep their usual behavior.
+* For [Lambda](https://docs.aws.amazon.com/lambda/latest/dg/configuration-vpc.html),
+  set `VpcConfig.SubnetIds` and `VpcConfig.SecurityGroupIds`. Use
+  `LAMBDA_EXECUTOR=docker` for Zip functions. MiniStack refuses local
+  workers, subprocesses and proxy execution for isolated functions, and
+  ignores `LAMBDA_DOCKER_FLAGS` for them. An unavailable Docker daemon fails the invocation.
+  Functions without subnets keep their existing executor.
+* Each container uses one requester-managed interface in the owner's
+  account and Region. MiniStack chooses a configured subnet with the
+  fewest allocated interfaces. A warm Lambda container keeps its address.
+  AWS can share interfaces across compatible AgentCore resources and across
+  Lambda functions with the same subnet and groups. MiniStack uses separate
+  interfaces so it can enforce source identity. The interface types are
+  `agentic_ai` and `lambda`. Descriptions identify the resource locally.
+* Only the holder joins the bridge. The service starts customer code in
+  that network namespace after the rules and interface are in place.
+  A failed attachment aborts startup. Stopping or expiring a session,
+  deleting its resource, evicting a warm container or resetting the stack
+  releases the interface and clears its tracked connections.
+* Clients use AWS DNS names and the gateway certificate bundle. MiniStack
+  supplies no `AWS_ENDPOINT_URL`, gateway hosts entry or published port.
+  Lambda receives temporary execution-role credentials in the environment.
+  An AgentCore session with an execution role can use
+  [microVM metadata](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/security-credentials-management.html)
+  at `169.254.169.254`. Only the role name and its temporary credentials
+  under `/latest/meta-data/iam/security-credentials/` are available.
+  A token from `PUT /latest/api/token` belongs to one interface. MiniStack
+  requires it when [requireMMDSV2](https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_RuntimeMetadataConfiguration.html)
+  is true. Code Interpreter sessions always require it, and their metadata
+  names the role `execution_role`. ECS and Lambda have no access to that address. Only ECS can
+  use the ECS metadata address.
+
+### Service calls
+
+MiniStack starts a separate Docker exec in the trusted holder for each
+health check, invocation or Lambda Runtime Interface Emulator (RIE)
+request. It opens one connection to `127.0.0.1:8080` in that namespace.
+There is no service listener on the gateway and no routing by a
+workload-supplied identifier. The helper cannot follow redirects. Each
+response frame requires a credit from the gateway and carries at most
+64 KiB. Header parsing, wire bytes, response size and elapsed time are
+bounded. AgentCore allows 30 seconds for headers and up to 100 MiB over
+one hour for an invocation, with a 30-second idle timeout. Lambda uses its function timeout and a
+6 MiB response ceiling for buffered calls or 200 MiB for streaming calls.
+A failed AgentCore stream ends without a success frame.
+Commands and file transfers still use Docker exec and copy.
+
+Security groups govern separate connections over the VPC, including
+connections to port 8080 over the private IP. They do not govern service
+calls over loopback. A workload that listens on all interfaces can also
+receive traffic permitted by its security groups.
+
+Isolated Lambda images must serve the RIE invocation path on port 8080.
+Images that require a gateway-hosted Runtime API cannot run this way.
+The gateway's Node.js streaming callback is disabled in isolated mode.
+RIE may buffer output and drop error trailers.
 
 ## What the network allows
 
@@ -55,7 +121,7 @@ task when created.
 The namespace has IP forwarding disabled and no link to another network.
 A non-root process in that namespace accepts connections and uses only its
 Docker exec stream to reach MiniStack. The gateway binds the stream to the
-VPC and uses the accepted socket's addresses to identify the task and
+VPC and uses the accepted socket's addresses to identify the workload and
 endpoint. A separate ASGI entry point checks every request, including
 HTTP/2 streams, against the current binding and the selected handler. It
 cannot dispatch to the administration routes.
@@ -73,12 +139,12 @@ MiniStack still assembles a PUT body in memory.
 If the exec channel dies, existing endpoint connections drop. The gateway
 tries to start a replacement listener in the same namespace. Retry requests
 after recovery. If startup fails, the gateway logs the router ID and error.
-Stop all tasks in that VPC and start them again to recreate the namespace.
+Stop all workloads in that VPC and start them again to recreate the namespace.
 
 Endpoint TLS uses the gateway certificate even when its public port is
 plain HTTP. With VPC networking enabled the generated certificate covers
 `MINISTACK_REGION` (default `us-east-1`) and any comma-separated regions
-in `MINISTACK_VPC_TLS_REGIONS`. Set these before starting MiniStack. Task
+in `MINISTACK_VPC_TLS_REGIONS`. Set these before starting MiniStack. Workload
 attachment fails with a configuration error in an uncovered region. The
 generator rejects a list too large for a small TLS handshake. MiniStack
 leaves `MINISTACK_SSL_CERT` and `MINISTACK_SSL_KEY` unchanged. If you

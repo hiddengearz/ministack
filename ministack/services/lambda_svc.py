@@ -53,7 +53,7 @@ from functools import wraps
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
-from ministack.core import container_reaper, emulated_hosts
+from ministack.core import container_reaper, emulated_hosts, vpc_network, vpc_service
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.concurrency import esm_wake, run_reentrant, spawn_background
 from ministack.core.lambda_runtime import _PROVIDED_INIT_TIMEOUT as _INIT_PHASE_TIMEOUT
@@ -1746,7 +1746,12 @@ def _snapstart_init_in_rie(container, tmpdir, config: dict) -> None:
     token = next((item.split("=", 1)[1] for item in env if item.startswith("_MS_INIT_PROBE=")), "")
     if not token:
         return
-    result = _invoke_rie(container, {"_ms_init_probe": token}, int(config.get("Timeout", 3)), new_uuid())
+    try:
+        result = _invoke_rie(container, {"_ms_init_probe": token}, int(config.get("Timeout", 3)), new_uuid())
+    except Exception:
+        if isolated_vpc(config):
+            _kill_pool_entry({"container": container, "tmpdir": tmpdir})
+        raise
     if result.get("error"):
         _kill_pool_entry({"container": container, "tmpdir": tmpdir})
         body = result.get("body")
@@ -1778,6 +1783,8 @@ def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
         try:
             runtime = ver_config.get("Runtime", "")
             package_type = ver_config.get("PackageType", "Zip")
+            if error := _isolation_error(ver_config):
+                raise RuntimeError(error)
             in_container = runs_snapstart_in_container(ver_config) and _docker_available and _get_docker_client() is not None
             use_docker = not in_container and (
                 LAMBDA_STRICT
@@ -1822,6 +1829,20 @@ def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
         target=ctx_snapshot.run, args=(_provision,), daemon=True,
         name="ministack-lambda-snapstart-init",
     ).start()
+
+
+def isolated_vpc(config):
+    return vpc_network.enabled() and bool((config.get("VpcConfig") or {}).get("SubnetIds"))
+
+
+def _isolation_error(config):
+    if not isolated_vpc(config):
+        return None
+    if (_proxy_url_for(config) or config.get("_ms_runtime_api") or runs_snapstart_in_container(config)
+            or not (LAMBDA_STRICT or LAMBDA_EXECUTOR == "docker" or config.get("PackageType") == "Image"
+                    or not config.get("Runtime", "python3.12").startswith(("python", "nodejs", "provided")))):
+        return "VPC functions require the Docker RIE executor. Host, proxy and local execution are disabled."
+    return None
 
 
 def _vpc_config_with_id(request_config: dict | None) -> dict:
@@ -3065,7 +3086,9 @@ def _delete_function(name: str, query_params: dict, path_qualifier: str | None =
                 f"Function version {qualifier} cannot be deleted because it is referenced by an alias.",
                 409,
             )
-        _functions[name]["versions"].pop(qualifier, None)
+        deleted = _functions[name]["versions"].pop(qualifier, None)
+        if deleted and isolated_vpc(deleted.get("config", {})):
+            _pool_kill_function(get_account_id(), name, qualifier)
         # The version's warm worker (SnapStart pre-initialized it at publish,
         # or a past invoke spawned it) has nothing left to serve.
         invalidate_worker(name, qualifier=qualifier,
@@ -3396,6 +3419,9 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
 
     if invocation_type == "DryRun":
         return 204, {"X-Amz-Executed-Version": executed_version}, b""
+
+    if error := _isolation_error(exec_config):
+        return error_response_json("ServiceException", error, 500)
 
     durable_config = exec_config.get("DurableConfig") or {}
     execution_timeout = durable_config.get("ExecutionTimeout")
@@ -3748,6 +3774,12 @@ _reaper_lock = threading.Lock()
 
 def _warm_pool_key(func_name: str, config: dict) -> str:
     acct, region = _account_region_from_function_config(config)
+    if isolated_vpc(config):
+        # Never reuse another version's namespace, including a non-VPC version with the same code.
+        binding = json.dumps([config["VpcConfig"], config.get("Role"), config.get("ImageUri"),
+                              config.get("CodeSha256")], sort_keys=True)
+        digest = hashlib.sha256(binding.encode()).hexdigest()
+        return f"{acct}:{region}:{func_name}:vpc:{config.get('Version', '$LATEST')}:{digest}"
     if config.get("PackageType") == "Image":
         return f"{acct}:{region}:{func_name}:image:{config.get('ImageUri', '')}"
     return f"{acct}:{region}:{func_name}:zip:{config.get('CodeSha256', 'nosha')}"
@@ -3755,6 +3787,11 @@ def _warm_pool_key(func_name: str, config: dict) -> str:
 
 def _is_container_running(container) -> bool:
     try:
+        workload = getattr(container, "_vpc_workload", None)
+        if isinstance(workload, vpc_network.Workload):
+            # A fresh environment must cover the maximum 15-minute invocation.
+            if workload.role.record.get("Expiration", 0) <= time.time() + 900:
+                return False
         container.reload()
         return container.status == "running"
     except Exception:
@@ -3777,6 +3814,9 @@ def _kill_pool_entry(entry: dict) -> None:
         except Exception as exc:
             logger.warning("Lambda container %s not removed (%s); the reaper reclaims it once it has stopped",
                            getattr(container, "id", "?"), exc)
+        workload = getattr(container, "_vpc_workload", None)
+        if workload:
+            workload.close()
     tmpdir = entry.get("tmpdir")
     if tmpdir and os.path.exists(tmpdir):
         import shutil
@@ -3811,8 +3851,13 @@ def _pool_acquire(key: str, max_concurrency: int | None):
     with _warm_pool_lock:
         entries = _warm_pool.setdefault(key, [])
         # Prune dead containers inline. container.reload() is a cheap Docker API call.
-        alive = [e for e in entries if _is_container_running(e["container"])]
+        isolated = key.split(":")[3:4] == ["vpc"]
+        alive = [e for e in entries if (isolated and e["in_use"]) or _is_container_running(e["container"])]
         if len(alive) != len(entries):
+            if isolated:
+                for entry in entries:
+                    if entry not in alive:
+                        _kill_pool_entry(entry)
             _warm_pool[key] = alive
             entries = alive
         # Reuse a free live container
@@ -3895,7 +3940,7 @@ def _pool_clear_all() -> None:
         _kill_pool_entry(e)
 
 
-def _pool_kill_function(account: str, func_name: str) -> None:
+def _pool_kill_function(account: str, func_name: str, version=None) -> None:
     """Kill every pooled docker container for a function across all qualifiers.
 
     The pool key is ``{account}:{region}:{func_name}:zip:{CodeSha256}`` (or
@@ -3919,6 +3964,10 @@ def _pool_kill_function(account: str, func_name: str) -> None:
             # key == "{account}:{region}:{func_name}:{zip|image}:{...}"
             parts = key.split(":")
             if len(parts) >= 3 and parts[0] == account and parts[2] == func_name:
+                if parts[3:4] == ["vpc"] and parts[1] != get_region():
+                    continue
+                if version and parts[3:5] != ["vpc", version]:
+                    continue
                 to_kill.extend(_warm_pool.pop(key))
     for e in to_kill:
         _kill_pool_entry(e)
@@ -4498,8 +4547,28 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str, *, relay=
     # is reachable from inside the container (issue #1149), consistent with the
     # AWS_ENDPOINT_URL rewrite. Without this the PUT fails with ConnectionRefused
     # and the stack hangs on the custom resource until ServiceTimeout.
-    if isinstance(event, dict) and event.get("ResponseURL"):
+    workload = getattr(container, "_vpc_workload", None)
+    isolated = isinstance(workload, vpc_network.Workload)
+    if not isolated and isinstance(event, dict) and event.get("ResponseURL"):
         event = {**event, "ResponseURL": _rewrite_host_for_container(event["ResponseURL"])}
+    def read_logs(since=None):
+        kwargs = {"stdout": True, "stderr": True}
+        if since is not None:
+            kwargs["since"] = since
+        if not isolated:
+            return container.logs(**kwargs).decode("utf-8", errors="replace").strip()
+        # A workload may print forever. Never buffer its entire log on the gateway.
+        stream = container.logs(**kwargs, stream=True, follow=False, tail=1024)
+        try:
+            data = bytearray()
+            for chunk in stream:
+                data.extend(chunk[:1048576 - len(data)])
+                if len(data) == 1048576:
+                    break
+            return data.decode("utf-8", errors="replace").strip()
+        finally:
+            stream.close()
+
     max_attempts = int(timeout * 10) + 20
     dialed = None
     connect_deadline = time.time() + min(timeout + 2.0, _RIE_CONNECT_RETRY_SECONDS)
@@ -4511,35 +4580,55 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str, *, relay=
             break
         attempt_start = time.time()
         try:
-            networks = container.attrs.get("NetworkSettings", {}).get("Networks", {})
-            # Try Docker network first (container-to-container)
-            container_ip = None
-            network = _lambda_network(_get_docker_client())
-            if network:
-                container_ip = networks.get(network, {}).get("IPAddress", "")
-            if not container_ip and _running_in_container():
-                # DinD: host-mapped ports aren't reachable from inside this container.
-                # Use the Lambda container's IP on any available Docker network.
-                for net_info in networks.values():
-                    ip = net_info.get("IPAddress", "")
-                    if ip:
-                        container_ip = ip
-                        break
-            if container_ip:
-                rie_url = f"http://{container_ip}:8080/2015-03-31/functions/function/invocations"
-                dialed = (container_ip, next((n for n, i in networks.items() if i.get("IPAddress") == container_ip), ""))
+            if isolated:
+                invoke_time = time.time()
+                sink = _response_chunk_sink.get()
+                limit = (200 if sink else 6) * 1024 * 1024
+                resp = vpc_service.Response(
+                    workload.holder, "/2015-03-31/functions/function/invocations", json.dumps(event).encode(),
+                    {"Content-Type": "application/json", "X-Amzn-RequestId": request_id}, timeout, limit)
+                try:
+                    publish = sink if 200 <= resp.status < 300 else None
+                    data = io.BytesIO()
+                    while chunk := resp.read1(vpc_service.CHUNK):
+                        if publish:
+                            publish(chunk)
+                        data.write(chunk)
+                    raw = data.getvalue()
+                finally:
+                    resp.close()
+                if not 200 <= resp.status < 300:
+                    raise urllib.error.HTTPError("", resp.status, "RIE failed", resp.headers, io.BytesIO(raw))
             else:
-                ports = container.ports.get("8080/tcp") or []
-                if not ports:
-                    continue
-                rie_url = f"http://127.0.0.1:{ports[0]['HostPort']}/2015-03-31/functions/function/invocations"
-            invoke_time = time.time()
-            req = urllib.request.Request(
-                rie_url, data=json.dumps(event).encode(),
-                headers={"Content-Type": "application/json", "X-Amzn-RequestId": request_id},
-            )
-            resp = urllib.request.urlopen(req, timeout=timeout)
-            raw = resp.read()
+                networks = container.attrs.get("NetworkSettings", {}).get("Networks", {})
+                # Try Docker network first (container-to-container)
+                container_ip = None
+                network = _lambda_network(_get_docker_client())
+                if network:
+                    container_ip = networks.get(network, {}).get("IPAddress", "")
+                if not container_ip and _running_in_container():
+                    # DinD: host-mapped ports aren't reachable from inside this container.
+                    # Use the Lambda container's IP on any available Docker network.
+                    for net_info in networks.values():
+                        ip = net_info.get("IPAddress", "")
+                        if ip:
+                            container_ip = ip
+                            break
+                if container_ip:
+                    rie_url = f"http://{container_ip}:8080/2015-03-31/functions/function/invocations"
+                    dialed = (container_ip, next((n for n, i in networks.items() if i.get("IPAddress") == container_ip), ""))
+                else:
+                    ports = container.ports.get("8080/tcp") or []
+                    if not ports:
+                        continue
+                    rie_url = f"http://127.0.0.1:{ports[0]['HostPort']}/2015-03-31/functions/function/invocations"
+                invoke_time = time.time()
+                req = urllib.request.Request(
+                    rie_url, data=json.dumps(event).encode(),
+                    headers={"Content-Type": "application/json", "X-Amzn-RequestId": request_id},
+                )
+                resp = urllib.request.urlopen(req, timeout=timeout)
+                raw = resp.read()
             body = raw.decode("utf-8", errors="replace")
             raw_payload = False
             try:
@@ -4548,8 +4637,7 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str, *, relay=
                 parsed, raw_payload = body, True
             # The REPORT line can reach the container log after RIE has answered.
             deadline = time.monotonic() + 0.25
-            while (f"REPORT RequestId: {request_id}" not in (logs := container.logs(
-                    stdout=True, stderr=True, since=invoke_time).decode("utf-8", errors="replace").strip())
+            while (f"REPORT RequestId: {request_id}" not in (logs := read_logs(invoke_time))
                    and time.monotonic() < deadline):
                 time.sleep(0.05)
             # The two POSTs can finish in either order. Only the relay
@@ -4583,15 +4671,14 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str, *, relay=
                     result["timeout"] = True
             return result
         except (urllib.error.URLError, ConnectionRefusedError, OSError) as exc:
-            delivered = f"START RequestId: {request_id}" in container.logs(
-                stdout=True, stderr=True, since=attempt_start).decode("utf-8", errors="replace")
+            if isolated and not isinstance(exc, (ConnectionRefusedError, TimeoutError, urllib.error.HTTPError)):
+                raise  # No retry after a possible delivery.
+            delivered = f"START RequestId: {request_id}" in read_logs(attempt_start)
             if delivered or not _rie_failure_is_retryable(exc):
                 # Once RIE logged START the runtime has the event: it exited
                 # mid-invoke. Re-sending would run the handler a second time
                 # (for a durable function, with a stale CheckpointToken).
-                logs = container.logs(
-                    stdout=True, stderr=True, since=attempt_start
-                ).decode("utf-8", errors="replace").strip()
+                logs = read_logs(attempt_start)
                 if delivered and _rie_failure_is_retryable(exc):
                     # The connection dropped after delivery: report the exit
                     # RIE logged, as AWS does ("Runtime exited with error").
@@ -4612,7 +4699,7 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str, *, relay=
             time.sleep(0.1)
             continue
     # Never became reachable
-    stdout = container.logs(stdout=True, stderr=True).decode("utf-8", errors="replace").strip()
+    stdout = read_logs()
     if dialed and container.status == "running":
         # The runtime is up but MiniStack cannot reach it: say where, not what the runtime last logged.
         return _service_error_response(
@@ -5354,6 +5441,9 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     runtime = config.get("Runtime", "python3.12")
     handler = config.get("Handler", "index.handler")
     timeout = int(config.get("Timeout", 30 if package_type == "Image" else 3))
+    isolated = isolated_vpc(config)
+    if error := _isolation_error(config):
+        raise RuntimeError(error)
     env_vars = _runtime_env_vars(config)
     image_config = ((config.get("ImageConfigResponse") or {}).get("ImageConfig")
                     or config.get("ImageConfig") or {})
@@ -5394,7 +5484,8 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         "AWS_LAMBDA_FUNCTION_VERSION": config.get("Version", "$LATEST"),
         "AWS_LAMBDA_LOG_STREAM_NAME": new_uuid(),
     }
-    container_env.update(execution_credentials(config))
+    if not isolated:
+        container_env.update(execution_credentials(config))
     if package_type == "Image":
         container_env.update({
             "AWS_ACCOUNT_ID": get_account_id(),
@@ -5449,34 +5540,35 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
             "the warm worker, which supports X-Ray.",
             config.get("FunctionName", "?"),
         )
-    # AWS_ENDPOINT_URL set *after* function env so it always points at ministack.
-    # Replace localhost/127.0.0.1 with host.docker.internal so the container
-    # can reach the host where ministack is running.
-    endpoint = _normalize_endpoint_url(os.environ.get("AWS_ENDPOINT_URL", ""))
-    if not endpoint:
-        endpoint = _normalize_endpoint_url(env_vars.get("AWS_ENDPOINT_URL", ""))
-    if not endpoint:
-        endpoint = _normalize_endpoint_url(env_vars.get("LOCALSTACK_HOSTNAME", ""))
-    if not endpoint:
-        from ministack.core import tls as _tls
+    if not isolated:
+        # AWS_ENDPOINT_URL set *after* function env so it always points at ministack.
+        # Replace localhost/127.0.0.1 with host.docker.internal so the container
+        # can reach the host where ministack is running.
+        endpoint = _normalize_endpoint_url(os.environ.get("AWS_ENDPOINT_URL", ""))
+        if not endpoint:
+            endpoint = _normalize_endpoint_url(env_vars.get("AWS_ENDPOINT_URL", ""))
+        if not endpoint:
+            endpoint = _normalize_endpoint_url(env_vars.get("LOCALSTACK_HOSTNAME", ""))
+        if not endpoint:
+            from ministack.core import tls as _tls
 
-        port = os.environ.get("GATEWAY_PORT", os.environ.get("EDGE_PORT", "4566"))
-        scheme = "https" if _tls.use_ssl_enabled() else "http"
-        endpoint = f"{scheme}://host.docker.internal:{port}"
-    else:
-        # Rewrite localhost/127.0.0.1 → host.docker.internal for container access
-        endpoint = _rewrite_host_for_container(endpoint)
-    container_env["AWS_ENDPOINT_URL"] = endpoint
-    if config.get("_ms_runtime_api"):
-        # ContainerWorker: the runtime talks to MiniStack's Runtime API, not RIE, and inits as SnapStart does.
-        api_host = urlparse(endpoint).hostname if _running_in_container() else "host.docker.internal"
-        container_env["AWS_LAMBDA_RUNTIME_API"] = f"{api_host}:{config['_ms_runtime_api']}"
-        container_env["AWS_LAMBDA_INITIALIZATION_TYPE"] = "snap-start"
-    # The host MiniStack advertises for itself (custom-resource ResponseURLs
-    # carry it); the Node shim downgrades https to http for it.
-    advertised_host = os.environ.get("MINISTACK_HOST", "").split(":")[0]
-    if advertised_host and package_type == "Zip":
-        container_env["_MS_GATEWAY_HOSTS"] = advertised_host
+            port = os.environ.get("GATEWAY_PORT", os.environ.get("EDGE_PORT", "4566"))
+            scheme = "https" if _tls.use_ssl_enabled() else "http"
+            endpoint = f"{scheme}://host.docker.internal:{port}"
+        else:
+            # Rewrite localhost/127.0.0.1 → host.docker.internal for container access
+            endpoint = _rewrite_host_for_container(endpoint)
+        container_env["AWS_ENDPOINT_URL"] = endpoint
+        if config.get("_ms_runtime_api"):
+            # ContainerWorker: the runtime talks to MiniStack's Runtime API, not RIE, and inits as SnapStart does.
+            api_host = urlparse(endpoint).hostname if _running_in_container() else "host.docker.internal"
+            container_env["AWS_LAMBDA_RUNTIME_API"] = f"{api_host}:{config['_ms_runtime_api']}"
+            container_env["AWS_LAMBDA_INITIALIZATION_TYPE"] = "snap-start"
+        # The host MiniStack advertises for itself (custom-resource ResponseURLs
+        # carry it); the Node shim downgrades https to http for it.
+        advertised_host = os.environ.get("MINISTACK_HOST", "").split(":")[0]
+        if advertised_host and package_type == "Zip":
+            container_env["_MS_GATEWAY_HOSTS"] = advertised_host
 
     # Mounts (Zip only — Image bakes code in). Layers are NEVER bind-mounted:
     # AWS merges every layer's contents into /opt (so /opt/python, /opt/lib,
@@ -5534,7 +5626,7 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         # control-plane FunctionArn (already in ``_LAMBDA_FUNCTION_ARN``)
         # before user code sees it. ``provided`` bootstraps and Image-type
         # functions own their code path end-to-end and cannot be shimmed.
-        if runtime.startswith("nodejs"):
+        if not isolated and runtime.startswith("nodejs"):
             relay = _write_shim_file(code_dir, "_ms_stream.cjs", _JS_STREAM_RELAY)
             if relay:
                 options = container_env.get("NODE_OPTIONS", "")
@@ -5546,18 +5638,19 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
             if runtime.startswith("python"):
                 container_env["_MS_INIT_PROBE"] = secrets.token_hex(16)
 
-    trust_copies = [] if _running_in_container() else None
+    trust_copies = [] if isolated or _running_in_container() else None
     own_ca: list = []
-    _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime, trust_copies, own_ca)
+    _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime, trust_copies, own_ca, isolated=isolated)
 
     if mounts:
         run_kwargs["mounts"] = mounts
-    network = _lambda_network(client)
-    if network:
-        run_kwargs["network"] = network
-    else:
-        # The runtime is reached on its network address when there is one; otherwise on loopback only.
-        run_kwargs["ports"] = {"8080/tcp": ("127.0.0.1", None)}
+    if not isolated:
+        network = _lambda_network(client)
+        if network:
+            run_kwargs["network"] = network
+        else:
+            # The runtime is reached on its network address when there is one; otherwise on loopback only.
+            run_kwargs["ports"] = {"8080/tcp": ("127.0.0.1", None)}
 
     # AWS runs a function on the architecture it declares. Docker otherwise
     # picks the host's, so an arm64 function on an x86_64 host quietly ran as
@@ -5575,7 +5668,12 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
                      config.get("FunctionName"), docker_platform)
         docker_platform = None
     # An explicit --platform in LAMBDA_DOCKER_FLAGS wins over the declaration and never falls back.
-    flag_platform = _parse_docker_flags(LAMBDA_DOCKER_FLAGS).get("platform") if LAMBDA_DOCKER_FLAGS else None
+    docker_flags = LAMBDA_DOCKER_FLAGS
+    if isolated and docker_flags:
+        # A flag could add a network, a mount or a privilege.
+        logger.warning("Lambda %s is in an isolated VPC; ignoring LAMBDA_DOCKER_FLAGS", config.get("FunctionName"))
+        docker_flags = ""
+    flag_platform = _parse_docker_flags(docker_flags).get("platform") if docker_flags else None
     docker_platform = flag_platform or docker_platform
     docker_arch = docker_platform.rsplit("/", 1)[1] if docker_platform else None
     if docker_platform:
@@ -5596,8 +5694,8 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         return _spawn_lambda_container(config, code_zip, _pin_platform=False)
 
     # Apply LAMBDA_DOCKER_FLAGS — merge parsed kwargs into run_kwargs
-    if LAMBDA_DOCKER_FLAGS:
-        df_kwargs = _parse_docker_flags(LAMBDA_DOCKER_FLAGS)
+    if docker_flags:
+        df_kwargs = _parse_docker_flags(docker_flags)
         df_env = df_kwargs.pop("environment", {})
         if df_env:
             container_env.update(df_env)
@@ -5614,16 +5712,21 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     # at that name, as the ECS and EKS container paths already do. After the
     # flags merge, and setdefault twice over, so an explicit
     # `--add-host host.docker.internal:...` in LAMBDA_DOCKER_FLAGS still wins.
-    if "host.docker.internal" in endpoint or "host.docker.internal" in container_env.get("AWS_LAMBDA_RUNTIME_API", ""):
-        run_kwargs.setdefault("extra_hosts", {}).setdefault(
-            "host.docker.internal", "host-gateway"
-        )
-    s3_host, s3_buckets = _plumb_s3_regional_endpoint(run_kwargs, container_env, env_vars, endpoint)
-    # The AWS names of the APIs and Function URLs MiniStack emulates resolve to it, not to AWS.
-    hosts_address = _emulated_hosts_address(run_kwargs, endpoint)
-    function_arn = config.get("FunctionArn") or ""
-    hosts_account = function_arn.split(":")[4] if function_arn.count(":") >= 5 else get_account_id()
-    emulated_names = emulated_hosts.add_to(run_kwargs, hosts_address, hosts_account) if hosts_address else None
+    if isolated:
+        s3_host = hosts_address = None
+        for key in ("_MS_GATEWAY_HOSTS", "_MS_STREAM_API", "LOCALSTACK_HOSTNAME", "AWS_ENDPOINT_URL"):
+            container_env.pop(key, None)
+    else:
+        if "host.docker.internal" in endpoint or "host.docker.internal" in container_env.get("AWS_LAMBDA_RUNTIME_API", ""):
+            run_kwargs.setdefault("extra_hosts", {}).setdefault(
+                "host.docker.internal", "host-gateway"
+            )
+        s3_host, s3_buckets = _plumb_s3_regional_endpoint(run_kwargs, container_env, env_vars, endpoint)
+        # The AWS names of the APIs and Function URLs MiniStack emulates resolve to it, not to AWS.
+        hosts_address = _emulated_hosts_address(run_kwargs, endpoint)
+        function_arn = config.get("FunctionArn") or ""
+        hosts_account = function_arn.split(":")[4] if function_arn.count(":") >= 5 else get_account_id()
+        emulated_names = emulated_hosts.add_to(run_kwargs, hosts_address, hosts_account) if hosts_address else None
 
     from ministack.services import ecr
     if package_type == "Image" and ecr._held_image(image) is not None:
@@ -5669,14 +5772,14 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     # Lambda serves every execution environment the Runtime API and names it in the reserved
     # AWS_LAMBDA_RUNTIME_API, which an image's runtime interface client requires (runtimes-api.html).
     runtime_api = None
-    if package_type == "Image" or relay:
+    if not isolated and (package_type == "Image" or relay):
         bind_host, api_host = _runtime_api_address(client, network)
         if api_host == "host.docker.internal":
             run_kwargs.setdefault("extra_hosts", {}).setdefault("host.docker.internal", "host-gateway")
     if relay:
         runtime_api = ContainerRuntimeAPI(bind_host)
         container_env["_MS_STREAM_API"] = f"{api_host}:{runtime_api.port}"
-    elif package_type == "Image":
+    elif not isolated and package_type == "Image":
         from ministack.services import ec2
 
         # Pick a stable emulated AZ for this environment, preferring a configured subnet.
@@ -5689,7 +5792,26 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         container_env["AWS_LAMBDA_METADATA_API"] = container_env["AWS_LAMBDA_RUNTIME_API"]
         container_env["AWS_LAMBDA_METADATA_TOKEN"] = runtime_api.metadata_token
 
+    workload = None
+    if isolated:
+        from ministack.core.vpc_gateway import ExecutionRole
+        # Do not copy host credentials even in permissive mode.
+        role = ExecutionRole(config["Role"], config["FunctionName"])
+        vpc = config["VpcConfig"]
+        workload = vpc_network.Workload(
+            client, vpc["SubnetIds"], vpc.get("SecurityGroupIds", []),
+            f"AWS Lambda VPC ENI-{config['FunctionName']}-{new_uuid()}", "lambda", run_kwargs["labels"])
+        workload.role = role
+        try:
+            workload.configure(run_kwargs)
+            container_env.update(role.environment())
+        except Exception:
+            workload.close()
+            raise
+
     def _close_runtime_api():
+        if workload:
+            workload.close()
         if runtime_api is not None:
             runtime_api.close()
 
@@ -5714,6 +5836,8 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
             return _platform_fallback(f"container create failed: {exc}")
         raise
     try:
+        if workload:
+            container._vpc_workload = workload
         if _use_docker_cp or _cp_layers or trust_copies:
             # Code: cp'd only in DinD mode (otherwise it's bind-mounted above).
             if _use_docker_cp:
@@ -5809,7 +5933,7 @@ def _execute_function_docker(func: dict, event: dict, request_id: str) -> dict:
     # (there's no meaningful fallback). For Zip, strict mode hard-fails too;
     # permissive mode falls back to the in-process executors.
     if not _docker_available:
-        if package_type == "Image" or LAMBDA_STRICT:
+        if package_type == "Image" or LAMBDA_STRICT or isolated_vpc(config):
             return _service_error_response(
                 "MiniStack could not run the function: Docker is required and the docker SDK is not installed")
         if runtime.startswith(("python", "nodejs")):
@@ -5819,7 +5943,7 @@ def _execute_function_docker(func: dict, event: dict, request_id: str) -> dict:
         return _execute_function_local(func, event, request_id)
 
     if _get_docker_client() is None:
-        if package_type == "Image" or LAMBDA_STRICT:
+        if package_type == "Image" or LAMBDA_STRICT or isolated_vpc(config):
             return _service_error_response(
                 "MiniStack could not run the function: cannot connect to the Docker daemon")
         logger.warning("Docker daemon unreachable – falling back")
@@ -5830,6 +5954,8 @@ def _execute_function_docker(func: dict, event: dict, request_id: str) -> dict:
     # Zip needs code (Image brings it in the image)
     code_zip = func.get("code_zip")
     if package_type == "Zip" and not code_zip:
+        if isolated_vpc(config):
+            return _service_error_response("VPC function has no deployed code")
         return {"body": {"statusCode": 200, "body": "Mock response - no code deployed"}}
 
     if package_type != "Image" and _docker_image_for_runtime(runtime) is None:
@@ -5881,6 +6007,9 @@ def _execute_function_docker(func: dict, event: dict, request_id: str) -> dict:
         time.sleep(0.05)
 
     try:
+        if isolated_vpc(config) and not isinstance(getattr(entry["container"], "_vpc_workload", None),
+                                                  vpc_network.Workload):
+            raise RuntimeError("Missing VPC attachment")
         runtime_api = _image_runtime_apis.get(getattr(entry["container"], "id", None))
         if runtime_api is not None and package_type == "Image":
             result = _invoke_runtime_api(entry["container"], runtime_api, event, timeout, request_id, config)
@@ -6195,8 +6324,12 @@ def _execute_function_dispatch(func: dict, config: dict, event: dict,
 
     # Proxy mode wins over every other executor: the function is bound to a
     # user-managed container, ministack only forwards the event.
+    if error := _isolation_error(config):
+        return _service_error_response(error)
     proxy_url = _proxy_url_for(config)
-    if proxy_url:
+    if isolated_vpc(config):
+        result = _execute_function_docker(func, event, request_id)
+    elif proxy_url:
         result = _execute_function_proxy(func, event, proxy_url, request_id)
     elif runs_snapstart_in_container(config) and _docker_available and _get_docker_client() is not None:
         result = _execute_function_provided_warm(func, event, request_id)

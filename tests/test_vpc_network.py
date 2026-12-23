@@ -179,7 +179,7 @@ def test_failed_conntrack_delete_reserves_ip_until_network_closes(subnet, monkey
     monkeypatch.setattr(net, "_networks", {})
 
     def attach():
-        return net.attach(Mock(), Mock(), {"_subnet": subnet, "_vpc_groups": [], "taskArn": "task"})
+        return net.attach(Mock(), Mock(), subnet, [], "ECS task", "interface", {})
 
     peer, old = attach(), attach()
     ip = old["PrivateIpAddress"]
@@ -568,7 +568,7 @@ def test_rules_are_installed_before_connect(subnet, monkeypatch):
     monkeypatch.setattr(net, "_load", calls.load)
     monkeypatch.setattr(net, "_connect", calls.connect)
     task = {"_subnet": subnet, "_vpc_groups": [], "taskArn": "example"}
-    eni = net.attach(client, holder, task)
+    eni = net.attach(client, holder, subnet, [], "ECS task", "interface", task)
     try:
         assert [call[0] for call in calls.mock_calls] == ["load", "connect"]
         assert net._port(eni) in calls.load.call_args.args[1]
