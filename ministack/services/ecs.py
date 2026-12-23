@@ -45,7 +45,7 @@ import time
 import uuid
 from collections import Counter
 
-from ministack.core import container_reaper, emulated_hosts
+from ministack.core import container_reaper, emulated_hosts, vpc_network
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.concurrency import resource_lock, run_reentrant, spawn_background
 from ministack.core.responses import (
@@ -188,6 +188,7 @@ def get_state():
         t = copy.deepcopy(task)
         t.pop("_docker_ids", None)
         t.pop("_pause_id", None)
+        t.pop("_vpc_eni", None)
         t.pop("_metadata_tokens", None)
         # The container is gone with the process; its address must not outlive it.
         t.pop("_container_ip", None)
@@ -2001,12 +2002,15 @@ def _start_task_holder(task, td, docker_client, ecs_network, ministack_net_ip, t
     """Start the container whose network stack every container of an awsvpc task joins."""
     from docker.errors import ImageNotFound
     task_arn = task["taskArn"]
+    isolated = "_vpc_groups" in task
     try:
         docker_client.images.get(_PAUSE_IMAGE)
     except ImageNotFound:
         try:
             docker_client.images.pull(_PAUSE_IMAGE)
         except Exception as exc:
+            if isolated:
+                raise RuntimeError(f"Cannot start VPC network holder: {exc}") from exc
             raise _ImagePullError(f"{_PAUSE_IMAGE}: {exc}") from exc
     kwargs = dict(
         detach=True,
@@ -2014,19 +2018,34 @@ def _start_task_holder(task, td, docker_client, ecs_network, ministack_net_ip, t
         labels=_task_container_labels(td, task_arn, cluster_arn, "~internal~ecs~pause"),
         network=ecs_network,
     )
-    if not ministack_net_ip:
-        kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
-    # The task's containers share this container's hosts file.
-    emulated_hosts.add_to(kwargs, _emulated_hosts_address(False, ministack_net_ip), task_arn.split(":")[4])
+    if isolated:
+        kwargs["network"] = "none"
+    else:
+        if not ministack_net_ip:
+            kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
+        # The task's containers share this container's hosts file.
+        emulated_hosts.add_to(kwargs, _emulated_hosts_address(False, ministack_net_ip), task_arn.split(":")[4])
     holder = docker_client.containers.run(_PAUSE_IMAGE, **kwargs)
+    # Publish the holder and ENI together. StopTask must not remove the
+    # holder while the attachment helper is using its PID.
+    try:
+        eni = vpc_network.attach(docker_client, holder, task) if isolated else None
+    except Exception:
+        _remove_docker_container(docker_client, holder)
+        raise
     with resource_lock("ecs-task", task_arn):
         active = _task_is_active(task_arn, task)
         if active:
             task["_pause_id"] = holder.id
+            if eni:
+                vpc_network.record_attachment(task, eni)
     if not active:
+        if eni:
+            vpc_network.detach(eni["NetworkInterfaceId"])
         _remove_docker_container(docker_client, holder)
         return None
-    _record_task_ip(task, holder, ecs_network)
+    if not eni:
+        _record_task_ip(task, holder, ecs_network)
     return holder
 
 
@@ -2271,6 +2290,7 @@ def _cleanup_task_resources(task, docker_client, extra_container=None):
         docker_ids = list(task.get("_docker_ids") or [])
         metadata_tokens = list(task.get("_metadata_tokens") or [])
         pause_id = task.pop("_pause_id", None)
+        eni_id = task.pop("_vpc_eni", None)
         task["_docker_ids"] = []
         task["_metadata_tokens"] = []
 
@@ -2286,6 +2306,8 @@ def _cleanup_task_resources(task, docker_client, extra_container=None):
     for docker_id in docker_ids:
         if docker_id not in seen:
             _remove_docker_container(docker_client, docker_id)
+    if eni_id:
+        vpc_network.detach(eni_id)
     if pause_id:
         _remove_docker_container(docker_client or _get_docker(), pause_id)
 
@@ -2725,7 +2747,8 @@ def _start_task_worker(task, td, container_overrides, docker_client):
         logger.debug("ECS: could not detect Ministack network, using default")
 
     holder = None
-    if td.get("networkMode") == "awsvpc" and len(td.get("containerDefinitions", [])) > 1:
+    if td.get("networkMode") == "awsvpc" and (
+            "_vpc_groups" in task or len(td.get("containerDefinitions", [])) > 1):
         holder = _start_task_holder(
             task, td, docker_client, ecs_network, ministack_net_ip, task_id, cluster_arn)
         if holder is None:
@@ -3007,7 +3030,12 @@ def _run_task(data):
             ],
         }
 
+        if network_mode == "awsvpc" and vpc_network.enabled():
+            config = (data.get("networkConfiguration") or {}).get("awsvpcConfiguration") or {}
+            task["_vpc_groups"] = config.get("securityGroups") or []
         _tasks[task_arn] = task
+        if "_vpc_groups" in task and not docker_backed:
+            _fail_task_start(task, None, "ResourceInitializationError: VPC networking requires Docker")
         if req_tags:
             _tags[task_arn] = list(req_tags)
         tasks.append(_sanitize(task))
