@@ -314,6 +314,12 @@ def routed_request(key, service, method, path, body=b"", headers=None, host="loc
 
 
 _SERIAL_TESTS = {
+    "tests/test_vpc_workloads.py::test_workload_traffic",
+    "tests/test_vpc_workloads.py::test_failed_workload_attach",
+    "tests/test_vpc_workloads.py::test_runtime_service_and_metadata",
+    "tests/test_vpc_workloads.py::test_runtime_owner_command_stop_and_subnets",
+    "tests/test_vpc_workloads.py::test_lambda_zip_version",
+    "tests/test_vpc_workloads.py::test_shared_vpc_and_independent_cleanup",
     "tests/test_alb.py::test_elbv2_reset_clears_trust_stores",
     "tests/test_rds.py::test_rds_cluster_password_reset_does_not_leak_to_a_recreated_cluster",
     "tests/test_rds.py::test_rds_cluster_password_reset_is_visible_before_it_settles",

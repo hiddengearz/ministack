@@ -69,11 +69,10 @@ def install(ep):
                     raise ValueError("Invalid endpoint subnet")
                 eni = existing.get(subnet)
                 if not eni:
-                    eni = ec2.allocate_task_interface(subnet, groups, eid)
+                    eni = ec2.allocate_interface(subnet, groups, f"VPC Endpoint Interface {eid}", "vpc_endpoint")
                     created.append(eni["NetworkInterfaceId"])
-                    eni.pop("_ecs_task")
-                    eni.update(InterfaceType="vpc_endpoint", Description=f"VPC Endpoint Interface {eid}",
-                               _endpoint=eid)
+                    eni.pop("_workload")
+                    eni["_endpoint"] = eid
                 enis.append(eni)
             service = service_of(ep)
             if service in ROUTES:

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 MiniStack Contributors. SPDX-License-Identifier: MIT
 # Copies or substantial portions, including AI-assisted ports or rewrites, must retain this notice (see LICENSE).
-"""Isolated IPv4 bridges for awsvpc tasks. Only the holder gets a veth."""
+"""Isolated IPv4 bridges for workloads. Only the holder gets a veth."""
 
 import functools
 import io
@@ -12,7 +12,7 @@ import threading
 from ipaddress import IPv4Address, IPv4Network
 
 from ministack.core import container_reaper, vpc_endpoints
-from ministack.core.responses import get_account_id, get_region, new_uuid
+from ministack.core.responses import get_account_id, get_region, new_uuid, request_scope
 
 logger = logging.getLogger("vpc_network")
 
@@ -126,7 +126,6 @@ def compile_rules(cidr, interfaces, groups, prefixes, destinations=()):
         "ether type ip ip frag-off & 0x3fff != 0 drop",
         f"ip daddr {{ {cidr[2]}, 169.254.169.253 }} udp dport 53 accept",
         f"ip daddr {{ {cidr[2]}, 169.254.169.253 }} tcp dport 53 accept",
-        "ip daddr 169.254.170.2 tcp dport 80 accept",
     ]
     interfaces = list(interfaces)
     peers = interfaces + [e for _, _, e in destinations if e]
@@ -144,6 +143,11 @@ def compile_rules(cidr, interfaces, groups, prefixes, destinations=()):
         if ip not in cidr or not re.fullmatch(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}", mac):
             raise ValueError("Invalid interface binding")
         source = f'iifname "{port}" ether saddr {mac}'
+        kind = eni.get("InterfaceType", "interface")
+        if kind == "interface":
+            local.append(f'iifname "{port}" ip daddr 169.254.170.2 tcp dport 80 accept')
+        elif kind == "agentic_ai":
+            local.append(f'iifname "{port}" ip daddr 169.254.169.254 tcp dport 80 accept')
         guards.extend([
             f"{source} ether type ip ip saddr {ip} accept",
             f"{source} ether type arp arp htype 1 arp ptype ip arp hlen 6 arp plen 4 "
@@ -352,7 +356,7 @@ def _create(client, cidr):
         _exec(router, "ip", "link", "add", "br0", "type", "bridge")
         from ministack.core.vpc_relay import Relay
         resolver = str(IPv4Network(cidr)[2])
-        for address in (resolver, "169.254.169.253", "169.254.170.2"):
+        for address in (resolver, "169.254.169.253", "169.254.170.2", "169.254.169.254"):
             _exec(router, "ip", "addr", "add", f"{address}/32", "dev", "br0")
         _exec(router, "ip", "link", "set", "br0", "up")
         network.relay = Relay(network, resolver)
@@ -393,11 +397,12 @@ def _connect(client, network, holder, eni, subnet):
     )
 
 
-def attach(client, holder, task):
+def attach(client, holder, subnet_id, groups, description, interface_type, metadata):
+    """One live binding. Only service code supplies the metadata record."""
     from ministack.services import ec2
 
     with _lock:
-        eni = ec2.allocate_task_interface(task["_subnet"], task["_vpc_groups"], task["taskArn"])
+        eni = ec2.allocate_interface(subnet_id, groups, description, interface_type)
         try:
             vpc_id = eni["VpcId"]
             key = (get_account_id(), get_region(), vpc_id)
@@ -405,7 +410,7 @@ def attach(client, holder, task):
                 _networks[key] = _create(client, ec2._vpcs[vpc_id]["CidrBlock"])
             network = _networks[key]
             network.interfaces[eni["NetworkInterfaceId"]] = eni
-            network.tasks[eni["PrivateIpAddress"]] = task
+            network.tasks[eni["PrivateIpAddress"]] = metadata
             network.reload(attaching=True)
             subnet = IPv4Network(ec2._subnets[eni["SubnetId"]]["CidrBlock"])
             _connect(client, network, holder, eni, subnet)
@@ -453,3 +458,62 @@ def record_attachment(task, eni):
     }]
     for container in task["containers"]:
         container["networkInterfaces"] = [{"attachmentId": attachment, "privateIpv4Address": ip}]
+
+
+class Workload:
+    """An isolated holder for a single service container. Cleanup can run in any tenant."""
+    def __init__(self, client, subnets, groups, description, interface_type, labels, mmds=None):
+        from ministack.services import ec2
+
+        self.scope = get_account_id(), get_region()
+        self.metadata = {"mmds": mmds}
+        self.role = mmds
+        self.eni = None
+        self.holder = None
+        if not subnets:
+            raise ValueError("VPC networking requires subnets")
+        vpcs = {ec2._subnets[s]["VpcId"] for s in subnets}
+        if len(vpcs) != 1:
+            raise ValueError("All subnets must belong to one VPC")
+        resolver = IPv4Network(ec2._vpcs[vpcs.pop()]["CidrBlock"])[2]
+        try:
+            self.holder = client.containers.create(
+                _own_image(client), entrypoint=["sleep"], command=["infinity"],
+                network="none", dns=[str(resolver)], dns_search=["."], user="65534:65534",
+                labels={**labels, "ministack.vpc.holder": "true"}, cap_drop=["ALL"],
+                read_only=True, healthcheck={"test": ["NONE"]})
+            self.holder.start()
+            with _lock:
+                # Prefer the least occupied subnet, including when other sessions end.
+                counts = {s: 0 for s in subnets}
+                for eni in ec2._network_interfaces.values():
+                    if eni.get("SubnetId") in counts:
+                        counts[eni["SubnetId"]] += 1
+                subnet = min(counts, key=counts.get)
+                self.eni = attach(client, self.holder, subnet, groups, description, interface_type, self.metadata)
+                self.metadata["_vpc_eni"] = self.eni["NetworkInterfaceId"]
+        except Exception:
+            self.close()
+            raise
+
+    def configure(self, kwargs):
+        kwargs.update(network_mode=f"container:{self.holder.id}", cap_drop=["NET_RAW", "NET_ADMIN"],
+                      security_opt=["no-new-privileges:true"])
+        kwargs.pop("extra_hosts", None)
+        env = kwargs["environment"]
+        env.pop("AWS_ENDPOINT_URL", None)
+        env.update(AWS_REGION=self.scope[1], AWS_DEFAULT_REGION=self.scope[1])
+
+    def close(self):
+        with request_scope(*self.scope):
+            if self.eni:
+                detach(self.eni["NetworkInterfaceId"])
+                self.eni = None
+            if self.role:
+                self.role.close()
+            if self.holder:
+                try:
+                    self.holder.remove(force=True, v=True)
+                except Exception:
+                    logger.exception("Could not remove network holder %s", self.holder.id)
+                self.holder = None

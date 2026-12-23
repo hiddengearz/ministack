@@ -163,7 +163,9 @@ class Relay:
         vpc = eni["VpcId"]
         if port == 53 and dst in ("169.254.169.253", str(IPv4Network(self.network.cidr)[2])):
             return eni, None
-        if port == 80 and dst == "169.254.170.2":
+        kind = eni.get("InterfaceType", "interface")
+        if port == 80 and ((dst == "169.254.170.2" and kind == "interface")
+                           or (dst == "169.254.169.254" and kind == "agentic_ai")):
             return eni, None
         if port == 443:
             matches = [ep for ep, address, interface in vpc_endpoints.destinations(vpc)

@@ -203,10 +203,10 @@ def _zone_name_for_az_id(az_id):
 # ── Persistence ────────────────────────────────────────────
 
 def get_state():
-    # ECS restores tasks as stopped. Their temporary addresses must also go.
+    # Workload containers do not survive a restart.
     interfaces = copy.deepcopy(_network_interfaces)
     for key, eni in interfaces.all_items():
-        if eni.get("_ecs_task"):
+        if eni.get("_workload"):
             interfaces.pop_scoped(*key)
     instances = copy.deepcopy(_instances)
     # Container ids would dangle across a restart — the boot sweep reclaims this
@@ -3713,6 +3713,10 @@ def _interface_groups(vpc_id, group_ids):
 
 
 def allocate_task_interface(subnet_id, group_ids, task_arn):
+    return allocate_interface(subnet_id, group_ids, f"ECS task {task_arn}", "interface")
+
+
+def allocate_interface(subnet_id, group_ids, description, interface_type):
     """Called under the VPC attachment lock. Reserve the first usable IPv4 address."""
     _ensure_defaults_initialized()
     subnet = _subnets.get(subnet_id)
@@ -3741,10 +3745,10 @@ def allocate_task_interface(subnet_id, group_ids, task_arn):
     eni = {
         "NetworkInterfaceId": eni_id, "SubnetId": subnet_id, "VpcId": vpc_id,
         "AvailabilityZone": subnet["AvailabilityZone"], "OwnerId": get_account_id(),
-        "Description": f"ECS task {task_arn}", "Status": "in-use", "Groups": groups,
+        "Description": description, "InterfaceType": interface_type, "Status": "in-use", "Groups": groups,
         "MacAddress": "02:00:" + ":".join(f"{b:02x}" for b in block[offset].packed),
         "PrivateIpAddress": ip, "PrivateDnsName": _private_dns_name(ip),
-        "RequesterManaged": True, "_ecs_task": task_arn,
+        "RequesterManaged": True, "_workload": True,
     }
     _network_interfaces[eni_id] = eni
     return eni
@@ -3892,8 +3896,8 @@ def _attach_network_interface(p):
                       f"The network interface '{eni_id}' does not exist", 400)
     if eni.get("_endpoint"):
         return _error("OperationNotPermitted", "The VPC endpoint manages this interface", 400)
-    if eni.get("_ecs_task"):
-        return _error("InvalidNetworkInterface.InUse", "Interface is attached to an ECS task", 400)
+    if eni.get("_workload"):
+        return _error("InvalidNetworkInterface.InUse", "Interface is attached to a workload", 400)
     attachment_id = "eni-attach-" + "".join(random.choices(string.hexdigits[:16], k=17))
     eni["Status"] = "in-use"
     eni["Attachment"] = {

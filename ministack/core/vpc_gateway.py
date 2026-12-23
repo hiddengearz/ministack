@@ -1,5 +1,9 @@
 # Copyright (c) 2026 MiniStack Contributors. SPDX-License-Identifier: MIT
 """Restricted ASGI entry point. Never passes through admin or fallback routes."""
+import re
+import secrets
+import threading
+import time
 from functools import lru_cache
 from urllib.parse import parse_qs
 
@@ -11,9 +15,75 @@ from ministack.core.sigv4 import decode_header_value
 DENIED = (403, {}, b"Forbidden")
 
 
-async def _metadata(task, method, path):
+class ExecutionRole:
+    """A private STS role session. Never registered on global IMDS or ECS routes."""
+    def __init__(self, role, name):
+        if not re.fullmatch(rf"arn:[a-z0-9-]+:iam::{get_account_id()}:role/.+", role):
+            raise ValueError("Expected an execution role in the workload account")
+        self.record = {"RoleArn": role, "TaskArn": name, "keys": [], "Expiration": 0}
+        self.lock = threading.Lock()
+
+    def environment(self):
+        from ministack.services import imds
+        with self.lock:
+            imds._issue_task_session(self.record)
+            return {"AWS_ACCESS_KEY_ID": self.record["AccessKeyId"],
+                    "AWS_SECRET_ACCESS_KEY": self.record["SecretAccessKey"],
+                    "AWS_SESSION_TOKEN": self.record["Token"]}
+
+    def close(self):
+        from ministack.services import sts
+        with self.lock:
+            for key in self.record.get("keys", []):
+                sts._sessions.pop(key, None)
+            self.record.clear()
+
+
+class MMDS(ExecutionRole):
+    """Serve only the role belonging to this interface."""
+    def __init__(self, role, required):
+        super().__init__(role, new_uuid())
+        self.required = required
+        self.tokens = {}
+
+    def request(self, method, path, headers):
+        from ministack.services import imds
+
+        with self.lock:
+            if not self.record:
+                return DENIED
+            now = time.monotonic()
+            if method == "PUT" and path == "/latest/api/token":
+                ttl = headers.get("x-aws-ec2-metadata-token-ttl-seconds", "")
+                if not re.fullmatch("[0-9]{1,5}", ttl) or not 1 <= int(ttl) <= 21600:
+                    return 400, {}, b""
+                if "x-forwarded-for" in headers:
+                    return DENIED
+                token = secrets.token_urlsafe(32)
+                if len(self.tokens) >= 128:
+                    self.tokens.pop(next(iter(self.tokens)))
+                self.tokens[token] = now + int(ttl)
+                return 200, {"X-aws-ec2-metadata-token-ttl-seconds": ttl}, token.encode()
+            token = headers.get("x-aws-ec2-metadata-token")
+            if (self.required or token is not None) and self.tokens.get(token, 0) <= now:
+                return 401, {}, b""
+            base = "/latest/meta-data/iam/security-credentials"
+            role = self.record["RoleArn"].rsplit("/", 1)[-1]
+            if method == "GET" and path in (base, base + "/"):
+                return 200, {}, role.encode()
+            if method == "GET" and path == base + "/" + role:
+                doc = imds._ecs_task_credentials_doc(self.record)
+                doc.pop("RoleArn")
+                return imds._json_resp(dict(doc, Code="Success", Type="AWS-HMAC",
+                                            LastUpdated=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+            return DENIED
+
+
+async def _metadata(task, method, path, headers=None):
     from ministack.services import ecs_metadata, imds
 
+    if task and task.get("mmds"):
+        return task["mmds"].request(method, path, headers or {})
     if method != "GET" or not task:
         return DENIED
     credential = task.get("_credentials_id")
@@ -252,10 +322,13 @@ async def dispatch(scope, receive, send, current, task, eni, ep, sni=None):
     iam_evaluator.pin_request_origin(eni["PrivateIpAddress"], ep is not None)
     if app.AUTH:
         iam_evaluator.pin_signed_request(method, raw_path, params, scope["headers"])
+    if ep is None and ("transfer-encoding" in headers or headers.get("content-length", "0") != "0"):
+        await app._send_if_handled(send, DENIED)
+        return
     body = await app._read_request_body(receive, method, headers)
     if current():
         if ep is None:
-            response = await _metadata(task, method, path)
+            response = await _metadata(task, method, path, headers)
         else:
             headers["x-forwarded-proto"] = "https"
             token = iam_evaluator.request_endpoint.set(ep)

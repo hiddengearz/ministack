@@ -3195,7 +3195,7 @@ async def _invoke_ws_lambda(api_id: str, account_id: str, region: str, route: di
 
     runtime = func_config.get("Runtime", "")
     code_zip = func_data.get("code_zip")
-    if code_zip and runtime.startswith(("python", "nodejs")):
+    if code_zip and runtime.startswith(("python", "nodejs")) and not lambda_svc.isolated_vpc(func_config):
         # get_or_create_worker keys internally as f"{func_name}:{qualifier}",
         # so we must pass name + qualifier separately. Building a synthetic
         # `f"{func_name}:{qualifier}"` and passing it as func_name double-
