@@ -1405,7 +1405,7 @@ def test_fix_success_content_type_scopes():
     assert headers["Content-Type"] == "application/octet-stream"
 
 
-@pytest.mark.parametrize("scope", ["glacier", "pinpoint", "route53resolver"])
+@pytest.mark.parametrize("scope", ["glacier", "pinpoint", "lightsail"])
 def test_unimplemented_real_service_surfaces_by_name(scope):
     # A request signed for a real AWS service ministack does not implement
     # must not fall through to the S3 catch-all — it routes to its own

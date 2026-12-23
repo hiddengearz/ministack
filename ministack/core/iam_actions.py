@@ -58,6 +58,7 @@ SERVICE_TO_IAM_NAMESPACE: dict[str, str] = {
     "cloudtrail": "cloudtrail",
     "codebuild": "codebuild",
     "codedeploy": "codedeploy",
+    "route53resolver": "route53resolver",
     "cognito-identity": "cognito-identity",
     "cognito-idp": "cognito-idp",
     "config": "config",
