@@ -7258,3 +7258,14 @@ def test_eventbridge_api_destination_retries_then_dead_letter_queue(monkeypatch,
 
     assert len(answers) - len(pending) == calls
     assert sent == ([dlq] if dlq else [])
+
+
+@pytest.mark.parametrize("name, allowed", [("events.amazonaws.com", False), ("sns.amazonaws.com", True)])
+def test_role_trust_sees_the_service_principal_name(name, allowed):
+    from ministack.services.eventbridge import _events_may_assume
+
+    trust = {"Statement": [
+        {"Effect": "Allow", "Principal": {"Service": "events.amazonaws.com"}, "Action": "sts:AssumeRole"},
+        {"Effect": "Deny", "Principal": "*", "Action": "sts:AssumeRole",
+         "Condition": {"StringEquals": {"aws:PrincipalServiceName": name}}}]}
+    assert _events_may_assume({"AssumeRolePolicyDocument": json.dumps(trust)}, {}) is allowed
