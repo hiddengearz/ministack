@@ -832,3 +832,24 @@ for sni in (host,other):
             sock.sendall(client.data_to_send())
         assert status=={1:b'200' if sni==host else b'403',3:b'403',5:b'403'},status
 """, names[i], names[1-i], targets[i], targets[1-i])
+
+
+@pytest.mark.parametrize("settings, services", [
+    ({}, []),
+    ({"LAMBDA_EXECUTOR": "docker", "MINISTACK_CODEBUILD_EXECUTE": "1"}, []),
+    ({"MINISTACK_VPC_NETWORK": "1"}, ["bedrock-agentcore", "ecs"]),
+    ({"MINISTACK_VPC_NETWORK": "1", "LAMBDA_EXECUTOR": "docker", "MINISTACK_CODEBUILD_EXECUTE": "1"},
+     ["bedrock-agentcore", "codebuild", "ecs", "lambda"]),
+])
+def test_health_lists_the_services_behind_security_groups(monkeypatch, settings, services):
+    from ministack import app
+    from ministack.services import lambda_svc
+
+    for name in ("MINISTACK_VPC_NETWORK", "MINISTACK_CODEBUILD_EXECUTE"):
+        monkeypatch.delenv(name, raising=False)
+        if name in settings:
+            monkeypatch.setenv(name, settings[name])
+    monkeypatch.setattr(lambda_svc, "LAMBDA_EXECUTOR", settings.get("LAMBDA_EXECUTOR", "local"))
+    status, _, body = app._handle_health_request("/_ministack/health", "request")
+    assert status == 200
+    assert json.loads(body)["vpc_network"] == services

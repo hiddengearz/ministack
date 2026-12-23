@@ -988,6 +988,20 @@ def _handle_options_request(method: str, path: str, headers: dict, query_params:
     )
 
 
+def _vpc_network_services():
+    """Services whose workloads run behind their security groups right now."""
+    from ministack.core import vpc_network
+
+    if not vpc_network.enabled():
+        return []
+    # The Lambda executor can change at runtime through /_ministack/config.
+    lambda_svc = sys.modules.get("ministack.services.lambda_svc")
+    executor = lambda_svc.LAMBDA_EXECUTOR if lambda_svc else os.environ.get("LAMBDA_EXECUTOR", "").lower()
+    builds = os.environ.get("MINISTACK_CODEBUILD_EXECUTE", "0").lower() in ("1", "true", "yes")
+    return ["bedrock-agentcore", *(["codebuild"] if builds else []), "ecs",
+            *(["lambda"] if executor == "docker" else [])]
+
+
 def _handle_health_request(path: str, request_id: str):
     """Return health responses for MiniStack and LocalStack-compatible endpoints."""
     if path not in _HEALTH_PATHS:
@@ -1008,6 +1022,7 @@ def _handle_health_request(path: str, request_id: str):
                 "alb_mtls_ports": (sys.modules["ministack.services.alb"].mtls_ports()
                                    if "ministack.services.alb" in sys.modules else []),
                 "ready_scripts": dict(_ready_scripts_state),
+                "vpc_network": _vpc_network_services(),
             }
         ).encode(),
     )
