@@ -143,6 +143,27 @@ def test_ecs_list_task_defs(ecs):
     resp = ecs.list_task_definitions(familyPrefix="test-task")
     assert len(resp["taskDefinitionArns"]) >= 1
 
+
+def test_ecs_family_status(ecs):
+    prefix = f"families-{uuid.uuid4().hex[:8]}-"
+    mixed, retired = prefix + "mixed", prefix + "retired"
+    for family in (mixed, retired, mixed):
+        ecs.register_task_definition(family=family, containerDefinitions=[{"name": "app", "image": "app"}])
+    for family in (mixed, retired):
+        ecs.deregister_task_definition(taskDefinition=f"{family}:1")
+
+    def families(**kwargs):
+        return ecs.list_task_definition_families(familyPrefix=prefix, **kwargs)["families"]
+
+    assert families() == families(status="ALL") == [mixed, retired]
+    assert families(status="ACTIVE") == [mixed]
+    assert families(status="INACTIVE") == [retired]
+    with pytest.raises(ClientError) as exc:
+        families(status="UNKNOWN")
+    assert exc.value.response["Error"]["Code"] == "InvalidParameterException"
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+
+
 @pytest.mark.data_plane
 def test_ecs_run_task_stops_after_exit(ecs):
     """DescribeTasks transitions to STOPPED after Docker container exits."""
@@ -3581,6 +3602,126 @@ def _decoded(response):
 
 
 @pytest.fixture
+def task_request(monkeypatch):
+    monkeypatch.setattr(ecs_service, "_get_docker", lambda: None)
+    for name in ("_clusters", "_services", "_tasks", "_task_defs", "_task_def_latest", "_tags"):
+        monkeypatch.setattr(ecs_service, name, type(getattr(ecs_service, name))())
+    monkeypatch.setattr(ecs_service, "_run_tokens", ecs_service.AccountRegionScopedDict(), raising=False)
+    _decoded(ecs_service._register_task_definition({
+        "family": "records", "containerDefinitions": [{"name": "app", "image": "example.invalid/app:latest"}],
+        "tags": [{"key": "team", "value": "backend"}, {"key": "env", "value": "dev"}],
+    }))
+    return {"cluster": "records", "taskDefinition": "records"}
+
+
+@pytest.mark.parametrize("action", ["RunTask", "StartTask"])
+def test_ecs_propagate_definition_tags(task_request, action):
+    if action == "StartTask":
+        task_request["containerInstances"] = ["instance-1", "instance-2"]
+    result = _decoded(ecs_service._dispatch_action(action, {
+        **task_request, "propagateTags": "TASK_DEFINITION", "tags": [{"key": "env", "value": "prod"}],
+    }))
+    if action == "StartTask":
+        assert [t["containerInstanceArn"].split("/")[-1] for t in result["tasks"]] == task_request["containerInstances"]
+    arn = result["tasks"][0]["taskArn"]
+    _decoded(ecs_service._untag_resource({"resourceArn": result["tasks"][0]["taskDefinitionArn"],
+                                         "tagKeys": ["team"]}))
+    query = {"cluster": "records", "tasks": [arn]}
+    task = _decoded(ecs_service._describe_tasks({**query, "include": ["TAGS"]}))["tasks"][0]
+    assert sorted(task["tags"], key=lambda t: t["key"]) == [
+        {"key": "env", "value": "prod"}, {"key": "team", "value": "backend"}]
+    assert _decoded(ecs_service._list_tags_for_resource({"resourceArn": arn}))["tags"] == task["tags"]
+    assert "tags" not in _decoded(ecs_service._describe_tasks(query))["tasks"][0]
+
+
+@pytest.mark.parametrize("source", ["SERVICE", "TASK_DEFINITION"])
+def test_ecs_propagate_service_tags(task_request, source):
+    svc = _decoded(ecs_service._create_service({
+        **task_request, "serviceName": "app", "desiredCount": 1, "propagateTags": source,
+        "tags": [{"key": "env", "value": "prod"}],
+    }))["service"]
+    arn, = _tasks(svc)
+    resource = svc["serviceArn"] if source == "SERVICE" else svc["taskDefinition"]
+    tags = _decoded(ecs_service._list_tags_for_resource({"resourceArn": arn}))["tags"]
+    assert tags == ecs_service._tags[resource]
+
+
+def test_ecs_run_task_token_concurrent(task_request, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    request = {**task_request, "count": 2, "clientToken": uuid.uuid4().hex}
+    barrier = threading.Barrier(6)
+    started = []
+    monkeypatch.setattr(ecs_service, "_get_docker", lambda: object())
+    monkeypatch.setattr(ecs_service, "_run_task_worker", lambda task, *args: started.append(task["taskArn"]))
+
+    def run():
+        barrier.wait(timeout=5)
+        return [t["taskArn"] for t in _decoded(ecs_service._run_task(request))["tasks"]]
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(run) for _ in range(6)]
+        results = [future.result() for future in futures]
+    arns = results[0]
+    assert results == [arns] * 6
+    assert len(arns) == len(ecs_service._tasks) == 2
+    _wait_until(lambda: sorted(started) == sorted(arns))
+    status, _, body = ecs_service._run_task({**request, "count": 1})
+    assert status == 400
+    assert json.loads(body)["__type"] == "ConflictException"
+    assert json.loads(body)["resourceIds"] == arns
+    other = _decoded(ecs_service._run_task({**request, "cluster": "other"}))
+    assert all(task["taskArn"] not in arns for task in other["tasks"])
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_ecs_run_task_token_lifetime(task_request, monkeypatch, stopped):
+    request = {**task_request, "count": 2, "clientToken": uuid.uuid4().hex}
+
+    def run():
+        return [t["taskArn"] for t in _decoded(ecs_service._run_task(request))["tasks"]]
+
+    arns = run()
+    now = time.time()
+    if stopped:
+        for arn in arns:
+            _decoded(ecs_service._stop_task({"cluster": "records", "task": arn}))
+        ecs_service._tasks[arns[0]]["stoppedAt"] = "2000-01-01T00:00:00Z"
+    expiry = now + (3600 if stopped else 86400)
+    monkeypatch.setattr(ecs_service, "_ts", lambda: expiry - 10)
+    assert run() == arns
+    monkeypatch.setattr(ecs_service, "_ts", lambda: expiry + 10)
+    assert set(run()).isdisjoint(arns)
+
+
+def test_ecs_task_image_digest_pinned_and_held(task_request, monkeypatch):
+    pinned, held = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+    monkeypatch.setattr(ecs_service.ecr, "held_image_digest", lambda image: held if image == "local:1" else None)
+    ecs_service._task_defs["records:1"]["containerDefinitions"] = [
+        {"name": "pinned", "image": f"app@{pinned}"}, {"name": "held", "image": "local:1"},
+        {"name": "unknown", "image": "other:latest"},
+    ]
+    arn = _decoded(ecs_service._run_task(task_request))["tasks"][0]["taskArn"]
+    task = _decoded(ecs_service._describe_tasks({"cluster": "records", "tasks": [arn]}))["tasks"][0]
+    assert task["containers"][0]["imageDigest"] == pinned
+    assert task["containers"][1]["imageDigest"] == held
+    assert "imageDigest" not in task["containers"][2]
+
+
+def test_ecs_task_image_digest_local(task_request, docker_worker):
+    client, created = docker_worker
+    client.images.cached = ["other/app@sha256:" + "b" * 64, "example.invalid/app@" + client.images.digest]
+    ecs_service._task_defs["records:1"]["containerDefinitions"].append({"name": "sidecar", "image": "unrelated"})
+    arn = _decoded(ecs_service._run_task(task_request))["tasks"][0]["taskArn"]
+    _start_worker(task_request, ecs_service._tasks[arn], client)
+    task = _decoded(ecs_service._describe_tasks({"cluster": "records", "tasks": [arn]}))["tasks"][0]
+    assert task["containers"][0]["imageDigest"] == client.images.digest
+    assert "imageDigest" not in task["containers"][1]
+    assert created[0]["image"] == "example.invalid/app:latest"
+    assert not client.images.registry_calls and not client.images.pulls
+
+
+@pytest.fixture
 def service(monkeypatch):
     monkeypatch.setattr(ecs_service, "_get_docker", lambda: None)
     cluster = f"force-{_uuid_mod.uuid4().hex[:8]}"
@@ -4031,6 +4172,8 @@ def test_ecs_ec2_manifest_failure_continues_by_tag_with_cached_execution(service
     assert primary["_image_resolution_disabled"]
     assert created[0]["image"] == "example.invalid/app:latest"
     assert "imageDigest" not in first["containers"][0]
+    described = _decoded(ecs_service._describe_tasks({"cluster": cluster, "tasks": [first["taskArn"]]}))
+    assert described["tasks"][0]["containers"][0]["imageDigest"] == digest
     assert len(client.images.registry_calls) == 3
     assert len(client.images.pulls) == 1
 
