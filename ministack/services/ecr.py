@@ -9,6 +9,7 @@ import asyncio
 import base64
 import copy
 import hashlib
+import hmac
 import io
 import json
 import logging
@@ -903,14 +904,31 @@ def _describe_registry(data):
     })
 
 
+_LAYER_URL_KEY = os.urandom(32)  # Process-local, never included in persisted state.
+_LAYER_URL_FIELDS = {"account", "region", "expires", "signature"}
+
+
+def _layer_signature(account, region, name, digest, expires):
+    message = json.dumps([account, region, name, digest, expires]).encode()
+    return hmac.new(_LAYER_URL_KEY, message, hashlib.sha256).hexdigest()
+
+
 def _get_download_url_for_layer(data):
     name = data.get("repositoryName", "")
     if name not in _repositories:
         return error_response_json("RepositoryNotFoundException",
                                    f"The repository with name '{name}' does not exist in the registry with id '{_registry_id()}'", 400)
     layer_digest = data.get("layerDigest", "")
+    if layer_digest not in _layer_blobs.get(name, {}):
+        return error_response_json("LayersNotFoundException",
+                                   f"Layer '{layer_digest}' was not found in repository '{name}'", 400)
+    account, region = get_account_id(), get_region()
+    expires = str(int(time.time()) + 3600)
+    signature = _layer_signature(account, region, name, layer_digest, expires)
+    query = f"account={account}&region={region}&expires={expires}&signature={signature}"
+    host, scheme = _registry_endpoint()
     return json_response({
-        "downloadUrl": "{1}://{0}/v2/{2}/blobs/{3}".format(*_registry_endpoint(), name, layer_digest),
+        "downloadUrl": f"{scheme}://{host}/v2/{name}/blobs/{layer_digest}?{query}",
         "layerDigest": layer_digest,
     })
 
@@ -1813,6 +1831,25 @@ def _v2_list_tags(name, query_params):
     )
 
 
+def _signed_layer_download(method, path, query_params):
+    denied = _registry_error(403, "DENIED", "invalid or expired layer download URL")
+    match = re.fullmatch(r"/v2/(.+)/blobs/([^/]+)", path)
+    if method not in ("GET", "HEAD") or not match or query_params.keys() != _LAYER_URL_FIELDS:
+        return denied
+    if any(isinstance(v, list) and len(v) != 1 for v in query_params.values()):
+        return denied
+    name, digest = match.groups()
+    account = _query_first(query_params, "account")
+    region = _query_first(query_params, "region")
+    expires = _query_first(query_params, "expires")
+    signature = _query_first(query_params, "signature")
+    expected = _layer_signature(account, region, name, digest, expires)
+    if not hmac.compare_digest(signature.encode(), expected.encode()) or time.time() >= int(expires):
+        return denied
+    with request_scope(account, region):
+        return _v2_head_blob(name, digest) if method == "HEAD" else _v2_get_blob(name, digest)
+
+
 async def handle_registry_request(method, path, headers, body, query_params):
     """Entry point for Docker Registry HTTP API V2 requests (`/v2/...`).
 
@@ -1820,6 +1857,10 @@ async def handle_registry_request(method, path, headers, body, query_params):
     `app.py` routes any path beginning with `/v2/` (excluding the SES v2
     `/v2/email` carve-out) here before generic service detection picks it up.
     """
+    # Never fall back to ordinary registry access for a partial or invalid signed URL.
+    if _LAYER_URL_FIELDS.intersection(query_params):
+        return _signed_layer_download(method.upper(), path, query_params)
+
     parsed = _parse_v2_path(path)
     if parsed is None:
         return _registry_error(
