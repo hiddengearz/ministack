@@ -1579,6 +1579,19 @@ def test_scheduler_universal_invoke(monkeypatch):
     assert calls == [("job", {"nested": [1, 2]}, "Event", "live")]
 
 
+def test_scheduler_fills_context_attributes_for_any_target(tick):
+    text = ("<aws.scheduler.scheduled-time> <aws.scheduler.attempt-number> <aws.scheduler.schedule-arn> "
+            "<aws.scheduler.execution-id>")
+    assert _request("POST", "/schedules/context", _schedule_props("cron(0/5 * * * ? *)", text))[0] == 200
+    assert tick(10) == []
+    # The time the schedule was due, not the later moment it ran.
+    delivered, = tick(307)
+    due, attempt, arn, execution_id = delivered.split()
+    assert (due, attempt) == ("1970-01-01T00:05:00Z", "1")
+    assert arn.endswith(":schedule/default/context") and execution_id.isalnum()
+    assert _request("GET", "/schedules/context", {})[2].count(b"<aws.scheduler.") == 4
+
+
 def test_scheduler_universal_unsupported_service(caplog):
     from ministack.services import sqs
 
