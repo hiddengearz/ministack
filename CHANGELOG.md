@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **RDS — cluster database recovery** — MiniStack now restores an available cluster’s database container if it stops, disappears or loses its network connection. The Data API limits connection attempts to ten seconds so unreachable databases can trigger recovery.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
