@@ -48,14 +48,50 @@ def _in_region(headers, params):
 
 
 def _json_request(headers, body):
-    """A JSON protocol request that names its resource once."""
+    """A request that is what the JSON protocol handlers will read."""
     if not headers.get("x-amz-target") or not headers.get("content-type", "").startswith("application/x-amz-json-1."):
         return False
     try:
         data = json.loads(body or b"{}")
     except ValueError:
         return False
-    return isinstance(data, dict) and not {"logGroupName", "logGroupIdentifier"} <= data.keys()
+    return isinstance(data, dict)
+
+
+# The operations an endpoint policy can allow, and the fields that name their resource. AWS checks log stream
+# operations on the stream: https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazoncloudwatchlogs.html
+_JSON_RESOURCES = {
+    "logs": {
+        "DescribeLogGroups": (),
+        **dict.fromkeys(("CreateLogGroup", "DescribeLogStreams", "FilterLogEvents"), ("logGroupName",)),
+        **dict.fromkeys(("CreateLogStream", "PutLogEvents", "GetLogEvents"), ("logGroupName", "logStreamName")),
+    },
+    "ecr": {
+        "GetAuthorizationToken": (),
+        **dict.fromkeys((
+            "BatchCheckLayerAvailability", "BatchDeleteImage", "BatchGetImage", "CompleteLayerUpload",
+            "CreateRepository", "DescribeImages", "GetDownloadUrlForLayer", "InitiateLayerUpload", "ListImages",
+            "PutImage", "UploadLayerPart"), ("repositoryName",)),
+    },
+}
+# Other ways to name a resource. The policy check doesn't read them, so a request can't use them.
+_OTHER_NAMES = {"logGroupIdentifier", "logGroupIdentifiers", "logGroupNames", "repositoryNames",
+                "resourceArn", "resourceArns", "resourceIdentifier"}
+
+
+def _json_resource(service, operation, body):
+    """The one resource a JSON request names, "*" for an operation without one, or None to refuse it."""
+    fields = _JSON_RESOURCES[service].get(operation)
+    data = json.loads(body or b"{}")
+    if fields is None or _OTHER_NAMES & data.keys():
+        return None
+    names = [data.get(field) for field in fields]
+    if any(not isinstance(name, str) or not name or ":" in name for name in names):
+        return None
+    if not names:
+        return "*"
+    kind = "log-group:" if service == "logs" else "repository/"
+    return f"arn:aws:{service}:{get_region()}:{get_account_id()}:{kind}" + ":log-stream:".join(names)
 
 
 def allows(doc, key, checks, *, verify=False):
@@ -104,8 +140,7 @@ def allows(doc, key, checks, *, verify=False):
 # extract_resource_arn also returns '*' when it cannot resolve a resource.
 # Accept that sentinel only for known unscoped operations.
 _GLOBAL = {
-    "s3:ListAllMyBuckets", "logs:DescribeLogGroups", "logs:DescribeResourcePolicies",
-    "ecr:GetAuthorizationToken", "ecr:DescribeRepositories",
+    "s3:ListAllMyBuckets", "logs:DescribeLogGroups", "ecr:GetAuthorizationToken",
     "codeartifact:ListDomains", "codeartifact:ListRepositories",
 }
 
@@ -130,7 +165,10 @@ def service_allowed(service, method, path, headers, body, params):
     if not action or (service != "s3" and action.partition(":")[2] not in _operations(service)):
         return False
     region, account = get_region(), get_account_id()
-    resource = actions.extract_resource_arn(service, method, path, headers, body, params, region, account)
+    if service in _JSON_RESOURCES:
+        resource = _json_resource(service, action.partition(":")[2], body)
+    else:
+        resource = actions.extract_resource_arn(service, method, path, headers, body, params, region, account)
     if action == "codeartifact:GetAuthorizationToken":
         domain = actions._query_param(params, "domain")
         resource = f"arn:aws:codeartifact:{region}:{account}:domain/{domain}" if domain else None

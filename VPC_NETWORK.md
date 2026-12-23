@@ -116,6 +116,9 @@ An unsigned request has `aws:PrincipalAccount` set to `anonymous`.
   A REST policy restricting `aws:SourceVpce` must allow the actual endpoint
   even with AUTH off. The `execute-api:/*` shorthand is supported. This
   does not change the public gateway path.
+* With a policy, Logs and ECR API requests are limited to the operations and
+  resource fields in `_JSON_RESOURCES` (`ministack/core/vpc_gateway.py`).
+  Others are refused.
 * A request signed for another region is refused. So is a
   request that repeats a query parameter, except to API Gateway. An S3
   access point needs a policy that allows both the access point and its

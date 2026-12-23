@@ -400,12 +400,45 @@ def test_json_request_has_one_meaning(vpc):
     from ministack.core.vpc_gateway import _json_request
     headers = {"x-amz-target": "Logs_20140328.FilterLogEvents", "content-type": "application/x-amz-json-1.1"}
     assert _json_request(headers, b'{"logGroupName": "a"}')
-    assert not _json_request(headers, b'{"logGroupName": "a", "logGroupIdentifier": "b"}')
     assert not _json_request(headers, b"logGroupName=a") and not _json_request(headers, b"[]")
     assert not _json_request({**headers, "content-type": "text/plain"}, b"{}")
     args = (vpc, "logs", "logs.us-east-1.amazonaws.com")
     assert request(*args, "/?Action=DescribeLogGroups", None, "POST", headers)[0] == 403
     assert request(vpc, "s3", "s3.us-east-1.amazonaws.com", "/b?prefix=a&prefix=b")[0] == 403
+
+
+def test_json_policy_checks_what_the_handler_reads(vpc):
+    import json
+
+    from ministack.core.responses import get_account_id
+    from ministack.core.vpc_gateway import _json_request, _json_resource, service_allowed
+    from ministack.core import iam_evaluator
+    logs = f"arn:aws:logs:us-east-1:{get_account_id()}:log-group:"
+    ecr = f"arn:aws:ecr:us-east-1:{get_account_id()}:repository/"
+    for service, operation, data, expected in [
+        ("logs", "PutLogEvents", {"logGroupName": "/a", "logStreamName": "s"}, logs + "/a:log-stream:s"),
+        ("logs", "DescribeLogStreams", {"logGroupName": "/a"}, logs + "/a"),
+        ("logs", "DescribeLogGroups", {}, "*"),
+        ("ecr", "BatchGetImage", {"repositoryName": "team/app"}, ecr + "team/app"),
+        ("logs", "PutLogEvents", {"logGroupName": "/a"}, None),
+        ("logs", "GetLogEvents", {"logGroupName": "/a", "logStreamName": ["s"]}, None),
+        ("logs", "FilterLogEvents", {"logGroupName": "/a", "logGroupIdentifier": "/b"}, None),
+        ("logs", "StartQuery", {"logGroupName": "/a", "logGroupNames": ["/b"]}, None),
+        ("logs", "PutResourcePolicy", {"logGroupName": "/a", "resourceArn": logs + "/b"}, None),
+        ("ecr", "TagResource", {"repositoryName": "a", "resourceArn": ecr + "b"}, None),
+        ("ecr", "DescribeRepositories", {"repositoryName": "a", "repositoryNames": ["b"]}, None),
+    ]:
+        assert _json_resource(service, operation, json.dumps(data).encode()) == expected, operation
+    doc = policy("logs:PutLogEvents", logs + "/a:log-stream:*")
+    token = iam_evaluator.request_endpoint.set({"PolicyDocument": doc})
+    try:
+        headers = {"x-amz-target": "Logs_20140328.PutLogEvents", "content-type": "application/x-amz-json-1.1"}
+        for group, allowed in (("/a", True), ("/b", False)):
+            body = json.dumps({"logGroupName": group, "logStreamName": "s"}).encode()
+            assert _json_request(headers, body)
+            assert service_allowed("logs", "POST", "/", headers, body, {}) == allowed
+    finally:
+        iam_evaluator.request_endpoint.reset(token)
 
 
 @pytest.mark.parametrize("service", ["ec2", "sts", "sqs", "sns", "monitoring", "iam"])
