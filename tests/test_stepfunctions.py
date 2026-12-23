@@ -1379,6 +1379,31 @@ def test_sfn_aws_sdk_dynamodb_put_and_get(sfn, sfn_sync, ddb):
 
     sfn_sync.delete_state_machine(stateMachineArn=sm_arn)
 
+def test_sfn_aws_sdk_applicationautoscaling(sfn_sync):
+    import uuid as _uuid
+
+    def run(params):
+        definition = json.dumps({"StartAt": "Describe", "States": {"Describe": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::aws-sdk:applicationautoscaling:describeScalableTargets",
+            "Parameters": params, "End": True}}})
+        sm_arn = sfn_sync.create_state_machine(
+            name=f"sdk-aas-{_uuid.uuid4().hex[:8]}", definition=definition,
+            roleArn="arn:aws:iam::000000000000:role/sfn-role")["stateMachineArn"]
+        try:
+            return sfn_sync.start_sync_execution(stateMachineArn=sm_arn, input="{}")
+        finally:
+            sfn_sync.delete_state_machine(stateMachineArn=sm_arn)
+
+    ok = run({"ServiceNamespace": "dynamodb"})
+    assert ok["status"] == "SUCCEEDED", ok.get("cause")
+    assert json.loads(ok["output"]) == {"ScalableTargets": []}
+
+    bad = run({"ServiceNamespace": "nosuch"})
+    assert bad["status"] == "FAILED"
+    assert bad["error"] == "ApplicationAutoScaling.ValidationException"
+
+
 def test_sfn_aws_sdk_unknown_service_fails(sfn, sfn_sync):
     """aws-sdk integration with unsupported service returns clean error."""
     import uuid as _uuid
@@ -3553,6 +3578,40 @@ def test_sfn_integration_events_put_events_denied_to_role_contract(auth_enabled,
         sfn.delete_state_machine(stateMachineArn=sm_arn)
         for policy in iam.list_role_policies(RoleName=name)["PolicyNames"]:
             iam.delete_role_policy(RoleName=name, PolicyName=policy)
+        iam.delete_role(RoleName=name)
+        eb.delete_event_bus(Name=name)
+
+
+@pytest.mark.auth_contract
+def test_sfn_integration_events_put_events_role_without_policy_contract(auth_enabled, sfn, eb, iam):
+    """Under AUTH=true an execution role with no policy cannot put events: the task fails with the
+    implicit-deny AccessDeniedException, and the Catch sends the execution to its Fail state."""
+    name = f"sfn-pe-none-{_uuid_mod.uuid4().hex[:8]}"
+    eb.create_event_bus(Name=name)
+    trust = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow",
+             "Principal": {"Service": "states.amazonaws.com"}, "Action": "sts:AssumeRole"}]}
+    role_arn = iam.create_role(RoleName=name, AssumeRolePolicyDocument=json.dumps(trust))["Role"]["Arn"]
+    definition = json.dumps({"StartAt": "PutEvent", "States": {
+        "PutEvent": {"Type": "Task", "Resource": "arn:aws:states:::events:putEvents",
+                     "Parameters": {"Entries": [{"Detail": "{}", "DetailType": "x", "EventBusName": name, "Source": "probe"}]},
+                     "Catch": [{"ErrorEquals": ["States.ALL"], "Next": "PutEventFailed"}], "End": True},
+        "PutEventFailed": {"Type": "Fail", "ErrorPath": "$.Error", "CausePath": "$.Cause"}}})
+    sm_arn = sfn.create_state_machine(name=name, roleArn=role_arn, definition=definition)["stateMachineArn"]
+    try:
+        desc = _wait_sfn(sfn, sfn.start_execution(stateMachineArn=sm_arn)["executionArn"])
+        if auth_enabled:
+            assert desc["status"] == "FAILED"
+            assert desc["error"] == "EventBridge.AmazonEventBridgeException"
+            bus_arn = f"arn:aws:events:{sfn.meta.region_name}:000000000000:event-bus/{name}"
+            assert re.fullmatch(
+                rf"User: arn:aws:sts::000000000000:assumed-role/{name}/\w+ is not authorized to perform: "
+                rf"events:PutEvents on resource: {re.escape(bus_arn)} because no identity-based policy allows the "
+                r"events:PutEvents action \(Service: AmazonEventBridge; Status Code: 400; Error Code: AccessDeniedException; "
+                r"Request ID: [0-9a-f-]+; Proxy: null\)", desc["cause"]), desc["cause"]
+        else:
+            assert desc["status"] == "SUCCEEDED"
+    finally:
+        sfn.delete_state_machine(stateMachineArn=sm_arn)
         iam.delete_role(RoleName=name)
         eb.delete_event_bus(Name=name)
 
@@ -12895,3 +12954,330 @@ def test_sfn_aws_sdk_lambda_put_resource_policy_and_get_policy(sfn_sync, lam):
     finally:
         sfn_sync.delete_state_machine(stateMachineArn=sm_arn)
         lam.delete_function(FunctionName=fn)
+
+
+# ---------------------------------------------------------------------------
+# aws-sdk:opensearch tasks
+# ---------------------------------------------------------------------------
+_OS_ROLE = "arn:aws:iam::000000000000:role/sfn-role"
+_OS_ISO_MILLIS = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{3})?Z$")
+_OS_CAUSE_SUFFIX = re.compile(
+    r" \(Service: OpenSearch, Status Code: (\d{3}), Request ID: "
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\) \(SDK Attempt Count: 1\)$"
+)
+
+
+@pytest.fixture
+def opensearch_run_task(sfn_sync):
+    machines = []
+
+    def run(action, parameters=None, arguments=None, sm_input=None, catch=None):
+        state = {
+            "Type": "Task",
+            "Resource": f"arn:aws:states:::aws-sdk:opensearch:{action}",
+            "End": True,
+        }
+        if catch:
+            state["Catch"] = catch
+        states = {"Call": state}
+        if catch:
+            states["Caught"] = {"Type": "Pass", "End": True}
+        definition = {"StartAt": "Call", "States": states}
+        if arguments is not None:
+            definition["QueryLanguage"] = "JSONata"
+            state["Arguments"] = arguments
+        else:
+            state["Parameters"] = parameters or {}
+        arn = sfn_sync.create_state_machine(
+            name=f"sdk-opensearch-{_uuid_mod.uuid4().hex[:8]}",
+            definition=json.dumps(definition),
+            roleArn=_OS_ROLE,
+        )["stateMachineArn"]
+        machines.append(arn)
+        return sfn_sync.start_sync_execution(
+            stateMachineArn=arn,
+            input=json.dumps(sm_input or {}),
+        )
+
+    yield run
+    for arn in machines:
+        sfn_sync.delete_state_machine(stateMachineArn=arn)
+
+
+def _os_output(resp):
+    assert resp["status"] == "SUCCEEDED", f"{resp.get('error')}: {resp.get('cause')}"
+    return json.loads(resp["output"])
+
+
+def _os_failure(resp):
+    assert resp["status"] == "FAILED", resp
+    match = _OS_CAUSE_SUFFIX.search(resp["cause"])
+    assert match, resp["cause"]
+    return resp["error"], resp["cause"][:match.start()], int(match.group(1))
+
+
+def test_sfn_opensearch_domain_lifecycle_tasks(opensearch_run_task, opensearch):
+    """Real AWS (us-east-1, r2_03..r2_06, r2_17): createDomain, describeDomain (Parameters & JSONata),
+    describeDomains, listDomainNames, deleteDomain with SFN Java-SDK-v2 acronym casing and ISO-8601 timestamps."""
+    name = f"sfn-os-{_uuid_mod.uuid4().hex[:8]}"
+    try:
+        created = _os_output(
+            opensearch_run_task(
+                "createDomain",
+                {
+                    "DomainName": name,
+                    "EngineVersion": "OpenSearch_2.15",
+                    "EbsOptions": {"EbsEnabled": True, "VolumeType": "gp3", "VolumeSize": 10},
+                    "DomainEndpointOptions": {
+                        "EnforceHTTPS": True,
+                        "TlsSecurityPolicy": "Policy-Min-TLS-1-2-2019-07",
+                    },
+                },
+            )
+        )
+        ds = created["DomainStatus"]
+        assert ds["DomainName"] == name
+        assert ds["EngineVersion"] == "OpenSearch_2.15"
+        assert "Arn" in ds and "ARN" not in ds
+        assert ds["EbsOptions"]["EbsEnabled"] is True
+        assert ds["EbsOptions"]["VolumeSize"] == 10
+        assert ds["DomainEndpointOptions"]["EnforceHTTPS"] is True
+        assert ds["DomainEndpointOptions"]["TlsSecurityPolicy"] == "Policy-Min-TLS-1-2-2019-07"
+        assert ds["ServiceSoftwareOptions"]["AutomatedUpdateDate"] == "1970-01-01T00:00:00Z"
+
+        described = _os_output(opensearch_run_task("describeDomain", {"DomainName": name}))
+        assert described["DomainStatus"]["Arn"] == ds["Arn"]
+
+        # JSONata Arguments form (r1 p15)
+        described_jsonata = _os_output(
+            opensearch_run_task("describeDomain", arguments={"DomainName": name})
+        )
+        assert described_jsonata["DomainStatus"]["DomainName"] == name
+
+        batch = _os_output(opensearch_run_task("describeDomains", {"DomainNames": [name]}))
+        assert [d["DomainName"] for d in batch["DomainStatusList"]] == [name]
+
+        listed = _os_output(opensearch_run_task("listDomainNames", {"EngineType": "OpenSearch"}))
+        assert any(d["DomainName"] == name for d in listed["DomainNames"])
+
+        deleted = _os_output(opensearch_run_task("deleteDomain", {"DomainName": name}))
+        assert deleted["DomainStatus"]["DomainName"] == name
+        assert deleted["DomainStatus"]["Arn"] == ds["Arn"]
+    finally:
+        try:
+            opensearch.delete_domain(DomainName=name)
+        except Exception:
+            pass
+
+
+def test_sfn_opensearch_config_progress_and_versions_tasks(opensearch_run_task, opensearch):
+    """Real AWS (us-east-1, p03, p04, r2_07, r2_08, r2_14, r2_16): describeDomainConfig,
+    updateDomainConfig, describeDomainChangeProgress, listVersions, getCompatibleVersions."""
+    name = f"sfn-os-cfg-{_uuid_mod.uuid4().hex[:8]}"
+    try:
+        opensearch.create_domain(DomainName=name, EngineVersion="OpenSearch_2.13")
+
+        cfg = _os_output(opensearch_run_task("describeDomainConfig", {"DomainName": name}))
+        assert cfg["DomainConfig"]["EngineVersion"]["Options"] == "OpenSearch_2.13"
+        assert _OS_ISO_MILLIS.match(cfg["DomainConfig"]["EngineVersion"]["Status"]["CreationDate"])
+
+        updated = _os_output(
+            opensearch_run_task(
+                "updateDomainConfig",
+                {
+                    "DomainName": name,
+                    "ClusterConfig": {
+                        "InstanceType": "r6g.large.search",
+                        "InstanceCount": 2,
+                    },
+                    "EbsOptions": {"EbsEnabled": True, "VolumeType": "gp3", "VolumeSize": 20},
+                },
+            )
+        )
+        assert updated["DomainConfig"]["ClusterConfig"]["Options"]["InstanceCount"] == 2
+        assert updated["DomainConfig"]["EbsOptions"]["Options"]["VolumeSize"] == 20
+        assert updated["DomainConfig"]["EbsOptions"]["Options"]["EbsEnabled"] is True
+        assert _OS_ISO_MILLIS.match(updated["DomainConfig"]["ClusterConfig"]["Status"]["UpdateDate"])
+
+        progress = _os_output(
+            opensearch_run_task("describeDomainChangeProgress", {"DomainName": name})
+        )
+        cps = progress["ChangeProgressStatus"]
+        assert cps["ChangeId"]
+        assert _OS_ISO_MILLIS.match(cps["StartTime"])
+        assert _OS_ISO_MILLIS.match(cps["LastUpdatedTime"])
+
+        progress_by_id = _os_output(
+            opensearch_run_task(
+                "describeDomainChangeProgress",
+                {"DomainName": name, "ChangeId": cps["ChangeId"]},
+            )
+        )
+        assert progress_by_id["ChangeProgressStatus"]["ChangeId"] == cps["ChangeId"]
+
+        versions = _os_output(opensearch_run_task("listVersions", {"MaxResults": 5}))
+        assert len(versions["Versions"]) == 5
+
+        compat = _os_output(opensearch_run_task("getCompatibleVersions", {"DomainName": name}))
+        assert compat["CompatibleVersions"][0]["SourceVersion"] == "OpenSearch_2.13"
+    finally:
+        try:
+            opensearch.delete_domain(DomainName=name)
+        except Exception:
+            pass
+
+
+def test_sfn_opensearch_tags_tasks(opensearch_run_task, opensearch):
+    """Real AWS (us-east-1, r2_10..r2_13): addTags, listTags, removeTags use Arn parameter."""
+    name = f"sfn-os-tag-{_uuid_mod.uuid4().hex[:8]}"
+    try:
+        arn = opensearch.create_domain(DomainName=name)["DomainStatus"]["ARN"]
+        assert _os_output(
+            opensearch_run_task(
+                "addTags",
+                {"Arn": arn, "TagList": [{"Key": "env", "Value": "staging"}, {"Key": "team", "Value": "ds"}]},
+            )
+        ) == {}
+
+        listed = _os_output(opensearch_run_task("listTags", {"Arn": arn}))
+        tags = {t["Key"]: t["Value"] for t in listed["TagList"]}
+        assert tags == {"env": "staging", "team": "ds"}
+
+        assert _os_output(
+            opensearch_run_task("removeTags", {"Arn": arn, "TagKeys": ["team"]})
+        ) == {}
+
+        after = _os_output(opensearch_run_task("listTags", {"Arn": arn}))
+        assert after["TagList"] == [{"Key": "env", "Value": "staging"}]
+    finally:
+        try:
+            opensearch.delete_domain(DomainName=name)
+        except Exception:
+            pass
+
+
+def test_sfn_opensearch_packages_tasks(opensearch_run_task, opensearch):
+    """createPackage, describePackages, updatePackage, associatePackage, listPackagesForDomain, dissociatePackage, deletePackage."""
+    domain = f"sfn-os-pkg-{_uuid_mod.uuid4().hex[:8]}"
+    pkg_name = f"pkg-{_uuid_mod.uuid4().hex[:8]}"
+    pkg_id = None
+    try:
+        opensearch.create_domain(DomainName=domain)
+
+        created = _os_output(
+            opensearch_run_task(
+                "createPackage",
+                {
+                    "PackageName": pkg_name,
+                    "PackageType": "TXT-DICTIONARY",
+                    "PackageSource": {"S3BucketName": "my-bucket", "S3Key": "synonyms.txt"},
+                },
+            )
+        )
+        pkg_id = created["PackageDetails"]["PackageID"]
+        assert _OS_ISO_MILLIS.match(created["PackageDetails"]["CreatedAt"])
+
+        described = _os_output(
+            opensearch_run_task(
+                "describePackages",
+                {"Filters": [{"Name": "PackageName", "Value": [pkg_name]}]},
+            )
+        )
+        assert [p["PackageID"] for p in described["PackageDetailsList"]] == [pkg_id]
+
+        updated = _os_output(
+            opensearch_run_task(
+                "updatePackage",
+                {
+                    "PackageID": pkg_id,
+                    "PackageSource": {"S3BucketName": "my-bucket", "S3Key": "synonyms-v2.txt"},
+                },
+            )
+        )
+        assert updated["PackageDetails"]["PackageID"] == pkg_id
+        assert _OS_ISO_MILLIS.match(updated["PackageDetails"]["LastUpdatedAt"])
+
+        assoc = _os_output(
+            opensearch_run_task("associatePackage", {"PackageID": pkg_id, "DomainName": domain})
+        )
+        assert assoc["DomainPackageDetails"]["PackageID"] == pkg_id
+        assert _OS_ISO_MILLIS.match(assoc["DomainPackageDetails"]["LastUpdated"])
+
+        listed = _os_output(
+            opensearch_run_task("listPackagesForDomain", {"DomainName": domain, "MaxResults": 10})
+        )
+        assert [p["PackageID"] for p in listed["DomainPackageDetailsList"]] == [pkg_id]
+
+        dissoc = _os_output(
+            opensearch_run_task("dissociatePackage", {"PackageID": pkg_id, "DomainName": domain})
+        )
+        assert dissoc["DomainPackageDetails"]["PackageID"] == pkg_id
+
+        deleted = _os_output(opensearch_run_task("deletePackage", {"PackageID": pkg_id}))
+        assert deleted["PackageDetails"]["PackageID"] == pkg_id
+        pkg_id = None
+    finally:
+        if pkg_id:
+            try:
+                opensearch.dissociate_package(PackageID=pkg_id, DomainName=domain)
+            except Exception:
+                pass
+            try:
+                opensearch.delete_package(PackageID=pkg_id)
+            except Exception:
+                pass
+        try:
+            opensearch.delete_domain(DomainName=domain)
+        except Exception:
+            pass
+
+
+def test_sfn_opensearch_errors_and_catch(opensearch_run_task, opensearch):
+    """Real AWS (us-east-1, p06, p07): OpenSearch.<ErrorCode> prefix, HTTP 404 on ResourceNotFoundException,
+    cause suffix, Catch recovery, missing path param, and unsupported action."""
+    name = f"sfn-os-err-{_uuid_mod.uuid4().hex[:8]}"
+    missing = f"sfn-os-missing-{_uuid_mod.uuid4().hex[:8]}"
+    try:
+        opensearch.create_domain(DomainName=name)
+
+        err, msg, status = _os_failure(
+            opensearch_run_task("describeDomain", {"DomainName": missing})
+        )
+        assert err == "OpenSearch.ResourceNotFoundException"
+        assert msg == f"Domain not found: {missing}"
+        assert status == 404
+
+        err_cfg, msg_cfg, status_cfg = _os_failure(
+            opensearch_run_task("describeDomainConfig", {"DomainName": missing})
+        )
+        assert err_cfg == "OpenSearch.ResourceNotFoundException"
+        assert msg_cfg == f"Domain not found: {missing}"
+        assert status_cfg == 404
+
+        err_dup, _msg_dup, status_dup = _os_failure(
+            opensearch_run_task("createDomain", {"DomainName": name})
+        )
+        assert err_dup == "OpenSearch.ResourceAlreadyExistsException"
+        assert status_dup == 409
+
+        caught = _os_output(
+            opensearch_run_task(
+                "describeDomain",
+                {"DomainName": missing},
+                catch=[{"ErrorEquals": ["OpenSearch.ResourceNotFoundException"], "Next": "Caught"}],
+            )
+        )
+        assert caught["Error"] == "OpenSearch.ResourceNotFoundException"
+
+        missing_param = opensearch_run_task("describeDomain", {})
+        assert missing_param["status"] == "FAILED"
+        assert missing_param["error"] == "States.Runtime"
+
+        unsupported = opensearch_run_task("notARealAction", {})
+        assert unsupported["status"] == "FAILED"
+        assert unsupported["error"] == "States.Runtime"
+    finally:
+        try:
+            opensearch.delete_domain(DomainName=name)
+        except Exception:
+            pass
