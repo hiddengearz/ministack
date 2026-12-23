@@ -343,7 +343,8 @@ async def _route(ep, method, path, headers, body, params, request_id, raw_path, 
         # Every Docker client starts with this version check. It names no repository, so no policy covers it.
         ping = method in ("GET", "HEAD") and path.rstrip("/") == "/v2"
         key, checks = ecr.endpoint_access_key(headers), _registry_checks(method, path, params)
-        if app.AUTH and not key:
+        # A private registry needs a login whatever AUTH says, and Docker sends its saved one only after this.
+        if not key:
             return 401, {"WWW-Authenticate": 'Basic realm="ecr"', "Docker-Distribution-Api-Version": "registry/2.0"}, b""
         if not ping and (not checks or not allows(doc, key, checks, verify=True)):
             return DENIED
