@@ -6161,12 +6161,12 @@ def test_ecs_task_volume_cleanup(monkeypatch, end):
     else:
         ecs_service._register_task_definition({
             "family": "cleanup", "volumes": [
-                {"name": "data"}, {"name": "efs", "efsVolumeConfiguration": {}},
+                {"name": "data"}, {"name": "later", "configuredAtLaunch": False}, {"name": "efs", "efsVolumeConfiguration": {}},
                 {"name": "docker", "dockerVolumeConfiguration": {}}, {"name": "ebs", "configuredAtLaunch": True},
                 {"name": "bind", "host": {"sourcePath": "/source"}}],
             "containerDefinitions": [{"name": "writer", "image": "busybox", "mountPoints": [
                 {"sourceVolume": name, "containerPath": "/" + name}
-                for name in ("data", "efs", "docker", "ebs", "bind")]}]})
+                for name in ("data", "later", "efs", "docker", "ebs", "bind")]}]})
         if end == "reset":
             container.status = "running"
         response = ecs_service._run_task({"taskDefinition": "cleanup"})
@@ -6187,7 +6187,7 @@ def test_ecs_task_volume_cleanup(monkeypatch, end):
         assert f"com.amazonaws.ecs.task-arn={arn}" in filters["label"]
         kwargs = client.containers.run.call_args.kwargs
         assert kwargs["volumes"] == ["/source:/bind:rw"]
-        assert [mount["Target"] for mount in kwargs["mounts"]] == ["/data"]
+        assert [mount["Target"] for mount in kwargs["mounts"]] == ["/data", "/later"]
         assert container.remove.called
 
 
@@ -6199,7 +6199,7 @@ def _env_file(key):
 def test_ecs_environment_files(monkeypatch, launch_type):
     from ministack.services import s3
 
-    files = {"first.env": b'#comment=yes\r\n\r\nA=first\nB=1\nC=2\nEMPTY=\nD= "x=y" #literal \\n \n',
+    files = {"first.env": b'#comment=yes\r\n\r\nnot a variable\n=nameless\nA=first\nB=1\nC=2\nEMPTY=\nD= "x=y" #literal \\n \n',
              "last.env": "A=last\nUNICODE=café".encode()}
     monkeypatch.setattr(s3, "_get_object_data_for_caller", lambda bucket, key: files[key])
     containers, client = _fake_docker_recorder()
@@ -6218,7 +6218,7 @@ def test_ecs_environment_files(monkeypatch, launch_type):
         env = containers.calls[0][1]["environment"]
         assert env["A"] == "first" and env["B"] == "definition" and env["C"] == "override"
         assert env["D"] == ' "x=y" #literal \\n ' and env["UNICODE"] == "café"
-        assert "#comment" not in env
+        assert not {"#comment", "", "not a variable"} & env.keys()
         assert ("EMPTY" not in env) if launch_type == "FARGATE" else env["EMPTY"] == ""
     finally:
         ecs_service._stop_task({"task": arn})

@@ -1966,7 +1966,8 @@ def _docker_mounts_from_taskdef(td, cdef, task_id, task_arn):
         if not name:
             continue
         vol_src[name] = _volume_host_path(v)
-        if not vol_src[name] and v.keys() <= {"name", "Name", "host", "Host"}:
+        if (not vol_src[name] and not v.get("configuredAtLaunch")
+                and v.keys() <= {"name", "Name", "host", "Host", "configuredAtLaunch"}):
             task_volumes[name] = f"ministack-ecs-{task_id}-{index}"
     binds = []
     mounts = []
@@ -2412,8 +2413,11 @@ def _task_environment_files(task, td, container_overrides):
                 if not line.strip() or line.startswith("#"):
                     continue
                 variable, sep, value = line.partition("=")
-                if not variable or not sep or "\x00" in line:
+                if "\x00" in line:
                     raise ValueError
+                # The ECS agent skips a line that isn't VARIABLE=VALUE.
+                if not variable or not sep:
+                    continue
                 env.setdefault(variable, value)
         if task.get("launchType") == "FARGATE":
             env = {k: v for k, v in env.items() if v}
