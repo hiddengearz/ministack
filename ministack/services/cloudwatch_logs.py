@@ -1256,7 +1256,7 @@ def _fanout_to_subscription_filters(group_name, stream_name, events):
                 # run the subscriber (and its side effects — own log group,
                 # downstream calls) under the default account for any
                 # non-default tenant.
-                threading.Thread(target=lambda_svc._execute_function_with_config_scope,
+                threading.Thread(target=lambda_svc.deliver_event,
                                  args=(rec, awslogs_event), daemon=True).start()
             else:
                 logger.warning("subscription filter %s: destination Lambda %s not found",

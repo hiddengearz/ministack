@@ -11614,42 +11614,68 @@ def test_lambda_durable_async_invoke_settles_execution(lam):
         lam.delete_function(FunctionName=fname)
 
 
-def test_lambda_durable_function_started_by_an_event_source(lam, eb):
+@pytest.mark.parametrize("source", ["rule", "topic", "logs"])
+def test_lambda_durable_function_started_by_an_event_source(lam, eb, sns, logs, source):
     """An event source invokes asynchronously, so it starts a durable execution as an Event
     invoke does, with the source's event as the execution's input."""
     import base64 as _b64
+    from urllib.parse import quote
     name = f"durable-rule-{_uuid_mod.uuid4().hex[:8]}"
     src = ("import json\n"
            "def handler(e, c):\n"
            "    op = e['InitialExecutionState']['Operations'][0]\n"
-           "    detail = json.loads(op['ExecutionDetails']['InputPayload'])['detail']\n"
-           "    return {'Status': 'SUCCEEDED', 'Result': json.dumps(detail)}\n")
+           "    return {'Status': 'SUCCEEDED', 'Result': op['ExecutionDetails']['InputPayload']}\n")
     code, _ = _raw_durable("POST", "/2015-03-31/functions", body={
         "FunctionName": name, "Runtime": "python3.12", "Role": _LAMBDA_ROLE, "Handler": "index.handler",
         "Code": {"ZipFile": _b64.b64encode(_make_zip(src)).decode()}, "DurableConfig": {"ExecutionTimeout": 60},
         "Publish": True,
     })
     assert code == 201
+    # MiniStack drops a subscription filter's qualifier.
+    version = "$LATEST" if source == "logs" else "1"
     arn = f"arn:aws:lambda:us-east-1:000000000000:function:{name}:1"
+    topic = None
     try:
-        eb.put_rule(Name=name, EventPattern=json.dumps({"source": [name]}))
-        eb.put_targets(Rule=name, Targets=[{"Id": "1", "Arn": arn}])
-        eb.put_events(Entries=[{"Source": name, "DetailType": "t", "Detail": '{"n": 7}'}])
+        if source == "rule":
+            eb.put_rule(Name=name, EventPattern=json.dumps({"source": [name]}))
+            eb.put_targets(Rule=name, Targets=[{"Id": "1", "Arn": arn}])
+            eb.put_events(Entries=[{"Source": name, "DetailType": "t", "Detail": '{"n": 7}'}])
+        elif source == "topic":
+            topic = sns.create_topic(Name=name)["TopicArn"]
+            sns.subscribe(TopicArn=topic, Protocol="lambda", Endpoint=arn)
+            sns.publish(TopicArn=topic, Message="seven")
+        else:
+            logs.create_log_group(logGroupName=name)
+            logs.create_log_stream(logGroupName=name, logStreamName="s")
+            logs.put_subscription_filter(logGroupName=name, filterName="f", filterPattern="",
+                                         destinationArn=arn.removesuffix(":1"))
+            logs.put_log_events(logGroupName=name, logStreamName="s",
+                                logEvents=[{"timestamp": int(time.time() * 1000), "message": "seven"}])
         runs = []
         for _ in range(100):
-            _, body = _raw_durable("GET", f"/2025-12-01/functions/{name}/durable-executions?Qualifier=1")
+            _, body = _raw_durable("GET", f"/2025-12-01/functions/{name}/durable-executions?Qualifier={quote(version)}")
             runs = body.get("DurableExecutions") or []
             if runs and runs[0]["Status"] != "RUNNING":
                 break
             time.sleep(0.1)
         assert [run["Status"] for run in runs] == ["SUCCEEDED"]
-        assert ":1/" in runs[0]["DurableExecutionArn"]
-        from urllib.parse import quote
+        assert f":{version}/" in runs[0]["DurableExecutionArn"]
         _, run = _raw_durable("GET", f"/2025-12-01/durable-executions/{quote(runs[0]['DurableExecutionArn'], safe='')}")
-        assert json.loads(run["Result"]) == {"n": 7}
+        event = json.loads(run["Result"])
+        if source == "rule":
+            assert event["detail"] == {"n": 7}
+        elif source == "topic":
+            assert event["Records"][0]["Sns"]["Message"] == "seven"
+        else:
+            assert event["awslogs"]["data"]
     finally:
-        eb.remove_targets(Rule=name, Ids=["1"])
-        eb.delete_rule(Name=name)
+        if source == "rule":
+            eb.remove_targets(Rule=name, Ids=["1"])
+            eb.delete_rule(Name=name)
+        elif topic:
+            sns.delete_topic(TopicArn=topic)
+        elif source == "logs":
+            logs.delete_log_group(logGroupName=name)
         lam.delete_function(FunctionName=name)
 
 
