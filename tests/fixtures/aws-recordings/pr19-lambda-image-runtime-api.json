@@ -1,0 +1,301 @@
+[
+ {
+  "label": "create image function",
+  "op": "CreateFunction",
+  "request": {
+   "FunctionName": "ms-parity-rec-image",
+   "PackageType": "Image",
+   "Code": {
+    "ImageUri": "111111111111.dkr.ecr.us-east-1.amazonaws.com/ms-parity-rec-img:probe"
+   },
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Architectures": [
+    "arm64"
+   ],
+   "Timeout": 30,
+   "MemorySize": 256,
+   "Tags": {
+    "purpose": "ministack-parity-recording"
+   }
+  },
+  "response": {
+   "FunctionName": "ms-parity-rec-image",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-image",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "CodeSize": 0,
+   "Description": "",
+   "Timeout": 30,
+   "MemorySize": 256,
+   "LastModified": "2026-12-14T20:00:46.302+0000",
+   "CodeSha256": "7a6597983b6e5208b37808e0014b4e5a1dbfe9a6b1e4ced58e88c8aee8be1f31",
+   "Version": "$LATEST",
+   "TracingConfig": {
+    "Mode": "PassThrough"
+   },
+   "RevisionId": "<uuid>",
+   "State": "Pending",
+   "StateReason": "The function is being created.",
+   "StateReasonCode": "Creating",
+   "PackageType": "Image",
+   "Architectures": [
+    "arm64"
+   ],
+   "EphemeralStorage": {
+    "Size": 512
+   },
+   "SnapStart": {
+    "ApplyOn": "None",
+    "OptimizationStatus": "Off"
+   },
+   "LoggingConfig": {
+    "LogFormat": "Text",
+    "LogGroup": "/aws/lambda/ms-parity-rec-image"
+   }
+  },
+  "http": {
+   "status": 201,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:00:46 GMT",
+    "content-type": "application/json",
+    "content-length": "1312",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.76
+ },
+ {
+  "label": "get function configuration",
+  "op": "GetFunctionConfiguration",
+  "request": {
+   "FunctionName": "ms-parity-rec-image"
+  },
+  "response": {
+   "FunctionName": "ms-parity-rec-image",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-image",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "CodeSize": 0,
+   "Description": "",
+   "Timeout": 30,
+   "MemorySize": 256,
+   "LastModified": "2026-12-14T20:00:46.302+0000",
+   "CodeSha256": "7a6597983b6e5208b37808e0014b4e5a1dbfe9a6b1e4ced58e88c8aee8be1f31",
+   "Version": "$LATEST",
+   "TracingConfig": {
+    "Mode": "PassThrough"
+   },
+   "RevisionId": "<uuid>",
+   "State": "Active",
+   "LastUpdateStatus": "Successful",
+   "PackageType": "Image",
+   "Architectures": [
+    "arm64"
+   ],
+   "EphemeralStorage": {
+    "Size": 512
+   },
+   "SnapStart": {
+    "ApplyOn": "None",
+    "OptimizationStatus": "Off"
+   },
+   "LoggingConfig": {
+    "LogFormat": "Text",
+    "LogGroup": "/aws/lambda/ms-parity-rec-image"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:00:56 GMT",
+    "content-type": "application/json",
+    "content-length": "1285",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.11
+ },
+ {
+  "label": "invoke 1 (report)",
+  "op": "Invoke",
+  "request": {
+   "FunctionName": "ms-parity-rec-image",
+   "Payload": {
+    "_bytes_b64": "eyJtb2RlIjogInJlcG9ydCIsICJoZWxsbyI6ICJ3b3JsZCJ9"
+   },
+   "LogType": "None"
+  },
+  "response": {
+   "StatusCode": 200,
+   "ExecutedVersion": "$LATEST",
+   "Payload": {
+    "_stream": "{\"ok\":true,\"n\":0,\"echoed\":{\"mode\":\"report\",\"hello\":\"world\"}}"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:00:57 GMT",
+    "content-type": "application/json",
+    "content-length": "60",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>",
+    "x-amzn-remapped-content-length": "0",
+    "x-amz-executed-version": "$LATEST",
+    "x-amzn-trace-id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>"
+   }
+  },
+  "seconds": 1.17
+ },
+ {
+  "label": "invoke 2 (error)",
+  "op": "Invoke",
+  "request": {
+   "FunctionName": "ms-parity-rec-image",
+   "Payload": {
+    "_bytes_b64": "eyJtb2RlIjogImVycm9yIn0="
+   },
+   "LogType": "None"
+  },
+  "response": {
+   "StatusCode": 200,
+   "FunctionError": "Unhandled",
+   "ExecutedVersion": "$LATEST",
+   "Payload": {
+    "_stream": "{\"errorMessage\":\"probe failure\",\"errorType\":\"ProbeError\",\"stackTrace\":[\"at probe (rt.mjs:1:1)\"]}"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:00:57 GMT",
+    "content-type": "application/json",
+    "content-length": "96",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-function-error": "Unhandled",
+    "x-amzn-remapped-content-length": "0",
+    "x-amz-executed-version": "$LATEST",
+    "x-amzn-trace-id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>"
+   }
+  },
+  "seconds": 0.06
+ },
+ {
+  "label": "invoke 3 (bare error body)",
+  "op": "Invoke",
+  "request": {
+   "FunctionName": "ms-parity-rec-image",
+   "Payload": {
+    "_bytes_b64": "eyJtb2RlIjogImJhcmVlcnJvciJ9"
+   },
+   "LogType": "None"
+  },
+  "response": {
+   "StatusCode": 200,
+   "FunctionError": "Unhandled",
+   "ExecutedVersion": "$LATEST",
+   "Payload": {
+    "_stream": "not json"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:00:57 GMT",
+    "content-type": "application/octet-stream",
+    "content-length": "8",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-function-error": "Unhandled",
+    "x-amzn-remapped-content-length": "0",
+    "x-amz-executed-version": "$LATEST",
+    "x-amzn-trace-id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>"
+   }
+  },
+  "seconds": 0.04
+ },
+ {
+  "label": "invoke 4 (report again, same environment?)",
+  "op": "Invoke",
+  "request": {
+   "FunctionName": "ms-parity-rec-image",
+   "Payload": {
+    "_bytes_b64": "eyJtb2RlIjogInJlcG9ydCIsICJhZ2FpbiI6IHRydWV9"
+   },
+   "LogType": "None"
+  },
+  "response": {
+   "StatusCode": 200,
+   "ExecutedVersion": "$LATEST",
+   "Payload": {
+    "_stream": "{\"ok\":true,\"n\":3,\"echoed\":{\"mode\":\"report\",\"again\":true}}"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:00:57 GMT",
+    "content-type": "application/json",
+    "content-length": "57",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>",
+    "x-amzn-remapped-content-length": "0",
+    "x-amz-executed-version": "$LATEST",
+    "x-amzn-trace-id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>"
+   }
+  },
+  "seconds": 0.08
+ },
+ {
+  "label": "function log lines (OBS records written by the probe)",
+  "op": "FilterLogEvents",
+  "request": {
+   "logGroupName": "/aws/lambda/ms-parity-rec-image"
+  },
+  "response": {
+   "messages": [
+    "OBS {\"k\":\"env_names\",\"v\":[\"AWS_ACCESS_KEY_ID\",\"AWS_ACCOUNT_ID\",\"AWS_DEFAULT_REGION\",\"AWS_EXECUTION_ENV\",\"AWS_LAMBDA_FUNCTION_MEMORY_SIZE\",\"AWS_LAMBDA_FUNCTION_NAME\",\"AWS_LAMBDA_FUNCTION_VERSION\",\"AWS_LAMBDA_INITIALIZATION_TYPE\",\"AWS_LAMBDA_LOG_GROUP_NAME\",\"AWS_LAMBDA_LOG_STREAM_NAME\",\"AWS_LAMBDA_METADATA_API\",\"AWS_LAMBDA_METADATA_TOKEN\",\"AWS_LAMBDA_RUNTIME_API\",\"AWS_LAMBDA_TLS_PROFILE\",\"AWS_REGION\",\"AWS_SECRET_ACCESS_KEY\",\"AWS_SESSION_TOKEN\",\"AWS_XRAY_CONTEXT_MISSING\",\"AWS_XRAY_DAEMON_ADDRESS\",\"LAMBDA_RUNTIME_DIR\",\"LAMBDA_TASK_ROOT\",\"LANG\",\"LD_LIBRARY_PATH\",\"PATH\",\"TZ\",\"_AWS_XRAY_DAEMON_ADDRESS\",\"_AWS_XRAY_DAEMON_PORT\",\"_HANDLER\"]}",
+    "OBS {\"k\":\"runtime_api_shape\",\"v\":{\"hasScheme\":false,\"hostIsIp\":true,\"port\":\"9001\"}}",
+    "START RequestId: <uuid> Version: $LATEST",
+    "OBS {\"k\":\"next\",\"v\":{\"n\":0,\"status\":200,\"headers\":{\"content-type\":\"application/json\",\"lambda-runtime-aws-request-id\":\"<uuid>\",\"lambda-runtime-deadline-ms\":\"1797278487597\",\"lambda-runtime-invocation-id\":\"<uuid>\",\"lambda-runtime-invoked-function-arn\":\"arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-image\",\"lambda-runtime-trace-id\":\"Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"36\"},\"body\":\"{\\\"mode\\\": \\\"report\\\", \\\"hello\\\": \\\"world\\\"}\",\"deadlineDeltaMs\":29996}}",
+    "OBS {\"k\":\"bogus_response\",\"v\":{\"status\":400,\"headers\":{\"content-type\":\"application/json\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"69\"},\"body\":\"{\\\"errorMessage\\\":\\\"Invalid request ID\\\",\\\"errorType\\\":\\\"InvalidRequestID\\\"}\\n\"}}",
+    "OBS {\"k\":\"bogus_error\",\"v\":{\"status\":400,\"headers\":{\"content-type\":\"application/json\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"69\"},\"body\":\"{\\\"errorMessage\\\":\\\"Invalid request ID\\\",\\\"errorType\\\":\\\"InvalidRequestID\\\"}\\n\"}}",
+    "OBS {\"k\":\"init_error_after_init\",\"v\":{\"status\":403,\"headers\":{\"content-type\":\"application/json\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"158\"},\"body\":\"{\\\"errorMessage\\\":\\\"State transition from Running to InitError failed for runtime. Error: State transition is not allowed\\\",\\\"errorType\\\":\\\"InvalidStateTransition\\\"}\\n\"}}",
+    "OBS {\"k\":\"next_wrong_path\",\"v\":{\"status\":404,\"headers\":{\"content-type\":\"text/plain; charset=utf-8\",\"x-content-type-options\":\"nosniff\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"19\"},\"body\":\"404 page not found\\n\"}}",
+    "OBS {\"k\":\"response_get\",\"v\":{\"status\":405,\"headers\":{\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"0\"},\"body\":\"\"}}",
+    "OBS {\"k\":\"response_post\",\"v\":{\"status\":202,\"headers\":{\"content-type\":\"application/json\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"16\"},\"body\":\"{\\\"status\\\":\\\"OK\\\"}\\n\"}}",
+    "OBS {\"k\":\"response_post_again\",\"v\":{\"status\":403,\"headers\":{\"content-type\":\"application/json\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"184\"},\"body\":\"{\\\"errorMessage\\\":\\\"State transition from RuntimeResponseSentState to InvocationResponse failed for runtime. Error: State transition is not allowed\\\",\\\"errorType\\\":\\\"InvalidStateTransition\\\"}\\n\"}}",
+    "OBS {\"k\":\"error_post_after_response\",\"v\":{\"status\":403,\"headers\":{\"content-type\":\"application/json\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"189\"},\"body\":\"{\\\"errorMessage\\\":\\\"State transition from RuntimeResponseSentState to InvocationErrorResponse failed for runtime. Error: State transition is not allowed\\\",\\\"errorType\\\":\\\"InvalidStateTransition\\\"}\\n\"}}",
+    "OBS {\"k\":\"elapsedMs\",\"v\":129}",
+    "END RequestId: <uuid>",
+    "REPORT RequestId: <uuid>\tDuration: 117.53 ms\tBilled Duration: 905 ms\tMemory Size: 256 MB\tMax Memory Used: 73 MB\tInit Duration: 787.15 ms\t",
+    "START RequestId: <uuid> Version: $LATEST",
+    "OBS {\"k\":\"next\",\"v\":{\"n\":1,\"status\":200,\"headers\":{\"content-type\":\"application/json\",\"lambda-runtime-aws-request-id\":\"<uuid>\",\"lambda-runtime-deadline-ms\":\"1797278487761\",\"lambda-runtime-invocation-id\":\"<uuid>\",\"lambda-runtime-invoked-function-arn\":\"arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-image\",\"lambda-runtime-trace-id\":\"Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"17\"},\"body\":\"{\\\"mode\\\": \\\"error\\\"}\",\"deadlineDeltaMs\":29999}}",
+    "OBS {\"k\":\"error_post\",\"v\":{\"status\":202,\"headers\":{\"content-type\":\"application/json\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"16\"},\"body\":\"{\\\"status\\\":\\\"OK\\\"}\\n\"}}",
+    "END RequestId: <uuid>",
+    "REPORT RequestId: <uuid>\tDuration: 7.38 ms\tBilled Duration: 8 ms\tMemory Size: 256 MB\tMax Memory Used: 74 MB\t",
+    "START RequestId: <uuid> Version: $LATEST",
+    "OBS {\"k\":\"next\",\"v\":{\"n\":2,\"status\":200,\"headers\":{\"content-type\":\"application/json\",\"lambda-runtime-aws-request-id\":\"<uuid>\",\"lambda-runtime-deadline-ms\":\"1797278487807\",\"lambda-runtime-invocation-id\":\"<uuid>\",\"lambda-runtime-invoked-function-arn\":\"arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-image\",\"lambda-runtime-trace-id\":\"Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"21\"},\"body\":\"{\\\"mode\\\": \\\"bareerror\\\"}\",\"deadlineDeltaMs\":30000}}",
+    "OBS {\"k\":\"bareerror_post\",\"v\":{\"status\":202,\"headers\":{\"content-type\":\"application/json\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"16\"},\"body\":\"{\\\"status\\\":\\\"OK\\\"}\\n\"}}",
+    "END RequestId: <uuid>",
+    "REPORT RequestId: <uuid>\tDuration: 2.27 ms\tBilled Duration: 3 ms\tMemory Size: 256 MB\tMax Memory Used: 74 MB\t",
+    "START RequestId: <uuid> Version: $LATEST",
+    "OBS {\"k\":\"next\",\"v\":{\"n\":3,\"status\":200,\"headers\":{\"content-type\":\"application/json\",\"lambda-runtime-aws-request-id\":\"<uuid>\",\"lambda-runtime-deadline-ms\":\"1797278487868\",\"lambda-runtime-invocation-id\":\"<uuid>\",\"lambda-runtime-invoked-function-arn\":\"arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-image\",\"lambda-runtime-trace-id\":\"Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"33\"},\"body\":\"{\\\"mode\\\": \\\"report\\\", \\\"again\\\": true}\",\"deadlineDeltaMs\":29999}}",
+    "OBS {\"k\":\"bogus_response\",\"v\":{\"status\":400,\"headers\":{\"content-type\":\"application/json\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"69\"},\"body\":\"{\\\"errorMessage\\\":\\\"Invalid request ID\\\",\\\"errorType\\\":\\\"InvalidRequestID\\\"}\\n\"}}",
+    "OBS {\"k\":\"bogus_error\",\"v\":{\"status\":400,\"headers\":{\"content-type\":\"application/json\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"69\"},\"body\":\"{\\\"errorMessage\\\":\\\"Invalid request ID\\\",\\\"errorType\\\":\\\"InvalidRequestID\\\"}\\n\"}}",
+    "OBS {\"k\":\"init_error_after_init\",\"v\":{\"status\":403,\"headers\":{\"content-type\":\"application/json\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"158\"},\"body\":\"{\\\"errorMessage\\\":\\\"State transition from Running to InitError failed for runtime. Error: State transition is not allowed\\\",\\\"errorType\\\":\\\"InvalidStateTransition\\\"}\\n\"}}",
+    "OBS {\"k\":\"next_wrong_path\",\"v\":{\"status\":404,\"headers\":{\"content-type\":\"text/plain; charset=utf-8\",\"x-content-type-options\":\"nosniff\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"19\"},\"body\":\"404 page not found\\n\"}}",
+    "OBS {\"k\":\"response_get\",\"v\":{\"status\":405,\"headers\":{\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"0\"},\"body\":\"\"}}",
+    "OBS {\"k\":\"response_post\",\"v\":{\"status\":202,\"headers\":{\"content-type\":\"application/json\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"16\"},\"body\":\"{\\\"status\\\":\\\"OK\\\"}\\n\"}}",
+    "OBS {\"k\":\"response_post_again\",\"v\":{\"status\":403,\"headers\":{\"content-type\":\"application/json\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"184\"},\"body\":\"{\\\"errorMessage\\\":\\\"State transition from RuntimeResponseSentState to InvocationResponse failed for runtime. Error: State transition is not allowed\\\",\\\"errorType\\\":\\\"InvalidStateTransition\\\"}\\n\"}}",
+    "OBS {\"k\":\"error_post_after_response\",\"v\":{\"status\":403,\"headers\":{\"content-type\":\"application/json\",\"date\":\"Mon, 14 Dec 2026 20:00:57 GMT\",\"content-length\":\"189\"},\"body\":\"{\\\"errorMessage\\\":\\\"State transition from RuntimeResponseSentState to InvocationErrorResponse failed for runtime. Error: State transition is not allowed\\\",\\\"errorType\\\":\\\"InvalidStateTransition\\\"}\\n\"}}",
+    "OBS {\"k\":\"elapsedMs\",\"v\":82}",
+    "END RequestId: <uuid>",
+    "REPORT RequestId: <uuid>\tDuration: 21.91 ms\tBilled Duration: 22 ms\tMemory Size: 256 MB\tMax Memory Used: 74 MB\t"
+   ]
+  },
+  "http": null,
+  "seconds": null
+ }
+]

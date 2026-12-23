@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Lambda — container image runtimes** — Image functions now receive `AWS_LAMBDA_RUNTIME_API` so their runtime clients can fetch events and report results without an emulator. The image environment also exposes a token-protected metadata endpoint for the availability zone ID.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
