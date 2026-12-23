@@ -2328,6 +2328,7 @@ def _execution_role_can_read(role_arn, bucket, key):
         return False
     if not AUTH:
         return True
+    from ministack.core.iam_actions import s3_service_context
     from ministack.core.iam_evaluator import (
         EvalContext,
         _gather_role_policies,
@@ -2344,10 +2345,14 @@ def _execution_role_can_read(role_arn, bucket, key):
     policies = _gather_role_policies(name, account)
     limits = _permissions_boundary(iam._roles, name, account)
     bucket_arn = f"arn:aws:s3:::{bucket}"
-    bucket_policy = s3.bucket_policy_for_owner(bucket_arn, account)
+    owner = s3._bucket_owner_for_caller(bucket) or account
+    bucket_policy = s3.bucket_policy_for_owner(bucket_arn, owner)
     for action, resource in (("s3:GetBucketLocation", bucket_arn), ("s3:GetObject", f"{bucket_arn}/{key}")):
+        with request_scope(owner, get_region()):
+            conditions = s3_service_context(action, {}, f"/{bucket}/{key}")
         ctx = EvalContext(principal_arn=role_arn, principal_type="AssumedRole", principal_account=account,
-                          action=action, resource_arn=resource, region=get_region())
+                          action=action, resource_arn=resource, region=get_region(),
+                          service_context={k.lower(): v for k, v in conditions.items()})
         result = evaluate(ctx, policies, *limits)
         if bucket_policy:
             result = combine_resource_policy(result, ctx, *bucket_policy, limits=limits)
