@@ -400,11 +400,23 @@ def test_one_meaning_per_request():
     form = {"content-type": "application/x-www-form-urlencoded"}
     body = b"Action=GetQueueUrl&QueueName=a"
     read = {"Action": ["GetQueueUrl"], "QueueName": ["a"]}
-    assert _one_reading(form, body, {}, read)
-    assert _one_reading({}, b"", read, read)
+    assert _one_reading("sqs", form, body, {}, read)
+    assert _one_reading("sqs", {}, b"", read, read)
     # In both places, or in a body that is not declared as a form and so was not read.
-    assert not _one_reading(form, body, {"QueueName": ["b"]}, {**read, "QueueName": ["b"]})
-    assert not _one_reading({}, b"QueueName=b", read, read)
+    assert not _one_reading("sqs", form, body, {"QueueName": ["b"]}, {**read, "QueueName": ["b"]})
+    assert not _one_reading("sqs", {}, b"QueueName=b", read, read)
+    # A target header doesn't stop a handler from reading the form body.
+    for service, target, kind, expected in [
+        ("sns", "AmazonSimpleNotificationService.ListTopics", "text/plain", False),
+        ("ec2", "AmazonEC2.DescribeVpcs", "application/x-amz-json-1.1", False),
+        ("sqs", "Other.GetQueueUrl", "application/x-amz-json-1.0", False),
+        ("sqs", "AmazonSQS.GetQueueUrl", "application/x-amz-json-1.0", True),
+        ("sts", "AWSSecurityTokenServiceV20110615.GetCallerIdentity", "text/plain", False),
+        ("logs", "Logs_20140328.PutLogEvents", "application/x-amz-json-1.1", True),
+    ]:
+        headers = {"x-amz-target": target, "content-type": kind}
+        assert _one_reading(service, headers, body, {}, {}) == expected
+    assert not _one_reading("monitoring", {**form, "smithy-protocol": "rpc-v2-cbor"}, body, {}, read)
 
 
 def test_signed_region_is_the_endpoints_own(vpc):

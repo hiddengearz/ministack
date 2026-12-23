@@ -46,14 +46,24 @@ def _in_region(headers, params):
     return not signed or extract_signed_region(headers, params) == get_region()
 
 
-def _one_reading(headers, body, query, params):
+# Services whose handler can read a form body, and the target header with which it reads JSON instead.
+_FORM_SERVICES = {"ec2": None, "sns": None, "sqs": "AmazonSQS.", "sts": "AWSSecurityTokenServiceV20110615.",
+                  "monitoring": "GraniteServiceVersion20100801."}
+
+
+def _one_reading(service, headers, body, query, params):
     """Whether a query-protocol request has one meaning. Handlers merge the query string and the body in
     different orders, so a parameter in both, or a body the policy check did not read, is refused."""
-    if headers.get("x-amz-target"):
-        return True
+    target, kind = headers.get("x-amz-target"), headers.get("content-type", "")
+    if target:
+        prefix = _FORM_SERVICES.get(service, "")
+        # Without its own prefix and a JSON type, a handler can fall back to the form body.
+        return prefix == "" or bool(prefix) and target.startswith(prefix) and kind.startswith("application/x-amz-json")
     form = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True) if body else {}
     if "Action" not in query and "Action" not in form:
         return True
+    if "cbor" in kind or "cbor" in headers.get("smithy-protocol", ""):
+        return False
     return not form.keys() & query.keys() and {**form, **query} == params
 
 
@@ -128,7 +138,7 @@ def service_allowed(service, method, path, headers, body, params, query=None):
         return True
     if headers.get("x-amz-target") and "Action" in params:
         return False
-    if service not in ("s3", "lambda", "codeartifact") and not _one_reading(headers, body, query or {}, params):
+    if service not in ("s3", "lambda", "codeartifact") and not _one_reading(service, headers, body, query or {}, params):
         return False
     action = actions.extract_iam_action(service, method, path, headers, body, params)
     # Query and JSON operation names originate on the wire. REST actions
