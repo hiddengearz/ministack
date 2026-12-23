@@ -989,7 +989,11 @@ def _handle_options_request(method: str, path: str, headers: dict, query_params:
 
 
 def _vpc_network_services():
-    """Services whose workloads run behind their security groups right now."""
+    """Services that isolate a workload set up for a VPC, under the current settings.
+
+    This is what MiniStack can enforce, not what is running: a task, function, build or runtime without a
+    VPC configuration keeps the shared network, so a caller that relies on isolation also checks its own.
+    """
     from ministack.core import vpc_network
 
     if not vpc_network.enabled():

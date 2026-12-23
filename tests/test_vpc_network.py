@@ -877,7 +877,7 @@ for sni in (host,other):
     ({"MINISTACK_VPC_NETWORK": "1", "LAMBDA_EXECUTOR": "docker", "MINISTACK_CODEBUILD_EXECUTE": "1"},
      ["bedrock-agentcore", "codebuild", "ecs", "lambda"]),
 ])
-def test_health_lists_the_services_behind_security_groups(monkeypatch, settings, services):
+def test_health_lists_the_services_that_can_isolate_a_workload(monkeypatch, settings, services):
     from ministack import app
     from ministack.services import lambda_svc
 
