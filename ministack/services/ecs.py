@@ -2549,11 +2549,14 @@ def _digest_repository(image):
     return name if "/" in name else f"library/{name}"
 
 
-def _task_image_digest(image, docker_client=None, container=None):
+def _task_image_digest(image, td, docker_client=None, container=None):
     digest = (image or "").partition("@")[2]
     if digest.startswith("sha256:"):
         return digest
     try:
+        principal = td.get("executionRoleArn") or f"arn:aws:iam::{get_account_id()}:root"
+        if not ecr.held_image_readable(image, principal):
+            return None
         held = ecr.held_image_digest(image)
         if held or not docker_client:
             return held
@@ -2966,7 +2969,7 @@ def _start_task_worker(task, td, container_overrides, docker_client):
 
         local_digest = None
         if not digest and not task["containers"][i].get("imageDigest"):
-            local_digest = _task_image_digest(cdef["image"], docker_client, container)
+            local_digest = _task_image_digest(cdef["image"], td, docker_client, container)
         if not _attach_started_container(
                 task, container, i, metadata_token, ecs_network,
                 net_container if holder is None else None, local_digest):
@@ -3145,7 +3148,7 @@ def _launch_tasks(data, cluster_name, docker_client, token_key=None):
                 container["runtimeId"] = None
         for container in containers:
             container["taskArn"] = task_arn
-            digest = _task_image_digest(container["image"])
+            digest = _task_image_digest(container["image"], td)
             if digest:
                 container["imageDigest"] = digest
 

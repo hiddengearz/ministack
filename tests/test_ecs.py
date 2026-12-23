@@ -3708,6 +3708,19 @@ def test_ecs_task_image_digest_pinned_and_held(task_request, monkeypatch):
     assert "imageDigest" not in task["containers"][2]
 
 
+def test_ecs_task_image_digest_needs_pull_permission(task_request, monkeypatch):
+    asked = []
+    monkeypatch.setattr(ecs_service.ecr, "held_image_digest", lambda image: "sha256:" + "b" * 64)
+    monkeypatch.setattr(ecs_service.ecr, "held_image_readable", lambda *args: asked.append(args))
+    td = ecs_service._task_defs["records:1"]
+    td.update(executionRoleArn="arn:aws:iam::000000000000:role/pull",
+              containerDefinitions=[{"name": "app", "image": "theirs:1"}])
+    arn = _decoded(ecs_service._run_task(task_request))["tasks"][0]["taskArn"]
+    task = _decoded(ecs_service._describe_tasks({"cluster": "records", "tasks": [arn]}))["tasks"][0]
+    assert "imageDigest" not in task["containers"][0]
+    assert asked == [("theirs:1", td["executionRoleArn"])]
+
+
 def test_ecs_task_image_digest_local(task_request, docker_worker):
     client, created = docker_worker
     client.images.cached = ["other/app@sha256:" + "b" * 64, "example.invalid/app@" + client.images.digest]
