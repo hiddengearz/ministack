@@ -2809,6 +2809,32 @@ def _fail_task_start(task, docker_client, reason):
         _cleanup_task_resources(task, docker_client)
 
 
+def _host_access(td):
+    """What *td* asks for that Fargate refuses because it reaches the host, or None.
+
+    An isolated task shares the Docker host's kernel, so any of these would let it bypass the VPC rules.
+    https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-security-considerations.html
+    """
+    for volume in td.get("volumes") or []:
+        host = volume.get("host") or volume.get("Host") or {}
+        if host.get("sourcePath") or host.get("SourcePath"):
+            return f"host volume {volume.get('name') or volume.get('Name')}"
+    for key in ("pidMode", "ipcMode"):
+        if td.get(key) == "host":
+            return f"{key} host"
+    for cdef in td.get("containerDefinitions") or []:
+        if cdef.get("privileged") or cdef.get("Privileged"):
+            return f"privileged container {cdef['name']}"
+        params = cdef.get("linuxParameters") or cdef.get("LinuxParameters") or {}
+        caps = params.get("capabilities") or params.get("Capabilities") or {}
+        added = {str(cap).upper().removeprefix("CAP_") for cap in caps.get("add") or caps.get("Add") or []}
+        if added - {"SYS_PTRACE"}:
+            return f"Linux capabilities {', '.join(sorted(added - {'SYS_PTRACE'}))}"
+        if params.get("devices") or params.get("Devices"):
+            return f"host devices in container {cdef['name']}"
+    return None
+
+
 def _start_task_worker(task, td, container_overrides, docker_client):
     task_arn = task["taskArn"]
     task_id = task_arn.rsplit("/", 1)[-1]
@@ -3150,12 +3176,16 @@ def _run_task(data):
             config = (data.get("networkConfiguration") or {}).get("awsvpcConfiguration") or {}
             task["_vpc_groups"] = config.get("securityGroups") or []
         _tasks[task_arn] = task
-        if "_vpc_groups" in task and not docker_backed:
-            _fail_task_start(task, None, "ResourceInitializationError: VPC networking requires Docker")
+        if "_vpc_groups" in task:
+            refused = "VPC networking requires Docker" if not docker_backed else None
+            if host_access := _host_access(td):
+                refused = f"VPC networking does not allow {host_access}"
+            if refused:
+                _fail_task_start(task, None, "ResourceInitializationError: " + refused)
         if req_tags:
             _tags[task_arn] = list(req_tags)
         tasks.append(_sanitize(task))
-        if docker_backed:
+        if docker_backed and task["lastStatus"] != "STOPPED":
             worker_args.append((task, task_definition, container_overrides))
 
     _recount_cluster(cluster_name)
