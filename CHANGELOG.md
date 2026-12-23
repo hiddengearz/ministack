@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **CloudFormation — standalone security group rules** — Stacks can manage `AWS::EC2::SecurityGroupIngress` and `AWS::EC2::SecurityGroupEgress` separately from their groups. Identical permissions share a rule, and explicit egress replaces the default allow-all rule.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
