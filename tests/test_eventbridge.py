@@ -7269,3 +7269,16 @@ def test_role_trust_sees_the_service_principal_name(name, allowed):
         {"Effect": "Deny", "Principal": "*", "Action": "sts:AssumeRole",
          "Condition": {"StringEquals": {"aws:PrincipalServiceName": name}}}]}
     assert _events_may_assume({"AssumeRolePolicyDocument": json.dumps(trust)}, {}) is allowed
+
+
+def test_scheduler_role_trust_sees_the_scheduler_principal_name():
+    from ministack.services.eventbridge import _events_may_assume
+
+    def trust(effect):
+        return {"AssumeRolePolicyDocument": json.dumps({"Statement": [
+            {"Effect": "Allow", "Principal": {"Service": "scheduler.amazonaws.com"}, "Action": "sts:AssumeRole"},
+            {"Effect": effect, "Principal": "*", "Action": "sts:AssumeRole",
+             "Condition": {"StringEquals": {"aws:PrincipalServiceName": "scheduler.amazonaws.com"}}}]})}
+
+    assert _events_may_assume(trust("Allow"), {}, "scheduler.amazonaws.com")
+    assert not _events_may_assume(trust("Deny"), {}, "scheduler.amazonaws.com")
