@@ -288,45 +288,162 @@ def test_registry_policy(vpc):
     assert call("/v2/", doc, "PUT")[0] == 403
 
 
-@pytest.mark.auth_contract
-def test_registry_endpoint_never_fills_a_pull_through_cache(vpc, monkeypatch):
-    import asyncio
+IMPORT, CREATE = "ecr:BatchImportUpstreamImage", "ecr:CreateRepository"
+
+
+@pytest.fixture(params=[False, True], ids=["auth-off", "auth-on"])
+def auth_mode(monkeypatch, request):
+    monkeypatch.setattr("ministack.app.AUTH", request.param)
+
+
+@pytest.fixture
+def cache(vpc, monkeypatch, auth_mode):
+    """A pull-through cache whose upstream records what it is asked for, reached through an ECR endpoint."""
     import json
     import time
+    from types import SimpleNamespace
 
     from ministack.core.responses import get_account_id
-    from ministack.services import ecr
+    from ministack.services import ecr, iam, sts
     account = get_account_id()
-    host = f"{account}.dkr.ecr.us-east-1.amazonaws.com"
     assert ecr._create_pull_through_cache_rule(
         {"ecrRepositoryPrefix": "hub", "upstreamRegistryUrl": "public.ecr.aws"})[0] == 200
-    ecr._endpoint_tokens["ptc"] = account, time.time() + 60
+    image = b'{"schemaVersion": 2}'
+    digest = ecr._content_digest(image)
+    index = json.dumps({"schemaVersion": 2, "manifests": [{"digest": digest}]}).encode()
     pulled = []
 
     def pull(client, ref):
         pulled.append(ref)
-        raise RuntimeError("no upstream in this test")
+        return SimpleNamespace(save=lambda: ref)
 
     monkeypatch.setattr(ecr, "_ptc_docker", lambda: object())
     monkeypatch.setattr(ecr, "_ptc_daemon_image", pull)
-    child = "sha256:" + "a" * 64
-    headers = {"authorization": "Basic ptc"}
+    monkeypatch.setattr(ecr, "_ptc_saved_blobs", lambda ref: (
+        image, "application/vnd.docker.distribution.manifest.v2+json", {}, {}))
 
-    def get(ref, repo="hub/evil/image", method="GET"):
-        return request(vpc, "ecr.dkr", host, f"/v2/{repo}/manifests/{ref}", policy("*"), method, headers)
+    def role(*actions, deny=(), boundary=None, session=None, resource=f"arn:aws:ecr:us-east-1:{account}:repository/hub/*"):
+        name = "role-" + uuid.uuid4().hex
+        statements = [{"Effect": "Allow", "Action": ["ecr:BatchGetImage", *actions], "Resource": resource}]
+        if deny:
+            statements.append({"Effect": "Deny", "Action": list(deny), "Resource": "*"})
+        iam._roles[name] = {"RoleName": name, "InlinePolicies": {"p": json.dumps({"Statement": statements})},
+                            "AttachedPolicies": []}
+        if boundary:
+            arn = f"arn:aws:iam::{account}:policy/{name}"
+            document = json.dumps({"Statement": [{"Effect": "Allow", "Action": boundary, "Resource": "*"}]})
+            monkeypatch.setattr("ministack.core.iam_evaluator._resolve_managed_policy_document",
+                                lambda policy_arn, _: document)
+            iam._roles[name]["PermissionsBoundary"] = arn
+        record = {"Arn": f"arn:aws:sts::{account}:assumed-role/{name}/s", "UserId": name + ":s",
+                  "SecretAccessKey": "secret", "SessionToken": "token", "Expiration": time.time() + 60}
+        if session:
+            record["SessionPolicies"] = {"Policy": json.dumps(
+                {"Statement": [{"Effect": "Allow", "Action": session, "Resource": "*"}]})}
+        key = "ASIA" + uuid.uuid4().hex[:16].upper()
+        sts.register_session(key, record)
+        return login(key)
 
-    for method in ("GET", "HEAD"):
-        assert get("exfiltrated-data", method=method)[0] == 404
-    index = json.dumps({"schemaVersion": 2, "manifests": [{"digest": child}]}).encode()
-    ecr._create_repository({"repositoryName": "hub/held"})
-    ecr._manifest_blobs["hub/held"] = {ecr._content_digest(index): index}
-    assert get(child, "hub/held")[0] == 404
-    assert pulled == []
-    # What the cache holds is served, and the same pull from outside the VPC does go upstream.
-    assert get(ecr._content_digest(index), "hub/held") == (200, index)
-    path = "/v2/hub/evil/image/manifests/latest"
-    assert asyncio.run(ecr.handle_registry_request("GET", path, {**headers, "host": host}, b"", {}))[0] == 404
-    assert pulled == ["public.ecr.aws/evil/image:latest"]
+    def login(key, ttl=60):
+        token = uuid.uuid4().hex
+        ecr._endpoint_tokens[token] = key, time.time() + ttl
+        return {"authorization": "Basic " + token}
+
+    def get(headers, ref="latest", repo="hub/new", doc=policy("*"), method="GET"):
+        host = f"{account}.dkr.ecr.us-east-1.amazonaws.com"
+        return request(vpc, "ecr.dkr", host, f"/v2/{repo}/manifests/{ref}", doc, method, headers)
+
+    def hold(repo="hub/held"):
+        ecr._create_repository({"repositoryName": repo})
+        ecr._manifest_blobs[repo] = {ecr._content_digest(index): index}
+
+    return SimpleNamespace(role=role, login=login, get=get, hold=hold, pulled=pulled, image=image, digest=digest,
+                           index=index, account=account, ecr=ecr)
+
+
+def test_a_role_allowed_to_import_fills_the_cache(cache):
+    # Seen on AWS: a build with no route out pulled an uncached image through its endpoint, and ECR created the repository.
+    build = cache.role(IMPORT, CREATE)
+    assert cache.get(build) == (200, cache.image)
+    assert cache.pulled == ["public.ecr.aws/new:latest"]
+    cache.hold()
+    assert cache.get(build, cache.digest, "hub/held") == (200, cache.image)
+    assert cache.pulled[1:] == ["public.ecr.aws/held@" + cache.digest]
+    # ecr:CreateRepository is for a repository the cache does not have yet.
+    assert cache.get(cache.role(IMPORT), "other", "hub/held") == (200, cache.image)
+    assert cache.pulled[2:] == ["public.ecr.aws/held:other"]
+    # What the cache holds needs no import.
+    assert cache.get(cache.role(), repo="hub/new") == (200, cache.image)
+    assert len(cache.pulled) == 3
+
+
+def refused_logins(cache):
+    yield "read only", cache.role()
+    yield "denied", cache.role(IMPORT, CREATE, deny=[IMPORT])
+    yield "session policy", cache.role(IMPORT, CREATE, session=["ecr:BatchGetImage"])
+    yield "another repository", cache.role(IMPORT, CREATE, resource="arn:aws:ecr:*:*:repository/hub/other")
+    yield "no token", {}
+    yield "expired token", cache.login(cache.account, ttl=-1)
+    yield "unknown key", cache.login("ASIAUNKNOWNUNKNOWN00")
+    yield "account root", cache.login(cache.account)
+    yield "default key", cache.login("test")
+    yield "another account", cache.login("111122223333")
+    key, _ = cache.ecr._endpoint_tokens[cache.role(IMPORT, CREATE)["authorization"].split()[1]]
+    yield "a key but no token", {
+        "authorization": f"AWS4-HMAC-SHA256 Credential={key}/20260101/us-east-1/ecr/aws4_request"}
+    yield "boundary", cache.role(IMPORT, CREATE, boundary=["ecr:BatchGetImage"])
+
+
+def test_other_callers_send_nothing_upstream(cache):
+    cache.hold()
+    for case, headers in refused_logins(cache):
+        for method in ("GET", "HEAD"):
+            for ref, repo in (("secret", "hub/data"), ("secret", "hub/held"), (cache.digest, "hub/held")):
+                assert cache.get(headers, ref, repo, method=method)[0] in (401, 403, 404), (case, method, ref, repo)
+                assert cache.pulled == [], (case, method, ref, repo)
+    assert "hub/data" not in cache.ecr._repositories
+    # What the cache holds is still served.
+    held = cache.ecr._content_digest(cache.index)
+    assert cache.get(cache.role(), held, "hub/held") == (200, cache.index)
+
+
+def test_import_without_create_cannot_start_a_repository(cache):
+    assert cache.get(cache.role(IMPORT), "secret")[0] == 404
+    assert cache.get(cache.role(CREATE), "secret")[0] == 404
+    assert cache.pulled == []
+
+
+def test_endpoint_policy_limits_the_import(cache):
+    build = cache.role(IMPORT, CREATE)
+    cache.hold()
+    for actions in (["ecr:BatchGetImage"], ["ecr:BatchGetImage", IMPORT], ["ecr:BatchGetImage", CREATE]):
+        assert cache.get(build, "secret", doc=policy(actions))[0] == 404
+    assert cache.get(build, cache.digest, "hub/held", policy("ecr:BatchGetImage"))[0] == 404
+    assert cache.pulled == []
+    assert cache.get(build, doc=policy(["ecr:BatchGetImage", IMPORT, CREATE]))[0] == 200
+
+
+def test_registry_and_repository_policies_on_the_import(cache):
+    import json
+    ecr = cache.ecr
+    build, reader = cache.role(IMPORT, CREATE), cache.role()
+    cache.hold()
+    deny = json.dumps({"Statement": [{"Effect": "Deny", "Principal": "*", "Action": IMPORT, "Resource": "*"}]})
+    ecr._registry_policies[ecr._REGISTRY_POLICY_KEY] = deny
+    assert cache.get(build, "secret")[0] == 404
+    # An Allow in the registry policy alone is not honoured.
+    ecr._registry_policies[ecr._REGISTRY_POLICY_KEY] = json.dumps(policy([IMPORT, CREATE]))
+    assert cache.get(reader, "secret")[0] == 404
+    ecr._repo_policies["hub/held"] = deny
+    assert cache.get(build, "secret", "hub/held")[0] == 404
+    assert cache.pulled == []
+
+
+def test_a_pull_from_outside_the_vpc_is_unchanged(cache):
+    import asyncio
+    headers = {"authorization": "Basic other", "host": f"{cache.account}.dkr.ecr.us-east-1.amazonaws.com"}
+    reply = asyncio.run(cache.ecr.handle_registry_request("GET", "/v2/hub/new/manifests/latest", headers, b"", {}))
+    assert (reply[0], reply[2]) == (200, cache.image)
 
 
 @pytest.mark.auth_contract
