@@ -200,13 +200,14 @@ class Job:
             raise ValueError("Subnet outside vpcConfig.vpcId")
         info = client.info()
         kwargs = _limits(env, info)
+        # Refuses another account's role before its name can grant an image pull.
+        role = ExecutionRole(build["serviceRole"], build["arn"])
         image = _image(client, env, info, build["serviceRole"])
         config = image.attrs["Config"]
         defaults = dict(pair.split("=", 1) for pair in config.get("Env") or [])
         for key in codebuild_runner.RESERVED:
             if key in defaults:
                 raise ValueError(f"Reserved image variable {key}")
-        role = ExecutionRole(build["serviceRole"], build["arn"])
         credential = new_uuid()
         labels = container_reaper.own_labels("codebuild")
         self._check()

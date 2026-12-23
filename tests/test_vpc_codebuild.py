@@ -161,6 +161,12 @@ def test_image_in_another_account_needs_its_repository_policy(project, monkeypat
         ecr._create_repository(dict(repositoryName="private"))
     build = start(imageOverride="210987654321.dkr.ecr.us-east-1.amazonaws.com/private:latest")
     assert wait(build) == "FAULT" and "repository policy" in str(build["phases"])
+    with request_scope("210987654321", "us-east-1"):
+        ecr._repo_policies["private"] = json.dumps(dict(Statement=[dict(
+            Effect="Allow", Principal=dict(AWS="arn:aws:iam::210987654321:root"), Action="ecr:*")]))
+    build = start(imageOverride="210987654321.dkr.ecr.us-east-1.amazonaws.com/private:latest",
+                  serviceRoleOverride="arn:aws:iam::210987654321:role/theirs")
+    assert wait(build) == "FAULT" and "role in the workload account" in str(build["phases"])
     load.assert_not_called()
 
 
