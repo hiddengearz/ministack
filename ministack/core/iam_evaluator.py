@@ -204,7 +204,7 @@ def _resolve_condition_key(key: str, ctx: EvalContext) -> Any:
     if k == "aws:principalarn":
         return ctx.principal_keys.get(k, ctx.principal_arn)
     if k == "aws:principalservicename":
-        return ctx.principal_arn if ctx.principal_type == "Service" else None
+        return ctx.principal_keys.get(k) if ctx.principal_type == "Service" else None
     if k == "aws:principalaccount":
         return ctx.principal_account
     if k == "aws:principaltype":
@@ -754,6 +754,8 @@ def evaluate_resource_policy(doc: str | dict | None, ctx: EvalContext,
             doc = json.loads(doc)
         except (json.JSONDecodeError, TypeError):
             doc = None
+    if service and ctx.principal_type == "Service":
+        ctx = replace(ctx, principal_keys={**ctx.principal_keys, "aws:principalservicename": service})
     statements = doc.get("Statement", []) if isinstance(doc, dict) else []
     if isinstance(statements, dict):
         statements = [statements]
