@@ -954,3 +954,24 @@ def test_package_install(launch, subnet, monkeypatch, tmp_path, fmt):
         """
     code, output = box.exec_run(["sh", "-ec", command], environment=env)
     assert code == 0, output
+
+
+@pytest.mark.parametrize("settings, services", [
+    ({}, []),
+    ({"LAMBDA_EXECUTOR": "docker", "MINISTACK_CODEBUILD_EXECUTE": "1"}, []),
+    ({"MINISTACK_VPC_NETWORK": "1"}, ["bedrock-agentcore", "ecs"]),
+    ({"MINISTACK_VPC_NETWORK": "1", "LAMBDA_EXECUTOR": "docker", "MINISTACK_CODEBUILD_EXECUTE": "1"},
+     ["bedrock-agentcore", "codebuild", "ecs", "lambda"]),
+])
+def test_health_lists_the_services_that_can_isolate_a_workload(monkeypatch, settings, services):
+    from ministack import app
+    from ministack.services import lambda_svc
+
+    for name in ("MINISTACK_VPC_NETWORK", "MINISTACK_CODEBUILD_EXECUTE"):
+        monkeypatch.delenv(name, raising=False)
+        if name in settings:
+            monkeypatch.setenv(name, settings[name])
+    monkeypatch.setattr(lambda_svc, "LAMBDA_EXECUTOR", settings.get("LAMBDA_EXECUTOR", "local"))
+    status, _, body = app._handle_health_request("/_ministack/health", "request")
+    assert status == 200
+    assert json.loads(body)["vpc_network"] == services
