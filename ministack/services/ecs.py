@@ -2103,6 +2103,12 @@ def _start_task_holder(task, td, docker_client, ecs_network, ministack_net_ip, t
         kwargs["command"] = ["sh", "-c", _ROUTE_SCRIPT.format(ip=credentials_ip)]
     if isolated:
         kwargs["network"] = "none"
+        from ipaddress import IPv4Network
+
+        from ministack.services import ec2
+        vpc = ec2._subnets[task["_subnet"]]["VpcId"]
+        kwargs["dns"] = [str(IPv4Network(ec2._vpcs[vpc]["CidrBlock"])[2])]
+        kwargs["dns_search"] = ["."]
     else:
         if not ministack_net_ip:
             kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
@@ -2904,8 +2910,11 @@ def _start_task_worker(task, td, container_overrides, docker_client):
         host_mode = td.get("networkMode") == "host"
         metadata_token = _register_metadata(
             task_arn, cluster_arn, td, cdef, launch_type, env,
-            host_mode, ministack_net_ip, credentials_id, credentials_ip is not None,
+            host_mode, ministack_net_ip, credentials_id, isolated or credentials_ip is not None,
         )
+        if isolated:
+            env.pop("AWS_ENDPOINT_URL", None)
+            env["ECS_CONTAINER_METADATA_URI_V4"] = f"http://169.254.170.2/v4/{metadata_token}"
         with resource_lock("ecs-task", task_arn):
             active = _task_is_active(task_arn, task)
             if active:
@@ -2923,7 +2932,7 @@ def _start_task_worker(task, td, container_overrides, docker_client):
         from ministack.services import lambda_svc
 
         trust_copies = []
-        lambda_svc._wire_cognito_issuer_host(run_kwargs, env, [], copies=trust_copies)
+        lambda_svc._wire_cognito_issuer_host(run_kwargs, env, [], copies=trust_copies, isolated=isolated)
         hosts_mapped = list(run_kwargs.get("extra_hosts") or {})
         net_container = holder
         if holder is None and credentials_ip:
@@ -2961,8 +2970,9 @@ def _start_task_worker(task, td, container_overrides, docker_client):
                 net_container if holder is None else None):
             _cleanup_task_resources(task, docker_client, container)
             return
-        emulated_hosts.track(container, _emulated_hosts_address(host_mode, ministack_net_ip),
-                             task_arn.split(":")[4], hosts_mapped)
+        if not isolated:
+            emulated_hosts.track(container, _emulated_hosts_address(host_mode, ministack_net_ip),
+                                 task_arn.split(":")[4], hosts_mapped)
         _start_awslogs_forwarder(container, effective_cdef, task_id)
 
     if not _mark_task_running(task_arn, task):

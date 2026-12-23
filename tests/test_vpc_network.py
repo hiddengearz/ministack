@@ -230,7 +230,7 @@ def launch(subnet, monkeypatch):
     monkeypatch.setattr(ecs, "_docker", client)
     tasks = []
 
-    def start(groups, *, subnet_id=subnet, privileged=False, failure=False, sidecar=False):
+    def start(groups, *, subnet_id=subnet, privileged=False, failure=False, sidecar=False, role=None):
         family = "isolated-" + uuid.uuid4().hex[:8]
         containers = [{"image": IMAGE, "entryPoint": ["python"],
                        "command": ["-c", LISTEN], "name": "web",
@@ -239,7 +239,7 @@ def launch(subnet, monkeypatch):
             containers.append({"image": IMAGE, "name": "sidecar", "entryPoint": ["sleep"],
                                "command": ["300"], "stopTimeout": 2})
         ecs._register_task_definition({
-            "family": family, "networkMode": "awsvpc", "containerDefinitions": containers,
+            "family": family, "networkMode": "awsvpc", "containerDefinitions": containers, "taskRoleArn": role,
         })
         result = ecs._run_task({"taskDefinition": family, "networkConfiguration": {
             "awsvpcConfiguration": {"subnets": [subnet_id], "securityGroups": groups}}})
@@ -558,3 +558,258 @@ def test_boot_sweep_removes_orphan_namespace(launch):
     finally:
         if client.containers.list(all=True, filters={"id": router.id}):
             network.close()
+
+
+def run_python(box, code, *args):
+    result = box.exec_run(["python", "-c", code, *args])
+    assert result.exit_code == 0, result.output
+    return result.output.strip()
+
+
+@pytest.mark.data_plane
+def test_private_services(launch, subnet):
+    from ministack.services import route53resolver as fw
+    client, server = group("sg-client"), group("sg-service")
+    vpc = ec2._DEFAULT_VPC_ID
+
+    def create(service, **opts):
+        ec2_action("CreateVpcEndpoint", VpcId=vpc, ServiceName="com.amazonaws.us-east-1." + service,
+                   VpcEndpointType="Interface", PrivateDnsEnabled=opts.pop("PrivateDnsEnabled", "true"),
+                   **{"SubnetId.1": subnet, "SecurityGroupId.1": server, **opts})
+        return next(e for e in ec2._vpc_endpoints.values() if e["ServiceName"].endswith("." + service))
+
+    logs = create("logs")
+    box, eni, _ = launch([client], privileged=True)
+    ip = ec2._network_interfaces[logs["NetworkInterfaceIds"][0]]["PrivateIpAddress"]
+    assert not reaches(box, ip, 443)
+    ec2_action("AuthorizeSecurityGroupIngress", GroupId=server, **permission(client, 443))
+    assert reaches(box, ip, 443)
+    sdk = """
+import boto3, os, socket, sys, urllib.request
+from botocore.config import Config
+assert 'AWS_ENDPOINT_URL' not in os.environ
+assert 'nameserver 172.31.0.2' in open('/etc/resolv.conf').read()
+uri = os.environ['ECS_CONTAINER_METADATA_URI_V4']
+assert uri.startswith('http://169.254.170.2/v4/')
+assert urllib.request.urlopen(uri + '/task', timeout=5).status == 200
+client = boto3.client(sys.argv[1], region_name='us-east-1', aws_access_key_id='test',
+    aws_secret_access_key='test', config=Config(connect_timeout=3, read_timeout=5, retries={'max_attempts':0}))
+assert getattr(client, sys.argv[2])()['ResponseMetadata']['HTTPStatusCode'] == 200
+"""
+    run_python(box, sdk, "logs", "describe_log_groups")
+    create("ecr.api", PrivateDnsEnabled="false")
+    lookup = """import socket,sys
+try: print(socket.gethostbyname(sys.argv[1]))
+except socket.gaierror: print('absent')"""
+    assert run_python(box, lookup, "www.example.org") == b"absent"
+    assert run_python(box, lookup, "api.ecr.us-east-1.amazonaws.com") == b"absent"
+    ecr = next(e for e in ec2._vpc_endpoints.values() if e["ServiceName"].endswith(".ecr.api"))
+    ec2_action("ModifyVpcEndpoint", VpcEndpointId=ecr["VpcEndpointId"], PrivateDnsEnabled="true")
+    run_python(box, sdk, "ecr", "describe_repositories")
+    run_python(box, """
+import http.client,ssl,os
+c = http.client.HTTPSConnection('logs.us-east-1.amazonaws.com', timeout=4,
+    context=ssl.create_default_context(cafile=os.environ['AWS_CA_BUNDLE']))
+for path, host, target, status in [
+    ('/', 'logs.us-east-1.amazonaws.com','Logs_20140328.DescribeLogGroups',200),
+    ('/', 's3.amazonaws.com','',403),
+    ('/_ministack/health','logs.us-east-1.amazonaws.com','',403),
+    ('/', 'logs.us-east-1.amazonaws.com','AmazonEC2ContainerRegistry_V20150921.DescribeRepositories',403)]:
+    c.request('POST',path,b'{}',{'Host':host,'X-Amz-Target':target,'Content-Type':'application/x-amz-json-1.1'})
+    r=c.getresponse()
+    assert r.status==status,(r.status,r.read())
+    r.read()
+""")
+    fw._associations["assoc"] = dict(VpcId=vpc, Priority=100, FirewallRuleGroupId="g")
+    fw._domains["domains"] = ["logs.us-east-1.amazonaws.com."]
+    for mode in ("NXDOMAIN", "NODATA", "OVERRIDE"):
+        fw._rules["g"] = [dict(Priority=10, Action="BLOCK", FirewallDomainListId="domains",
+                               BlockResponse=mode, BlockOverrideDomain="alias.test", BlockOverrideTtl=1)]
+        assert run_python(box, lookup, "logs.us-east-1.amazonaws.com") == b"absent"
+        assert run_python(box, lookup, eni["PrivateDnsName"]) == eni["PrivateIpAddress"].encode()
+    fw._associations.clear()
+    ec2_action("CreateVpcEndpoint", VpcId=vpc, ServiceName="com.amazonaws.us-east-1.s3")
+    s3 = next(e for e in ec2._vpc_endpoints.values() if e["ServiceName"].endswith(".s3"))
+    addr = run_python(box, lookup, "s3.amazonaws.com").decode()
+    assert addr != "absent" and not reaches(box, addr, 443)
+    ec2_action("ModifyVpcEndpoint", VpcEndpointId=s3["VpcEndpointId"],
+               **{"AddRouteTableId.1": ec2._DEFAULT_RTB_ID})
+    ec2._security_groups[client]["IpPermissionsEgress"] = []
+    net.refresh()
+    assert not reaches(box, addr, 443)
+    prefix = ec2._resolve_aws_pl("com.amazonaws.us-east-1.s3")
+    ec2_action("AuthorizeSecurityGroupEgress", GroupId=client, **{
+        "IpPermissions.1.IpProtocol": "tcp", "IpPermissions.1.FromPort": "443",
+        "IpPermissions.1.ToPort": "443", "IpPermissions.1.PrefixListIds.1.PrefixListId": prefix["PrefixListId"]})
+    run_python(box, sdk + """
+import urllib.request
+bucket = 'private-test-bucket'
+client.create_bucket(Bucket=bucket)
+client.put_object(Bucket=bucket, Key='sample', Body=b'private')
+url = client.generate_presigned_url('get_object', Params=dict(Bucket=bucket,Key='sample'))
+assert urllib.request.urlopen(url,timeout=5).read() == b'private'
+""", "s3", "list_buckets")
+    ec2_action("AuthorizeSecurityGroupEgress", GroupId=client, **permission(server, 443))
+    assert reaches(box, ip, 443)
+    create("codeartifact.api", PolicyDocument=json.dumps({"Statement": [{
+        "Effect": "Allow", "Principal": "*", "Resource": "*",
+        "Action": ["codeartifact:GetRepositoryEndpoint", "codeartifact:GetAuthorizationToken",
+                   "sts:GetServiceBearerToken"]}]}))
+    create("codeartifact.repositories", PolicyDocument=json.dumps({"Statement": [{
+        "Effect": "Allow", "Principal": "*", "Resource": "*", "Action": "codeartifact:ReadFromRepository"}]}))
+    from ministack.services import codeartifact
+    codeartifact.create_domain("demo")
+    codeartifact.create_repository("demo", "tools")
+    run_python(box, """
+import base64, boto3, os, urllib.request, ssl
+client = boto3.client("codeartifact", region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key="test")
+token = client.get_authorization_token(domain="demo")["authorizationToken"]
+url = client.get_repository_endpoint(domain="demo", repository="tools", format="pypi")["repositoryEndpoint"]
+assert url.endswith(".d.codeartifact.us-east-1.amazonaws.com/pypi/tools/")
+req = urllib.request.Request(url + "simple/", headers={"Authorization": "Basic " +
+    base64.b64encode(("aws:" + token).encode()).decode()})
+ctx = ssl.create_default_context(cafile=os.environ["AWS_CA_BUNDLE"])
+assert urllib.request.urlopen(req, context=ctx, timeout=5).status == 200
+""")
+    create("execute-api")
+    from ministack.services import apigateway_v1 as api
+    api_id = json.loads(api._create_rest_api({"name": "private"})[2])["id"]
+    root = next(iter(api._resources[api_id]))
+    api._put_method(api_id, root, "GET", {"authorizationType": "NONE"})
+    api._put_integration(api_id, root, "GET", {"type": "MOCK"})
+    api._create_deployment(api_id, {"stageName": "prod"})
+    run_python(box, """
+import urllib.request,sys
+url='https://' + sys.argv[1] + '.execute-api.us-east-1.amazonaws.com/prod/'
+assert urllib.request.urlopen(url,timeout=5).read() == b'{}'
+""", api_id)
+    create("ecr.dkr")
+    from ministack.services import ecr
+    ecr._create_repository({"repositoryName": "private"})
+    digest = ecr._content_digest(b"layer")
+    ecr._layer_blobs["private"] = {digest: b"layer"}
+    run_python(box, sdk + """
+url = client.get_download_url_for_layer(repositoryName="private", layerDigest=sys.argv[3])["downloadUrl"]
+assert urllib.request.urlopen(url,timeout=5).read() == b'layer'
+""", "ecr", "describe_repositories", digest)
+    ec2_action("DeleteVpcEndpoints", **{"VpcEndpointId.1": logs["VpcEndpointId"]})
+    assert not reaches(box, ip, 443)
+    assert run_python(box, lookup, "logs.us-east-1.amazonaws.com") == b"absent"
+    assert run_python(box, lookup, "api.ecr.us-east-1.amazonaws.com") != b"absent"
+    # Lose the exec transport without closing the namespace. The same task
+    # must be able to use DNS and HTTPS again on a replacement relay.
+    import socket
+    network = next(n for n in net._networks.values() if eni["NetworkInterfaceId"] in n.interfaces)
+    old = network.relay
+    old.sock.shutdown(socket.SHUT_RDWR)
+    deadline = time.monotonic() + 15
+    while network.relay is old:
+        assert time.monotonic() < deadline
+        time.sleep(.05)
+    run_python(box, sdk, "ecr", "describe_repositories")
+    # Intentional shutdown does not restart the listener.
+    network.relay.close()
+    run_python(box, """
+import socket
+s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(0.5)
+import struct
+name = b'api.ecr.us-east-1.amazonaws.com'
+packet = struct.pack('!6H',1,256,1,0,0,0) + b''.join(bytes([len(x)])+x for x in name.split(b'.')) + bytes([0,0,1,0,1])
+s.sendto(packet,('172.31.0.2',53))
+try:
+    s.recvfrom(512)
+except OSError:
+    pass
+else:
+    raise AssertionError('unexpected DNS response after relay exit')
+""")
+
+
+@pytest.mark.data_plane
+def test_task_only_paths_and_resolver(launch, subnet):
+    from ministack.core.responses import get_account_id
+
+    sg = group("sg-none", egress=False)
+    role = f"arn:aws:iam::{get_account_id()}:role/example"
+    a, first, _ = launch([sg], privileged=True, role=role)
+    b, _, other = launch([sg], role=role)
+    task = ecs._tasks[other]
+    run_python(a, """
+import http.client, os, sys
+conn = http.client.HTTPConnection("169.254.170.2",timeout=3)
+for path, status in [
+    (os.environ["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"], 200),
+    (sys.argv[1],403), (sys.argv[2],403), ("/_ministack/health",403), ("/latest/meta-data",403),
+    (os.environ["ECS_CONTAINER_METADATA_URI_V4"].split("170.2")[1] + "/task",200)]:
+    conn.request("GET",path)
+    r=conn.getresponse()
+    assert r.status==status,(path,r.status)
+    r.read()
+""", "/v2/credentials/" + task["_credentials_id"], "/v4/" + task["_metadata_tokens"][0])
+    assert not reaches(a, "169.254.169.254", 80)
+    run_python(b, """
+import socket,struct,sys
+name=sys.argv[1]
+packet=struct.pack('!6H',42,256,1,0,0,0)+b''.join(bytes([len(x)])+x.encode() for x in name.split('.'))+bytes([0,0,1,0,1])
+for addr in ("169.254.169.253","172.31.0.2"):
+    with socket.create_connection((addr,53),3) as tcp:
+        tcp.sendall(struct.pack("!H",len(packet))+packet)
+        assert tcp.recv(512).endswith(socket.inet_aton(sys.argv[2]))
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+        udp.settimeout(3)
+        udp.sendto(packet,(addr,53))
+        data,peer=udp.recvfrom(512)
+        assert peer[0]==addr and data.endswith(socket.inet_aton(sys.argv[2]))
+""", first["PrivateDnsName"], first["PrivateIpAddress"])
+
+
+@pytest.mark.data_plane
+def test_same_cidr_different_endpoints(launch, subnet):
+    ec2._vpcs["vpc-second"] = dict(ec2._vpcs[ec2._DEFAULT_VPC_ID], VpcId="vpc-second")
+    ec2._subnets["subnet-second"] = dict(ec2._subnets[subnet], VpcId="vpc-second", SubnetId="subnet-second")
+    boxes = []
+    for vpc, subnet_id, service in [(ec2._DEFAULT_VPC_ID, subnet, "logs"), ("vpc-second", "subnet-second", "ecr.api")]:
+        sg = group("sg-" + service, vpc)
+        ec2_action("AuthorizeSecurityGroupIngress", GroupId=sg, **permission(sg, 443))
+        ec2_action("CreateVpcEndpoint", VpcId=vpc, ServiceName="com.amazonaws.us-east-1." + service,
+                   VpcEndpointType="Interface", PrivateDnsEnabled="true",
+                   **{"SubnetId.1": subnet_id, "SecurityGroupId.1": sg})
+        boxes.append(launch([sg], subnet_id=subnet_id)[0])
+    names = ["logs.us-east-1.amazonaws.com", "api.ecr.us-east-1.amazonaws.com"]
+    targets = ["Logs_20140328.DescribeLogGroups", "AmazonEC2ContainerRegistry_V20150921.DescribeRepositories"]
+    for i, box in enumerate(boxes):
+        run_python(box, """
+import socket, ssl, os, sys
+from h2.connection import H2Connection
+from h2.events import ResponseReceived
+host, other, correct, wrong = sys.argv[1:]
+assert socket.gethostbyname(host) == '172.31.100.4'
+try:
+    socket.gethostbyname(other)
+except socket.gaierror:
+    pass
+else:
+    raise AssertionError(other)
+ctx=ssl.create_default_context(cafile=os.environ["AWS_CA_BUNDLE"])
+ctx.set_alpn_protocols(["h2"])
+for sni in (host,other):
+    with ctx.wrap_socket(socket.create_connection((host,443),4),server_hostname=sni) as sock:
+        assert sock.selected_alpn_protocol()=="h2"
+        client=H2Connection()
+        client.initiate_connection()
+        for stream,authority,target in [(1,host,correct),(3,host,wrong),(5,other,correct)]:
+            client.send_headers(stream,[(':method','POST'),(':scheme','https'),(':authority',authority),
+                (':path','/'),('x-amz-target', target),('content-type','application/x-amz-json-1.1')])
+            client.send_data(stream,b'{}',end_stream=True)
+        sock.sendall(client.data_to_send())
+        status={}
+        while len(status)<3:
+            data=sock.recv(65536)
+            assert data
+            for event in client.receive_data(data):
+                if isinstance(event,ResponseReceived):
+                    status[event.stream_id]=dict(event.headers)[b':status']
+            sock.sendall(client.data_to_send())
+        assert status=={1:b'200' if sni==host else b'403',3:b'403',5:b'403'},status
+""", names[i], names[1-i], targets[i], targets[1-i])

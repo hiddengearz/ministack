@@ -2,9 +2,8 @@
 CodeArtifact control plane: domains, repositories, upstreams, external connections and tags.
 
 Domains and repositories also come from the AWS::CodeArtifact::Domain and
-AWS::CodeArtifact::Repository provisioners. No package registry is served: nothing here
-stores or proxies a package, so a repository's endpoint accepts no installs, and
-GetAuthorizationToken answers a token no registry honours.
+AWS::CodeArtifact::Repository provisioners. Isolated readers see empty
+repositories. There is no package storage or upstream proxy.
 Shapes follow the botocore codeartifact model (2018-09-22) and the CodeArtifact API reference.
 """
 
@@ -26,6 +25,7 @@ from ministack.core.responses import (
 
 _REST_JSON = "application/json"
 
+_tokens = AccountRegionScopedDict()  # ephemeral, never persisted
 _domains = AccountRegionScopedDict()        # domain name -> domain record
 _repositories = AccountRegionScopedDict()   # "domain/repository" -> repository record
 
@@ -77,6 +77,7 @@ def _invalid(message):
 
 
 def reset():
+    _tokens.clear()
     _domains.clear()
     _repositories.clear()
 
@@ -444,16 +445,61 @@ def _list_tags_for_resource(data, q):
     return _reply({"tags": [{"key": k, "value": v} for k, v in record["tags"].items()]})
 
 
-def _get_authorization_token(data, q):
+def _get_authorization_token(access_key, q):
     domain = _get_domain(q("domain"), q("domain-owner"))
     duration = _int(q("duration"), "durationSeconds")
     if duration is not None and duration != 0 and not 900 <= duration <= DEFAULT_TOKEN_SECONDS:
         raise _invalid(f"1 validation error detected: Value '{duration}' at 'durationSeconds' failed to satisfy "
                        "constraint: Member must be 0 or between 900 and 43200")
-    # Opaque: no registry is served here, so nothing ever checks it.
-    token = base64.urlsafe_b64encode(json.dumps(
-        {"domain": domain["name"], "owner": domain["owner"], "jti": secrets.token_hex(16)}).encode()).decode()
-    return _reply({"authorizationToken": token, "expiration": time.time() + (duration or DEFAULT_TOKEN_SECONDS)})
+    token = secrets.token_urlsafe(48)
+    expires = time.time() + (duration or DEFAULT_TOKEN_SECONDS)
+    for value, (_, _, expiry) in _tokens.items():
+        if expiry <= time.time():
+            _tokens.pop(value, None)
+    _tokens[token] = domain["name"], access_key, expires
+    return _reply({"authorizationToken": token, "expiration": expires})
+
+
+_FORMATS = {"npm", "pypi", "maven", "nuget", "swift", "generic", "ruby", "cargo"}
+
+
+def _repository_endpoint(data, q):
+    domain, name, fmt = q("domain"), q("repository"), q("format")
+    _get_repository(domain, name, q("domain-owner"))
+    if fmt not in _FORMATS:
+        raise _invalid("Invalid package format")
+    host = f"{domain}-{get_account_id()}.d.codeartifact.{get_region()}.amazonaws.com"
+    return _reply({"repositoryEndpoint": f"https://{host}/{fmt}/{name}/"})
+
+
+def package_request(method, host, path, headers, doc):
+    from ministack import app
+    from ministack.core import iam_evaluator, vpc_gateway
+
+    domain = host.removesuffix(f"-{get_account_id()}.d.codeartifact.{get_region()}.amazonaws.com")
+    fmt, _, rest = path[1:].partition("/")
+    name, _, package = rest.partition("/")
+    if method not in ("GET", "HEAD") or fmt not in _FORMATS or not _DOMAIN_NAME.fullmatch(domain) or not name:
+        return vpc_gateway.DENIED
+    scheme, _, token = headers.get("authorization", "").partition(" ")
+    if scheme.lower() == "basic":
+        try:
+            token = base64.b64decode(token, validate=True).decode().partition(":")[2]
+        except ValueError:
+            token = ""
+    elif scheme.lower() != "bearer":
+        token = ""
+    issued, key, expires = _tokens.get(token, (None, None, 0))
+    if issued != domain or expires <= time.time():
+        return 401, {"WWW-Authenticate": 'Basic realm="CodeArtifact"'}, b"Unauthorized"
+    action, arn = "codeartifact:ReadFromRepository", _repository_arn(domain, name)
+    if not vpc_gateway.allows(doc, key, [(action, arn)]):
+        return vpc_gateway.DENIED
+    if app.AUTH and iam_evaluator.enforce(key, action, "codeartifact", get_region(), resource_arn=arn):
+        return vpc_gateway.DENIED
+    if _key(domain, name) in _repositories and fmt == "pypi" and package.rstrip("/") == "simple":
+        return 200, {"Content-Type": "text/html"}, b"<!DOCTYPE html><html><body></body></html>"
+    return 404, {}, b"Not Found"
 
 
 _ROUTES = {
@@ -472,6 +518,7 @@ _ROUTES = {
     ("POST", "/v1/tag"): _tag_resource,
     ("POST", "/v1/untag"): _untag_resource,
     ("POST", "/v1/tags"): _list_tags_for_resource,
+    ("GET", "/v1/repository/endpoint"): _repository_endpoint,
     ("POST", "/v1/authorization-token"): _get_authorization_token,
 }
 
@@ -491,6 +538,9 @@ async def handle_request(method, path, headers, body, query_params):
         return _q(query_params or {}, name)
 
     try:
+        if route is _get_authorization_token:
+            from ministack.core.router import extract_access_key_id
+            return route(extract_access_key_id(headers, query_params), q)
         return route(data, q)
     except CodeArtifactError as exc:
         return error_response_json(exc.code, str(exc), exc.status, exc.extra, content_type=_REST_JSON)

@@ -47,6 +47,7 @@ _repo_policies = AccountRegionScopedDict()
 # _uploads[repo] = {upload_uuid: bytearray} — in-flight chunked uploads (cleared on PUT).
 _layer_blobs = AccountRegionScopedDict()
 _manifest_blobs = AccountRegionScopedDict()
+_endpoint_tokens = AccountRegionScopedDict()
 _uploads = AccountRegionScopedDict()
 # Pull-through cache rules (ecrRepositoryPrefix -> rule, in creation order) and the registry policy ("policy").
 _ptc_rules = AccountRegionScopedDict()
@@ -294,7 +295,9 @@ def _registry_endpoint():
     (host[:port], e.g. localhost:4566) names a registry that reaches this MiniStack instead; the
     account and region then travel in the authorization token (_auth_password) rather than the host.
     """
-    host = _local_registry_host()
+    from ministack.core.iam_evaluator import request_endpoint
+
+    host = "" if request_endpoint.get() else _local_registry_host()
     if host:
         return host, "https" if os.environ.get("USE_SSL", "").strip().lower() in ("1", "true", "yes") else "http"
     return f"{get_account_id()}.dkr.ecr.{get_region()}.amazonaws.com", "https"
@@ -403,6 +406,11 @@ async def handle_request(method, path, headers, body, query_params):
         "DescribeRepositoryCreationTemplates": _describe_creation_templates,
     }
 
+    if action == "GetAuthorizationToken":
+        from ministack.core.iam_evaluator import request_endpoint
+        from ministack.core.router import extract_access_key_id
+        if request_endpoint.get():
+            return _get_authorization_token(data, extract_access_key_id(headers, query_params))
     handler = handlers.get(action)
     if not handler:
         return error_response_json("InvalidAction", f"Unknown action: {action}", 400)
@@ -714,8 +722,23 @@ def _describe_images(data):
     return _paged(data, "imageDetails", details)
 
 
-def _get_authorization_token(data):
-    token = base64.b64encode(f"AWS:{_auth_password()}".encode()).decode()
+def endpoint_access_key(headers):
+    scheme, _, token = headers.get("authorization", "").partition(" ")
+    if scheme.lower() == "basic":
+        key, expires = _endpoint_tokens.get(token, ("", 0))
+        return key if time.time() < expires else ""
+    from ministack.core.router import extract_access_key_id
+    return extract_access_key_id(headers)
+
+
+def _get_authorization_token(data, endpoint_key=None):
+    password = _auth_password() if endpoint_key is None else new_uuid()
+    token = base64.b64encode(f"AWS:{password}".encode()).decode()
+    if endpoint_key is not None:
+        for value, (_, expiry) in _endpoint_tokens.items():
+            if expiry <= time.time():
+                _endpoint_tokens.pop(value, None)
+        _endpoint_tokens[token] = endpoint_key, time.time() + 43200
     return json_response({
         "authorizationData": [{
             "authorizationToken": token,
@@ -1025,6 +1048,7 @@ def reset():
     _layer_blobs.clear()
     _manifest_blobs.clear()
     _uploads.clear()
+    _endpoint_tokens.clear()
 
 
 # ──────────────────────────────────────────────────────────────────────────

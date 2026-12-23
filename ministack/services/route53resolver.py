@@ -2,7 +2,7 @@
 Route 53 Resolver DNS Firewall: domain lists, rule groups with their rules, rule group associations with VPCs, and
 the per-VPC firewall config (fail open or closed).
 
-Config is stored and returned; no DNS query is filtered. Domain lists, rule groups and associations also come
+The isolated VPC resolver reads this configuration on each query. Domain lists, rule groups and associations also come
 from the AWS::Route53Resolver::FirewallDomainList, FirewallRuleGroup and FirewallRuleGroupAssociation
 provisioners, and the VPC firewall config from AWS::Route53Resolver::FirewallConfig. Wire shapes follow the botocore `route53resolver` model (json protocol, target prefix
 Route53Resolver) and the CloudFormation resource reference. Resolver endpoints and rules are not implemented.
