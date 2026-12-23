@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Bedrock AgentCore — runtime container network** — When MiniStack belongs to multiple Docker networks, runtime containers now join the network selected by `DOCKER_NETWORK`.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
