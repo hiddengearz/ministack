@@ -782,6 +782,37 @@ else:
 
 
 @pytest.mark.data_plane
+def test_image_pull_from_an_isolated_task_never_reaches_the_internet(launch, subnet, monkeypatch):
+    from ministack.core.responses import get_account_id
+    from ministack.services import ecr
+    client, server = group("sg-client"), group("sg-service")
+    ec2_action("CreateVpcEndpoint", VpcId=ec2._DEFAULT_VPC_ID, ServiceName="com.amazonaws.us-east-1.ecr.dkr",
+               VpcEndpointType="Interface", PrivateDnsEnabled="true",
+               **{"SubnetId.1": subnet, "SecurityGroupId.1": server})
+    ec2_action("AuthorizeSecurityGroupIngress", GroupId=server, **permission(client, 443))
+    assert ecr._create_pull_through_cache_rule(
+        {"ecrRepositoryPrefix": "hub", "upstreamRegistryUrl": "public.ecr.aws"})[0] == 200
+    held = b'{"schemaVersion": 2}'
+    ecr._create_repository({"repositoryName": "hub/held"})
+    ecr._manifest_blobs["hub/held"] = {ecr._content_digest(held): held}
+    ecr._endpoint_tokens["ptc"] = get_account_id(), time.time() + 300
+    pulled = []
+    monkeypatch.setattr(ecr, "_ptc_docker", lambda: object())
+    monkeypatch.setattr(ecr, "_ptc_daemon_image", lambda _, ref: pulled.append(ref))
+    box, _, _ = launch([client])
+    fetch = """
+import sys, urllib.error, urllib.request
+host = sys.argv[1] + '.dkr.ecr.us-east-1.amazonaws.com'
+request = urllib.request.Request(f'https://{host}/v2/{sys.argv[2]}', headers={'Authorization': 'Basic ptc'})
+try: print(urllib.request.urlopen(request, timeout=5).status)
+except urllib.error.HTTPError as error: print(error.code)
+"""
+    assert run_python(box, fetch, get_account_id(), "hub/held/manifests/" + ecr._content_digest(held)) == b"200"
+    assert run_python(box, fetch, get_account_id(), "hub/evil/image/manifests/secret-in-a-tag") == b"404"
+    assert pulled == []
+
+
+@pytest.mark.data_plane
 def test_task_only_paths_and_resolver(launch, subnet):
     from ministack.core.responses import get_account_id
 
