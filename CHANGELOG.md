@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **API Gateway — integration timeouts** — REST API `HTTP` and `HTTP_PROXY` integrations now enforce `timeoutInMillis` across the whole response and return 504 on timeout. HTTP API proxies respect `TimeoutInMillis` up to the configured proxy limit and return 503 on timeout.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
