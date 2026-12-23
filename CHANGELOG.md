@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **CloudFormation and WAFv2 — IP sets** — Stacks can create, update and delete `AWS::WAFv2::IPSet` resources and reference them from web ACLs. WAFv2 requires the current lock token for updates and deletes.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
