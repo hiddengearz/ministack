@@ -12,6 +12,7 @@ Supports:
   Tags:       TagResource, UntagResource, ListTagsForResource
 """
 
+import contextvars
 import copy
 import json
 import logging
@@ -29,6 +30,7 @@ from ministack.core.responses import (
     get_account_id,
     get_region,
     new_uuid,
+    request_scope,
     set_request_account_id,
     set_request_region,
 )
@@ -44,6 +46,7 @@ REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 _schedules = AccountRegionScopedDict()  # "group/name" -> schedule record
 _schedule_groups = AccountRegionScopedDict()  # group_name -> group record
 _tags = AccountScopedDict()  # ARN key embeds region; account scoping is sufficient.
+_pending_retries = {}
 
 
 def reset():
@@ -51,6 +54,7 @@ def reset():
     _schedule_groups.clear()
     _tags.clear()
     _schedule_last_fired.clear()
+    _pending_retries.clear()
 
 
 def get_state():
@@ -130,6 +134,37 @@ def _not_a_string_message(value):
     if isinstance(value, dict):
         return "Start of structure or map found where not expected."
     return "Start of list found where not expected"
+
+
+_UNIVERSAL_PREFIX = "arn:aws:scheduler:::aws-sdk:"
+# https://docs.aws.amazon.com/scheduler/latest/UserGuide/managing-targets-universal.html
+_UNSUPPORTED_ACTIONS = (
+    "get", "describe", "list", "poll", "receive", "search", "scan", "query", "select", "read",
+    "lookup", "discover", "validate", "batchGet", "batchDescribe", "batchRead", "transactGet",
+    "adminGet", "adminList", "testMigration", "retrieve", "testConnection", "translateDocument",
+    "isAuthorized", "batchIsAuthorized", "invokeModel", "testMapping", "testParsing", "testState",
+    "previewPrivacyImpact", "detectProfileObjectType", "requestSenderId", "checkNoPublicAccess",
+    "checkDocumentAccess", "exportAutomatedReasoningPolicyVersion", "generateQuery", "countTokens",
+    "autocomplete", "geocode", "reverseGeocode", "suggest", "calculateIsolines", "calculateRouteMatrix",
+    "calculateRoutes", "optimizeWaypoints", "snapToRoads", "importPublicKey", "forecastGeofenceEvents",
+    "translateKeyMaterial", "carrierLookup", "batchLookupUserUname", "introspectOAuth2TokenWithIAM",
+    "checkIngestedDocumentAcl", "exportDictionaryEntries",
+)
+
+
+def _universal_target_error(target):
+    arn = target.get("Arn") if isinstance(target, dict) else None
+    if not isinstance(arn, str) or not arn.startswith(_UNIVERSAL_PREFIX):
+        return None
+    service, _, action = arn[len(_UNIVERSAL_PREFIX):].partition(":")
+    try:
+        params = json.loads(target.get("Input", "{}"))
+    except (TypeError, ValueError):
+        params = None
+    if (not service or not target.get("RoleArn") or not re.fullmatch("[a-z][a-zA-Z0-9]*", action)
+            or action.startswith(_UNSUPPORTED_ACTIONS) or not isinstance(params, dict)):
+        return _error(400, "ValidationException",
+                      "The input fails to satisfy the constraints specified by an AWS service.")
 
 
 def _eventbridge_parameters_error(target):
@@ -223,6 +258,8 @@ _AT_EXPRESSION_RE = re.compile(r"at\(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\)")
 
 
 def _create_schedule(name, body):
+    if invalid := _universal_target_error(body.get("Target")):
+        return invalid
     _ensure_default_group()
 
     group = body.get("GroupName", "default")
@@ -295,6 +332,8 @@ def _forget_last_run_if_moved(key, old_expr, new_expr):
 
 
 def _update_schedule(name, body):
+    if invalid := _universal_target_error(body.get("Target")):
+        return invalid
     group = body.get("GroupName", "default")
     key = f"{group}/{name}"
 
@@ -638,6 +677,122 @@ def _is_event_bus_arn(arn):
     return spec.service == "events" and spec.resource.startswith("event-bus/")
 
 
+def _call_sdk(arn, params, role_arn, group):
+    from ministack import app
+    from ministack.services import eventbridge, iam, stepfunctions, sts
+
+    status = 0
+
+    async def dispatch(method, path, headers, body, query):
+        nonlocal status
+        if isinstance(body, str):
+            body = body.encode()
+        if app.AUTH:
+            role = iam._roles.get(role_arn.rsplit("/", 1)[-1])
+            # AWS gives the schedule group's ARN as aws:SourceArn, not the schedule's.
+            source = {"Arn": f"arn:aws:scheduler:{get_region()}:{get_account_id()}:schedule-group/{group}"}
+            if (not role or role["Arn"] != role_arn
+                    or not eventbridge._events_may_assume(role, source, "scheduler.amazonaws.com")):
+                raise PermissionError(role_arn)
+            principal, _ = sts._assumed_role_arn(role_arn, new_uuid())
+            key = iam._gen_session_access_key()
+            headers["x-amz-security-token"] = iam._gen_session_token()
+            sts.register_session(key, {"Arn": principal, "SecretAccessKey": iam._gen_secret(),
+                                       "SessionToken": headers["x-amz-security-token"]})
+        else:
+            key = get_account_id()
+        try:
+            service = headers["host"].split(".")[0]
+            headers["authorization"] = (
+                f"AWS4-HMAC-SHA256 Credential={key}/20260101/{get_region()}/{service}/aws4_request"
+            )
+            response = await app._dispatch_service_request(method, path, headers, body, query, new_uuid())
+            status = response[0]
+            return response
+        finally:
+            if app.AUTH:
+                sts._sessions.pop(key, None)
+
+    try:
+        stepfunctions._invoke_aws_sdk_integration(arn, params, handler=dispatch)
+    except stepfunctions._ExecutionError as exc:
+        return exc.error, exc.cause, status in (408, 429) or status >= 500
+    except Exception as exc:
+        return type(exc).__name__, str(exc), False
+
+
+def _timestamp(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _fill_context(text, sched, scheduled, execution_id, attempt=1):
+    """Replace the context attributes a target's Input can name:
+    https://docs.aws.amazon.com/scheduler/latest/UserGuide/managing-schedule-context-attributes.html"""
+    return (text.replace("<aws.scheduler.schedule-arn>", sched["Arn"])
+            .replace("<aws.scheduler.scheduled-time>", _timestamp(scheduled))
+            .replace("<aws.scheduler.execution-id>", execution_id)
+            .replace("<aws.scheduler.attempt-number>", str(attempt)))
+
+
+def _invoke_universal(sched, scheduled, started, attempt=1):
+    target = sched["Target"]
+    arn = target["Arn"]
+    execution_id = new_uuid().replace("-", "")[:16]
+    timestamp = _timestamp(scheduled)
+    payload = _fill_context(target.get("Input", "{}"), sched, scheduled, execution_id, attempt)
+    failure = _call_sdk(arn, json.loads(payload), target["RoleArn"], sched["GroupName"])
+    if not failure:
+        return
+    code, message, retryable = failure
+    logger.warning("Scheduler invocation failed for %s on %s: %s %s", arn, sched["Arn"], code, message)
+    attributes = {"ERROR_CODE": code, "ERROR_MESSAGE": message, "EXECUTION_ID": execution_id,
+                  "SCHEDULED_TIME": timestamp, "SCHEDULE_ARN": sched["Arn"], "TARGET_ARN": arn,
+                  "RETRY_ATTEMPTS": str(attempt - 1), "IS_PAYLOAD_TRUNCATED": "false"}
+    if retryable:
+        policy = target.get("RetryPolicy") or {}
+        due = time.time() + _SCHEDULE_TICK_INTERVAL * 2 ** (attempt - 1)
+        if attempt > policy.get("MaximumRetryAttempts", 185):
+            attributes["EXHAUSTED_RETRY_CONDITION"] = "MaximumRetryAttempts"
+        elif due > started + policy.get("MaximumEventAgeInSeconds", 86400):
+            attributes["EXHAUSTED_RETRY_CONDITION"] = "MaximumEventAgeInSeconds"
+        else:
+            _pending_retries[execution_id] = (due, sched, scheduled, started, attempt + 1)
+            return
+    dlq = (target.get("DeadLetterConfig") or {}).get("Arn")
+    if dlq:
+        from ministack.services import sqs
+
+        queue = sqs._queue_by_arn(dlq)
+        if not queue or _call_sdk(_UNIVERSAL_PREFIX + "sqs:sendMessage", {
+            "QueueUrl": queue["url"], "MessageBody": payload,
+            "MessageAttributes": {k: {"DataType": "String", "StringValue": v} for k, v in attributes.items()},
+        }, target["RoleArn"], sched["GroupName"]):
+            logger.warning("Scheduler delivery to dead-letter queue %s failed", dlq)
+
+
+def _delete_completed(state_key, sched):
+    if _schedules._data.get(state_key) is sched:
+        _schedules._data.pop(state_key, None)
+        _schedule_last_fired.pop(state_key, None)
+
+
+def _run_universal(sched, scheduled, started, attempt, delete_key):
+    try:
+        _invoke_universal(sched, scheduled, started, attempt)
+    except Exception:
+        logger.exception("Scheduler dispatch error for %s", sched["Arn"])
+    if delete_key:
+        _delete_completed(delete_key, sched)
+
+
+def _start_universal(sched, scheduled, started, attempt=1, delete_key=None):
+    """Call the target on its own thread, so that a slow one doesn't hold up the other schedules.
+    With *delete_key*, the schedule is deleted once the call returns."""
+    threading.Thread(target=contextvars.copy_context().run,
+                     args=(_run_universal, sched, scheduled, started, attempt, delete_key),
+                     daemon=True, name="ministack-scheduler-target").start()
+
+
 def _tick_schedules():
     """Fire every ENABLED schedule that is due, honoring State, Start/EndDate,
     at()/rate()/cron() expressions and ActionAfterCompletion one-shot delete."""
@@ -648,6 +803,11 @@ def _tick_schedules():
     previous_account = get_account_id()
     previous_region = get_region()
     try:
+        for execution_id, (due, sched, scheduled, started, attempt) in list(_pending_retries.items()):
+            if due <= now and _pending_retries.pop(execution_id, None):
+                scope = parse_arn(sched["Arn"])
+                with request_scope(scope.account_id, scope.region):
+                    _start_universal(sched, scheduled, started, attempt)
         for state_key, sched in list(_schedules._data.items()):
             account_id, region, key = state_key
             if sched.get("State") != "ENABLED":
@@ -665,6 +825,7 @@ def _tick_schedules():
 
             expr = sched.get("ScheduleExpression", "")
             one_shot = False
+            scheduled = now
 
             at_epoch = _at_time_epoch(expr)
             if at_epoch is not None:
@@ -672,14 +833,23 @@ def _tick_schedules():
                 if now < at_epoch or state_key in _schedule_last_fired:
                     continue
                 one_shot = True
+                scheduled = at_epoch
             else:
                 interval = _eb._parse_rate_seconds(expr)
                 if interval is not None:
+                    if interval <= 0:
+                        continue  # AWS refuses a rate of zero
                     # rate(): first run at the StartDate, or right away without one,
-                    # then one interval after the last run.
+                    # then one interval after the last run was due.
                     last_fired = _schedule_last_fired.get(state_key)
                     if last_fired is not None and now - last_fired < interval:
                         continue
+                    origin = last_fired
+                    # AWS runs a schedule saved after its StartDate as if it had none.
+                    if origin is None and start is not None and start > sched.get("LastModificationDate", 0):
+                        origin = start
+                    if origin is not None:
+                        scheduled = now - (now - origin) % interval
                 else:
                     fields = _eb._parse_cron_fields(expr)
                     if fields is None:
@@ -692,8 +862,9 @@ def _tick_schedules():
                     next_fire = _eb._cron_next_fire(fields, last_dt)
                     if next_fire is None or now_dt < next_fire:
                         continue
+                    scheduled = next_fire.timestamp()
 
-            _schedule_last_fired[state_key] = now
+            _schedule_last_fired[state_key] = scheduled if expr.startswith("rate(") else now
             target = sched.get("Target") or {}
             if not target.get("Arn"):
                 continue
@@ -722,8 +893,15 @@ def _tick_schedules():
                 event["Source"] = eb_params["Source"]
             if eb_params.get("DetailType"):
                 event["DetailType"] = eb_params["DetailType"]
+            universal = str(target["Arn"]).startswith(_UNIVERSAL_PREFIX)
+            delete = one_shot and sched.get("ActionAfterCompletion") == "DELETE"
             try:
-                if publish:
+                if universal:
+                    _start_universal(sched, scheduled, now, delete_key=state_key if delete else None)
+                elif publish:
+                    if target.get("Input"):
+                        execution_id = new_uuid().replace("-", "")[:16]
+                        target = {**target, "Input": _fill_context(target["Input"], sched, scheduled, execution_id)}
                     _eb._invoke_target(target, event, sched, from_rule=False)
             except Exception:
                 logger.exception(
@@ -736,9 +914,9 @@ def _tick_schedules():
             # ActionAfterCompletion=DELETE on a one-time at() schedule: remove after
             # firing. Recurring DELETE schedules "complete" at EndDate (handled above);
             # at() with NONE stays but never refires (guarded by _schedule_last_fired).
-            if one_shot and sched.get("ActionAfterCompletion") == "DELETE":
-                _schedules._data.pop(state_key, None)
-                _schedule_last_fired.pop(state_key, None)
+            # A universal target's schedule is deleted by the thread that calls it.
+            if delete and not universal:
+                _delete_completed(state_key, sched)
     finally:
         set_request_account_id(previous_account)
         set_request_region(previous_region)

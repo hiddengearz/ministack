@@ -2772,8 +2772,8 @@ def _event_bus_hop_refusal(event, same_region):
     return None
 
 
-def _events_may_assume(role, rule):
-    """Whether ``role``'s trust policy lets EventBridge assume it for ``rule`` (aws:SourceAccount/SourceArn are the rule's)."""
+def _events_may_assume(role, rule, service="events.amazonaws.com"):
+    """Whether ``role``'s trust policy lets ``service`` assume it for ``rule`` (aws:SourceAccount/SourceArn are the rule's)."""
     from ministack.core.iam_evaluator import (
         EvalContext,
         _action_matches,
@@ -2786,7 +2786,7 @@ def _events_may_assume(role, rule):
     except (ValueError, AttributeError):
         return False
     ctx = EvalContext(
-        principal_arn="events.amazonaws.com",
+        principal_arn=service,
         principal_type="Service",
         principal_account="",
         action="sts:AssumeRole",
@@ -2800,11 +2800,11 @@ def _events_may_assume(role, rule):
         if not isinstance(stmt, dict):
             continue
         if "NotPrincipal" in stmt:
-            applies = not _service_principal_matches(stmt["NotPrincipal"], "events.amazonaws.com")
+            applies = not _service_principal_matches(stmt["NotPrincipal"], service)
         else:
             principal = stmt.get("Principal")
             aws = principal.get("AWS") if isinstance(principal, dict) else None
-            applies = (principal == "*" or _service_principal_matches(principal, "events.amazonaws.com")
+            applies = (principal == "*" or _service_principal_matches(principal, service)
                        or aws == "*" or (isinstance(aws, list) and "*" in aws))
         actions, not_actions = stmt.get("Action", []), stmt.get("NotAction", [])
         if not applies or not _action_matches(
@@ -4685,7 +4685,7 @@ _SCHEDULER_TICK_INTERVAL = 10  # seconds between sweeps
 
 def _parse_rate_seconds(expr: str) -> int | None:
     """Return the interval in seconds for a rate() expression, or None."""
-    m = re.match(r"^rate\((\d+)\s+(minute|minutes|hour|hours|day|days)\)$", expr)
+    m = re.match(r"^rate\((\d{1,10})\s+(minute|minutes|hour|hours|day|days)\)$", expr)
     if not m:
         return None
     n, unit = int(m.group(1)), m.group(2)

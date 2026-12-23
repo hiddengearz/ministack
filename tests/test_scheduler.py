@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import threading
 import time
 
 import boto3
@@ -1487,3 +1488,248 @@ def test_scheduler_update_eventbridge_parameters_raw_json(scheduler, scheduler_r
         assert got == {"DetailType": "dt", "Source": "ministack.verify"}
     finally:
         scheduler.delete_schedule(Name=name)
+
+
+def _tick_and_wait():
+    scheduler_mod._tick_schedules()
+    for thread in threading.enumerate():
+        if thread.name == "ministack-scheduler-target":
+            thread.join(10)
+
+
+def _universal_schedule(api, params, **target):
+    props = _schedule_props("at(2020-01-01T00:00:00)", json.dumps(params))
+    props["Target"].update(Arn=f"arn:aws:scheduler:::aws-sdk:{api}", **target)
+    return props
+
+
+@pytest.mark.parametrize("api", [
+    "s3:getObject", "ecs:describeTasks", "sqs:listQueues", "sqs:receiveMessage",
+    "dynamodb:batchGetItem", "dynamodb:transactGetItems", "cognitoidentityprovider:adminListGroupsForUser",
+    "bedrockruntime:invokeModelWithResponseStream", "bedrockruntime:countTokens", "translate:translateDocument",
+])
+def test_scheduler_universal_rejects_read_only_actions(scheduler, api):
+    name = f"readonly-{_uid()}"
+    props = _universal_schedule(api, {})
+    props["State"] = "DISABLED"
+    original = _universal_schedule("sqs:sendMessage", {"QueueUrl": ENDPOINT, "MessageBody": "ok"})
+    with pytest.raises(scheduler.exceptions.ValidationException) as exc:
+        scheduler.create_schedule(Name=name, **props)
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+    scheduler.create_schedule(Name=name, State="DISABLED", **original)
+    try:
+        with pytest.raises(scheduler.exceptions.ValidationException) as exc:
+            scheduler.update_schedule(Name=name, **props)
+        assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+        assert scheduler.get_schedule(Name=name)["Target"]["Arn"] == original["Target"]["Arn"]
+    finally:
+        scheduler.delete_schedule(Name=name)
+
+
+def test_scheduler_universal_stop_task(monkeypatch):
+    from ministack.services import ecs
+
+    monkeypatch.setattr(ecs, "_get_docker", lambda: None)
+    arn = f"arn:aws:ecs:us-east-1:000000000000:task/jobs/{_uid()}"
+    task = {"taskArn": arn, "clusterArn": "arn:aws:ecs:us-east-1:000000000000:cluster/jobs",
+            "lastStatus": "RUNNING", "desiredStatus": "RUNNING", "containers": []}
+    monkeypatch.setitem(ecs._tasks, arn, task)
+    props = _universal_schedule("ecs:stopTask", {"cluster": "jobs", "task": arn, "reason": "deadline"})
+    assert _request("POST", "/schedules/stop", props)[0] == 200
+    _tick_and_wait()
+    assert task["lastStatus"] == "STOPPED"
+    assert task["stoppedReason"] == "deadline"
+
+
+def _wait_for_schedule_deletion(client, name):
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        try:
+            client.get_schedule(Name=name)
+        except client.exceptions.ResourceNotFoundException:
+            return
+        time.sleep(0.25)
+    pytest.fail(f"one-time schedule {name} was not deleted")
+
+
+def test_scheduler_universal_delete_object(scheduler, s3):
+    bucket = f"scheduler-{_uid()}"
+    key = "folder/old file"
+    name = f"delete-{_uid()}"
+    s3.create_bucket(Bucket=bucket)
+    try:
+        s3.put_object(Bucket=bucket, Key=key, Body=b"old")
+        scheduler.create_schedule(Name=name, ActionAfterCompletion="DELETE",
+                                  **_universal_schedule("s3:deleteObject", {"Bucket": bucket, "Key": key}))
+        _wait_for_schedule_deletion(scheduler, name)
+        assert s3.list_objects_v2(Bucket=bucket)["KeyCount"] == 0
+    finally:
+        s3.delete_object(Bucket=bucket, Key=key)
+        s3.delete_bucket(Bucket=bucket)
+
+
+def test_scheduler_universal_invoke(monkeypatch):
+    from ministack.services import lambda_svc
+
+    calls = []
+
+    async def invoke(name, event, headers, qualifier, query):
+        calls.append((name, event, headers.get("x-amz-invocation-type"), query.get("Qualifier")))
+        return 202, {}, b""
+
+    monkeypatch.setattr(lambda_svc, "_invoke", invoke)
+    props = _universal_schedule("lambda:invoke", {
+        "FunctionName": "job", "Qualifier": "live", "InvocationType": "Event",
+        "Payload": json.dumps({"nested": [1, 2]}),
+    })
+    assert _request("POST", "/schedules/invoke", props)[0] == 200
+    _tick_and_wait()
+    assert calls == [("job", {"nested": [1, 2]}, "Event", "live")]
+
+
+def test_scheduler_fills_context_attributes_for_any_target(tick):
+    text = ("<aws.scheduler.scheduled-time> <aws.scheduler.attempt-number> <aws.scheduler.schedule-arn> "
+            "<aws.scheduler.execution-id>")
+    assert _request("POST", "/schedules/context", _schedule_props("cron(0/5 * * * ? *)", text))[0] == 200
+    assert tick(10) == []
+    # The time the schedule was due, not the later moment it ran.
+    delivered, = tick(307)
+    due, attempt, arn, execution_id = delivered.split()
+    assert (due, attempt) == ("1970-01-01T00:05:00Z", "1")
+    assert arn.endswith(":schedule/default/context") and execution_id.isalnum()
+    assert _request("GET", "/schedules/context", {})[2].count(b"<aws.scheduler.") == 4
+
+
+def test_scheduler_universal_unsupported_service(caplog):
+    from ministack.services import sqs
+
+    url = sqs._act_create_queue({"QueueName": f"dlq-{_uid()}"}, "")["QueueUrl"]
+    try:
+        arn = sqs._queues[url]["attributes"]["QueueArn"]
+        props = _universal_schedule("unknownservice:doWork", {"id": 42},
+                                    DeadLetterConfig={"Arn": arn}, RetryPolicy={"MaximumRetryAttempts": 0})
+        assert _request("POST", "/schedules/failure", props)[0] == 200
+        _tick_and_wait()
+        assert "unknownservice" in caplog.text and "failed" in caplog.text.lower()
+        assert "cross-region" not in caplog.text
+        message, = sqs._queues[url]["messages"]
+        assert json.loads(message["body"]) == {"id": 42}
+        assert message["message_attributes"]["TARGET_ARN"]["StringValue"] == props["Target"]["Arn"]
+    finally:
+        sqs._act_delete_queue({}, url)
+
+
+@pytest.mark.auth_contract
+def test_scheduler_universal_execution_role(iam_user, auth_enabled, iam, sqs):
+    client = iam_user(policy={"Statement": [{"Effect": "Allow", "Action": ["scheduler:*", "iam:PassRole"],
+                                             "Resource": "*"}]}).client("scheduler")
+    name = f"role-{_uid()}"
+    trust = {"Statement": [{"Effect": "Allow", "Principal": {"Service": "scheduler.amazonaws.com"},
+                            "Action": "sts:AssumeRole"}]}
+    role = iam.create_role(RoleName=name, AssumeRolePolicyDocument=json.dumps(trust))["Role"]
+    url = sqs.create_queue(QueueName=name)["QueueUrl"]
+    queue = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    policy = {"Statement": [{"Effect": "Allow", "Action": "sqs:SendMessage", "Resource": queue}]}
+    try:
+        iam.put_role_policy(RoleName=name, PolicyName="send", PolicyDocument=json.dumps(policy))
+        params = {"QueueUrl": url, "MessageBody": "<aws.scheduler.schedule-arn> <aws.scheduler.attempt-number>"}
+        props = _universal_schedule("sqs:sendMessage", params, RoleArn=role["Arn"])
+        arn = client.create_schedule(Name=name, ActionAfterCompletion="DELETE", **props)["ScheduleArn"]
+        _wait_for_schedule_deletion(client, name)
+        messages = sqs.receive_message(QueueUrl=url).get("Messages", [])
+        assert [m["Body"] for m in messages] == [f"{arn} 1"]
+        policy["Statement"][0]["Effect"] = "Deny"
+        iam.put_role_policy(RoleName=name, PolicyName="send", PolicyDocument=json.dumps(policy))
+        client.create_schedule(Name=name, ActionAfterCompletion="DELETE", **props)
+        _wait_for_schedule_deletion(client, name)
+        assert bool(sqs.receive_message(QueueUrl=url).get("Messages")) == (not auth_enabled)
+        policy["Statement"][0]["Effect"] = "Allow"
+        iam.put_role_policy(RoleName=name, PolicyName="send", PolicyDocument=json.dumps(policy))
+        group = arn.split(":schedule/")[0] + ":schedule-group/"
+        for source, trusted in ((group + "default", True), (group + "other", False)):
+            sqs.purge_queue(QueueUrl=url)
+            trust["Statement"][0]["Condition"] = {"StringEquals": {"aws:SourceArn": source}}
+            iam.update_assume_role_policy(RoleName=name, PolicyDocument=json.dumps(trust))
+            client.create_schedule(Name=name, ActionAfterCompletion="DELETE", **props)
+            _wait_for_schedule_deletion(client, name)
+            assert bool(sqs.receive_message(QueueUrl=url).get("Messages")) == (trusted or not auth_enabled)
+        if auth_enabled:
+            limited = iam_user(policy={"Statement": [
+                {"Effect": "Allow", "Action": "scheduler:*", "Resource": "*"},
+                {"Effect": "Allow", "Action": "iam:PassRole", "Resource": "*",
+                 "Condition": {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}}}]}).client("scheduler")
+            for call in (limited.create_schedule, limited.update_schedule):
+                with pytest.raises(ClientError) as refused:
+                    call(Name=name, **props)
+                assert refused.value.response["Error"]["Code"] == "AccessDeniedException"
+                assert "iam:PassRole" in str(refused.value)
+    finally:
+        sqs.delete_queue(QueueUrl=url)
+        iam.delete_role_policy(RoleName=name, PolicyName="send")
+        iam.delete_role(RoleName=name)
+
+
+def test_scheduler_universal_retry(monkeypatch):
+    from ministack import app
+
+    attempts = []
+
+    async def unavailable(method, path, headers, body, query):
+        attempts.append(json.loads(body)["reason"])
+        return 503, {}, b'{"__type":"ServerException","message":"unavailable"}'
+
+    monkeypatch.setitem(app.SERVICE_HANDLERS, "ecs", unavailable)
+    props = _universal_schedule("ecs:stopTask", {
+        "task": "job", "reason": "<aws.scheduler.attempt-number> <aws.scheduler.scheduled-time>",
+    }, RetryPolicy={"MaximumRetryAttempts": 1})
+    assert _request("POST", "/schedules/retry", props)[0] == 200
+    now = time.time()
+    for offset in (0, 10, 20):
+        monkeypatch.setattr(time, "time", lambda: now + offset)
+        _tick_and_wait()
+    assert attempts == ["1 2020-01-01T00:00:00Z", "2 2020-01-01T00:00:00Z"]
+
+
+def test_scheduler_slow_universal_target_does_not_hold_up_others(monkeypatch, tick):
+    from ministack.services import lambda_svc
+
+    release, calls = threading.Event(), []
+
+    async def invoke(name, event, headers, qualifier, query):
+        release.wait(10)
+        calls.append(name)
+        return 200, {}, b"null"
+
+    monkeypatch.setattr(lambda_svc, "_invoke", invoke)
+    slow = _universal_schedule("lambda:invoke", {"FunctionName": "slow"})
+    slow["ScheduleExpression"] = "at(1970-01-01T00:00:01)"
+    assert _request("POST", "/schedules/a-slow", slow)[0] == 200
+    assert _request("POST", "/schedules/b-next", _schedule_props("at(1970-01-01T00:00:01)", "next"))[0] == 200
+    try:
+        assert tick(2) == ["next"]
+        assert calls == []
+    finally:
+        release.set()
+    _tick_and_wait()
+    assert calls == ["slow"]
+
+
+def test_scheduler_rate_scheduled_time_is_when_it_was_due(tick):
+    assert tick(50) == []
+    props = {**_schedule_props("rate(1 minute)", "<aws.scheduler.scheduled-time>"), "StartDate": 100}
+    assert _request("POST", "/schedules/rate", props)[0] == 200
+    assert tick(99) == []
+    assert tick(107) == ["1970-01-01T00:01:40Z"]
+    assert tick(159) == []
+    assert tick(163) == ["1970-01-01T00:02:40Z"]
+    # Two runs were missed, and only the latest is made up.
+    assert tick(345) == ["1970-01-01T00:05:40Z"]
+
+
+@pytest.mark.parametrize("bad", ["rate(0 minutes)", f"rate({'9' * 5000} days)"], ids=["zero", "unreadable"])
+def test_scheduler_impossible_rate_does_not_stop_the_other_schedules(tick, bad):
+    assert tick(50) == []
+    for name, expression in (("a-bad", bad), ("b-next", "rate(1 minute)")):
+        _request("POST", f"/schedules/{name}", {**_schedule_props(expression, name), "StartDate": 55})
+    assert tick(60) == ["b-next"]
+    assert tick(120) == ["b-next"]

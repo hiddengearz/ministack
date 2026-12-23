@@ -379,7 +379,8 @@ class _ErrorModule:
 _SNS_NAMED_DENIALS = frozenset(f"sns:{a}" for a in (
     "TagResource", "UntagResource", "ListTagsForResource", "GetSubscriptionAttributes", "SetSubscriptionAttributes",
     "Unsubscribe"))
-_PASSES_ROLE = frozenset({"lambda:CreateFunction", "lambda:UpdateFunctionConfiguration"})
+_PASSES_ROLE = frozenset({"lambda:CreateFunction", "lambda:UpdateFunctionConfiguration",
+                          "scheduler:CreateSchedule", "scheduler:UpdateSchedule"})
 
 
 def _safe_json(body: bytes):
@@ -3561,12 +3562,16 @@ async def _dispatch_service_request(
                             denial_message = identity_denial_message(kms_action, kms_denied.principal_arn, key_arn,
                                                                      kms_denied.decision == "Deny")
                         break
-            if service == "lambda" and not denied and iam_action in _PASSES_ROLE:
+            if not denied and iam_action in _PASSES_ROLE:
                 # Passing an execution role is authorized as iam:PassRole on it (IAM User Guide, PassRole).
-                role_arn = _safe_body_field(body, "Role")
+                if service == "lambda":
+                    role_arn = _safe_body_field(body, "Role")
+                else:
+                    schedule_target = _safe_body_field(body, "Target")
+                    role_arn = schedule_target.get("RoleArn") if isinstance(schedule_target, dict) else None
                 if isinstance(role_arn, str) and role_arn.startswith("arn:"):
                     passed = enforce(access_key, "iam:PassRole", "iam", region, resource_arn=role_arn,
-                                     service_context={"iam:PassedToService": "lambda.amazonaws.com"})
+                                     service_context={"iam:PassedToService": f"{service}.amazonaws.com"})
                     if passed:
                         denied, iam_action, resource_arn = passed, "iam:PassRole", role_arn
                         if not isinstance(passed, AuthError):
