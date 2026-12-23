@@ -2862,14 +2862,17 @@ def _iam_role_update(physical_id, old_props, new_props, stack_name, logical_id=N
     if replaced is not None:
         return replaced
 
-    if new_props.get("PermissionsBoundary") != old_props.get("PermissionsBoundary"):
-        role["PermissionsBoundary"] = _iam_role_boundary(new_props, "update")
+    # Resolve what can fail first, so a refused update leaves the role and its boundary as they were.
+    boundary = _iam_role_boundary(new_props, "update")
+    max_session = int(new_props.get("MaxSessionDuration", 3600))
     assume_doc = new_props.get("AssumeRolePolicyDocument", {})
     if isinstance(assume_doc, dict):
         assume_doc = json.dumps(assume_doc)
+    if boundary != (old_props.get("PermissionsBoundary") or None):
+        role["PermissionsBoundary"] = boundary
     role["AssumeRolePolicyDocument"] = assume_doc
     role["Description"] = new_props.get("Description", "")
-    role["MaxSessionDuration"] = int(new_props.get("MaxSessionDuration", 3600))
+    role["MaxSessionDuration"] = max_session
 
     old_managed = set(old_props.get("ManagedPolicyArns", []))
     new_managed = set(new_props.get("ManagedPolicyArns", []))
