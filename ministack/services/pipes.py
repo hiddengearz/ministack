@@ -10,14 +10,16 @@ SDK surface:
   StartPipe, StopPipe, ListTagsForResource, TagResource, UntagResource
 
 Runtime (background poller + CloudFormation) scope is intentionally limited to:
-- Source: DynamoDB Streams
-- Target: SNS, Step Functions state machine
+- Source: DynamoDB Streams, with FilterCriteria
+- Target: SNS, Step Functions state machine, EventBridge event bus (with InputTemplate)
 """
 
 import copy
+import datetime
 import json
 import logging
 import os
+import re
 import threading
 import time
 from urllib.parse import unquote
@@ -31,11 +33,13 @@ from ministack.core.responses import (
     get_account_id,
     get_region,
 )
+from ministack.services.eventbridge import NO_MATCH, is_json_path, select_json_path
 
 logger = logging.getLogger("pipes")
 
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
 CROSS_REGION_PIPE_ERROR = "Creating cross-region pipe is not permitted."
+CROSS_ACCOUNT_PIPE_ERROR = "Creating cross-account pipe is not permitted."
 
 _pipes = AccountRegionScopedDict()       # pipe_name -> pipe record
 _positions = AccountRegionScopedDict()   # pipe_arn -> next stream record index
@@ -146,10 +150,118 @@ def check_same_region(*arns):
             raise ValueError(CROSS_REGION_PIPE_ERROR)
 
 
+def _field_error(name: str, message: str) -> str:
+    return json.dumps({"ValidationErrorFields": [{"Name": name, "Message": message}]}, separators=(",", ":"))
+
+
 def check_target_supported(target: str) -> None:
-    """Pipes does not take an SNS FIFO topic as a target (measured on AWS)."""
+    """Pipes does not take an SNS FIFO topic, a Custom Event Bus (``event-busv2``) or
+    another account's event bus as a target (all measured on AWS)."""
     if target.startswith("arn:") and target.split(":")[2:3] == ["sns"] and target.endswith(".fifo"):
         raise ValueError("SNS FIFO topics are not supported as a pipe target.")
+    if _arn_service(target) != "events":
+        return
+    spec = parse_arn(target)
+    if spec.resource.startswith("event-busv2/"):
+        raise ValueError(_field_error("Target", "Invalid pipe target ARN"))
+    if spec.account_id != get_account_id():
+        raise ValueError(_field_error("Target", CROSS_ACCOUNT_PIPE_ERROR))
+
+
+_EVENT_BUS_MAX_BATCH_SIZE = 10
+
+
+def check_batch_size(target: str, source_params: dict) -> None:
+    """Pipes takes at most ten records per batch for an event bus target (measured on AWS)."""
+    batch_size = ((source_params or {}).get("DynamoDBStreamParameters") or {}).get("BatchSize")
+    if _arn_service(target) == "events" and batch_size is not None and batch_size > _EVENT_BUS_MAX_BATCH_SIZE:
+        raise ValueError(_field_error("BatchSize", (
+            f"The configured batch size {batch_size} is greater than the max supported batch size "
+            f"{_EVENT_BUS_MAX_BATCH_SIZE} for target events.")))
+
+
+# The patterns AWS names in its messages, verbatim; AWS searches with them, so Source is unanchored.
+_JSON_PATH_PATTERN = r"^\$(\.[\w/_-]+(\[(\d+|\*)\])*)*$"
+_EVENT_SOURCE_PATTERN = r"(?=[/\.\-_A-Za-z0-9]+)((?!aws\.).*)|(\$(\.[\w/_-]+(\[(\d+|\*)\])*)*)"
+_ARN_OR_JSON_PATH_PATTERN = (
+    r"^arn:(aws[a-zA-Z0-9-]*):([a-zA-Z0-9\-]+):([a-z]{2,4}((-gov)|(-de)|(-iso([a-z]?)))?-[a-z]+(-\d{1})?)?"
+    r":(\d{12})?:(.+)|(\$(\.[\w/_-]+(\[(\d+|\*)\])*)*)$"
+)
+_EVENT_BUS_MAX_RESOURCES = 10
+_ENDPOINT_ID_PATTERN = r"^[A-Za-z0-9\-]+[\.][A-Za-z0-9\-]+$"
+
+
+def _too_long(value: str, maximum: int) -> list:
+    if len(value) > maximum:
+        return [f'string "{value}" is too long (length: {len(value)}, maximum allowed: {maximum})']
+    return []
+
+
+def _string_errors(value: str, maximum: int, pattern: str | None = None) -> list:
+    errors = []
+    if not value:
+        errors.append(f'string "{value}" is too short (length: {len(value)}, required minimum: 1)')
+    errors += _too_long(value, maximum)
+    if pattern and not re.search(pattern, value):
+        errors.append(f'ECMA 262 regex "{pattern}" does not match input string "{value}"')
+    return errors
+
+
+_MAX_FILTERS = 5
+_MAX_FILTER_PATTERN_LENGTH = 4096
+_MAX_INPUT_TEMPLATE_LENGTH = 8192
+
+
+def _filter_criteria_errors(source_params: dict) -> list:
+    filters = ((source_params or {}).get("FilterCriteria") or {}).get("Filters") or []
+    errors = []
+    if len(filters) > _MAX_FILTERS:
+        errors.append(f"array is too long: must have at most {_MAX_FILTERS} elements "
+                      f"but instance has {len(filters)} elements")
+    for item in filters:
+        errors += _too_long(item.get("Pattern", ""), _MAX_FILTER_PATTERN_LENGTH)
+    return errors
+
+
+def check_parameter_schema(source_params: dict, target_params: dict) -> None:
+    """CreatePipe and UpdatePipe check FilterCriteria, InputTemplate and EventBridgeEventBusParameters
+    against their schema and list every violation in one message (measured on AWS)."""
+    target_params = target_params or {}
+    errors = _filter_criteria_errors(source_params)
+    errors += _too_long(target_params.get("InputTemplate") or "", _MAX_INPUT_TEMPLATE_LENGTH)
+    errors += _event_bus_parameter_errors(target_params.get("EventBridgeEventBusParameters") or {})
+    if errors:
+        raise ValueError("[" + ", ".join(errors) + "]")
+
+
+def check_filter_patterns(source_params: dict) -> None:
+    """Each filter must be an event pattern EventBridge accepts (measured on AWS)."""
+    from ministack.services import eventbridge as _eb
+
+    for item in ((source_params or {}).get("FilterCriteria") or {}).get("Filters") or []:
+        pattern = item.get("Pattern", "")
+        reason = _eb._event_pattern_error(pattern) if pattern else ""
+        if reason is not None:
+            raise ValueError(_field_error("Pattern", f"Invalid Event Pattern. Reason: {reason}."))
+
+
+def _event_bus_parameter_errors(params: dict) -> list:
+    errors = []
+    if "EndpointId" in params:
+        errors += _string_errors(params["EndpointId"], 50, _ENDPOINT_ID_PATTERN)
+    if "DetailType" in params:
+        errors += _string_errors(params["DetailType"], 128)
+    if "Source" in params:
+        errors += _string_errors(params["Source"], 256, _EVENT_SOURCE_PATTERN)
+    resources = params.get("Resources") or []
+    if len(resources) > _EVENT_BUS_MAX_RESOURCES:
+        errors.append(f"array is too long: must have at most {_EVENT_BUS_MAX_RESOURCES} elements "
+                      f"but instance has {len(resources)} elements")
+    for resource in resources:
+        errors += _string_errors(resource, 1600, _ARN_OR_JSON_PATH_PATTERN)
+    if "Time" in params:
+        errors += _string_errors(params["Time"], 256, _JSON_PATH_PATTERN)
+    return errors
 
 
 def register_pipe(
@@ -258,27 +370,249 @@ def _poll_pipe(_ddb, pipe: dict, pipe_account_id: str) -> None:
     if pos >= end:
         return
 
-    batch = _ddb.stream_records_since(table_name, pos, end - pos, **scope)
-    if _deliver_batch(pipe, batch):
-        _positions[pipe["Arn"]] = pos + len(batch)
+    limit = None
+    if _arn_service(pipe.get("Target", "")) == "events":
+        limit = _stream_batch_size(pipe) or _EVENT_BUS_MAX_BATCH_SIZE
+    filters = _filter_patterns(pipe)
+    # Filtered-out records don't count toward the batch, so with filters every record is read.
+    count = end - pos if filters or limit is None else min(end - pos, limit)
+    records = _ddb.stream_records_since(table_name, pos, count, **scope)
+    offsets = [i for i, rec in enumerate(records) if _passes_filters(filters, rec)]
+    if limit is not None and len(offsets) > limit:
+        offsets = offsets[:limit]
+        consumed = offsets[-1] + 1
+    else:
+        consumed = len(records)
+    delivered = _deliver_batch(pipe, [records[i] for i in offsets]) if offsets else 0
+    # Records a filter drops are done with; a failed record is retried from its own position.
+    advance = consumed if delivered == len(offsets) else offsets[delivered]
+    if advance:
+        _positions[pipe["Arn"]] = pos + advance
 
 
-def _deliver_batch(pipe: dict, batch: list) -> bool:
-    """True once every record in the batch has reached the target. A batch that
-    did not is left on the stream: the position stays on it and the next poll
-    retries it, until the records age out of the retention window."""
+def _stream_batch_size(pipe: dict):
+    return ((pipe.get("SourceParameters") or {}).get("DynamoDBStreamParameters") or {}).get("BatchSize")
+
+
+def _filter_patterns(pipe: dict) -> list:
+    filters = ((pipe.get("SourceParameters") or {}).get("FilterCriteria") or {}).get("Filters") or []
+    return [item.get("Pattern", "") for item in filters]
+
+
+def _passes_filters(patterns: list, record: dict) -> bool:
+    """A record goes on when it matches any filter; one no filter matches is dropped (measured on AWS)."""
+    from ministack.services import eventbridge as _eb
+
+    return not patterns or any(_eb.matches_document(pattern, record) for pattern in patterns)
+
+
+def _deliver_batch(pipe: dict, batch: list) -> int:
+    """How many records, from the front of the batch, reached the target. The
+    rest are left on the stream: the position stops at the first of them and the
+    next poll retries from there, until the records age out of the retention window."""
     target_arn = pipe.get("Target", "")
     target_service = _arn_service(target_arn)
     if target_service == "states":
-        return _start_state_machine_from_records(target_arn, pipe, batch)
+        return len(batch) if _start_state_machine_from_records(target_arn, pipe, batch) else 0
     if target_service == "sns":
         for rec in batch:
             _publish_record_to_sns(target_arn, pipe, rec)
-        return True
+        return len(batch)
+    if target_service == "events":
+        return _put_records_to_event_bus(target_arn, pipe, batch)
     logger.warning(
-        "Pipes %s: holding %d record(s); MiniStack delivers to sns and states, "
+        "Pipes %s: holding %d record(s); MiniStack delivers to sns, states and events, "
         "not to %s", pipe.get("Name"), len(batch), target_service or target_arn)
-    return False
+    return 0
+
+
+def _from_record(value, record):
+    """A parameter that is a JSON path takes what the path selects in the record."""
+    return select_json_path(value, record) if is_json_path(value) else value
+
+
+def _as_string(resolved) -> str:
+    """A path that matches nothing gives an empty string; anything but a string is sent as JSON."""
+    if resolved is NO_MATCH:
+        return ""
+    return resolved if isinstance(resolved, str) else json.dumps(resolved, separators=(",", ":"))
+
+
+def _event_bus_value(value, record):
+    return _as_string(_from_record(value, record))
+
+
+def _event_bus_resources(values, record):
+    resources = []
+    for value in values or []:
+        resolved = _from_record(value, record)
+        resources.extend(map(_as_string, resolved) if isinstance(resolved, list) else [_as_string(resolved)])
+    return resources
+
+
+_TIMESTAMP = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})")
+
+
+def _event_bus_time(value, record) -> float:
+    """Pipes takes a date, ``T``, a time and a zone, and sends PutEvents the epoch seconds."""
+    resolved = _from_record(value, record)
+    match = _TIMESTAMP.fullmatch(resolved) if isinstance(resolved, str) else None
+    if match:
+        seconds, fraction, zone = match.groups()
+        try:
+            moment = datetime.datetime.fromisoformat(seconds + ("+00:00" if zone == "Z" else zone))
+            return moment.timestamp() + float(fraction or 0)
+        except ValueError:
+            pass
+    raise ValueError(f"The Time parameter must be a valid timestamp. Received {_as_string(resolved)}.")
+
+
+_RESERVED_VARIABLES = (
+    "aws.pipes.pipe-name", "aws.pipes.pipe-arn", "aws.pipes.source-arn", "aws.pipes.target-arn",
+    "aws.pipes.event.ingestion-time", "aws.pipes.event.json", "aws.pipes.event",
+)
+# A path needs at least one step: Pipes leaves `<$>` in the output as written (measured on AWS).
+_PLACEHOLDER = re.compile(
+    r"<(\$(?:\.[A-Za-z0-9_/*-]+|\[(?:[0-9]+|\*)\])+|" + "|".join(map(re.escape, _RESERVED_VARIABLES)) + r")>")
+
+
+def _reserved_variable(name: str, pipe: dict, record: dict):
+    if name in ("aws.pipes.event", "aws.pipes.event.json"):
+        return record
+    if name == "aws.pipes.event.ingestion-time":
+        now = datetime.datetime.now(datetime.timezone.utc)
+        return now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
+    return pipe.get({"aws.pipes.pipe-name": "Name", "aws.pipes.pipe-arn": "Arn",
+                     "aws.pipes.source-arn": "Source", "aws.pipes.target-arn": "Target"}[name], "")
+
+
+def _inside_json_strings(template: str, placeholders: list) -> list:
+    """For each placeholder, whether it sits between the quotes of a JSON string."""
+    states, in_string, escaped, i = [], False, False, 0
+    starts = {m.start(): m.end() for m in placeholders}
+    while i < len(template):
+        if i in starts:
+            states.append(in_string)
+            i = starts[i]
+            continue
+        char = template[i]
+        if escaped:
+            escaped = False
+        elif char == "\\" and in_string:
+            escaped = True
+        elif char == '"':
+            in_string = not in_string
+        i += 1
+    return states
+
+
+def _template_value(value, in_string: bool, json_template: bool) -> str:
+    """In a JSON template an unquoted string is quoted and a path that matches nothing gives `""`;
+    between quotes the raw string goes in, escaped; other values go in as JSON (measured on AWS)."""
+    if value is NO_MATCH:
+        return '""' if json_template and not in_string else ""
+    text = value if isinstance(value, str) else json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    if in_string:
+        return json.dumps(text, ensure_ascii=False)[1:-1]
+    if json_template and isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    return text
+
+
+def render_input_template(template: str, pipe: dict, record: dict) -> str:
+    """The record as an InputTemplate turns it into: `<$.path>` and Pipes' reserved variables replaced.
+    A template that isn't JSON once its placeholders are filled takes every value as plain text."""
+    placeholders = list(_PLACEHOLDER.finditer(template))
+    in_strings = _inside_json_strings(template, placeholders)
+    pieces, last = [], 0
+    for m, in_string in zip(placeholders, in_strings):
+        pieces.append(template[last:m.start()])
+        pieces.append("" if in_string else "null")
+        last = m.end()
+    pieces.append(template[last:])
+    try:
+        json.loads("".join(pieces))
+        json_template = True
+    except ValueError:
+        json_template = False
+
+    out, last = [], 0
+    for m, in_string in zip(placeholders, in_strings):
+        token = m.group(1)
+        value = (_reserved_variable(token, pipe, record) if token.startswith("aws.pipes.")
+                 else select_json_path(token, record))
+        out.append(template[last:m.start()])
+        out.append(_template_value(value, in_string, json_template))
+        last = m.end()
+    out.append(template[last:])
+    return "".join(out)
+
+
+def _event_bus_entry(bus_arn: str, pipe: dict, params: dict, record: dict) -> dict:
+    """Without parameters, Source and DetailType are ``Pipe <name>`` and ``Event from <eventSource>``.
+    Source, DetailType, Resources and Time read the record, not what the InputTemplate makes of it.
+    Raises ValueError, as Pipes fails the batch before PutEvents, for a Time that is not a timestamp."""
+    template = (pipe.get("TargetParameters") or {}).get("InputTemplate")
+    entry = {
+        "EventBusName": bus_arn,
+        "Source": _event_bus_value(params["Source"], record) if params.get("Source")
+        else f"Pipe {pipe.get('Name', '')}",
+        "DetailType": _event_bus_value(params["DetailType"], record) if params.get("DetailType")
+        else f"Event from {record.get('eventSource', '')}",
+        "Detail": render_input_template(template, pipe, record) if template else json.dumps(record),
+        "Resources": _event_bus_resources(params.get("Resources"), record),
+    }
+    if params.get("Time"):
+        entry["Time"] = _event_bus_time(params["Time"], record)
+    return entry
+
+
+def _event_bus_entry_error(entry: dict) -> str | None:
+    """PutEvents refuses an entry whose Source or DetailType is empty, or whose Detail is not a JSON object."""
+    for field in ("Source", "DetailType"):
+        if not entry[field]:
+            return f"Parameter {field} is not valid. Reason: {field} is a required argument."
+    try:
+        detail = json.loads(entry["Detail"])
+    except ValueError:
+        detail = None
+    if not isinstance(detail, dict):
+        return "Detail is malformed."
+    return None
+
+
+def _put_records_to_event_bus(bus_arn: str, pipe: dict, records: list) -> int:
+    """One PutEvents for the batch, one event per record with the record as the event detail.
+
+    A Time that isn't a timestamp fails the whole batch before PutEvents. Otherwise every event is
+    sent, and the records before the first failed event count as delivered; the retry starts at that
+    record and sends the events after it again (measured on AWS)."""
+    from ministack.services import eventbridge as _eb
+
+    params = (pipe.get("TargetParameters") or {}).get("EventBridgeEventBusParameters") or {}
+    try:
+        entries = [_event_bus_entry(bus_arn, pipe, params, rec) for rec in records]
+    except ValueError as e:
+        logger.warning("Pipes %s: target invocation on %s failed: %s", pipe.get("Name"), bus_arn, e)
+        return 0
+    errors = {i: error for i, error in enumerate(map(_event_bus_entry_error, entries)) if error}
+    sent = [i for i in range(len(entries)) if i not in errors]
+    if sent:
+        request = {"Entries": [entries[i] for i in sent]}
+        if params.get("EndpointId"):
+            request["EndpointId"] = params["EndpointId"]
+        status, _headers, body = _eb._put_events(request)
+        if status >= 400:
+            errors.update((i, f"{status}: {body}") for i in sent)
+        else:
+            results = json.loads(body).get("Entries", [])
+            errors.update((i, result["ErrorMessage"]) for i, result in zip(sent, results) if result.get("ErrorCode"))
+    if not errors:
+        return len(records)
+    first = min(errors)
+    logger.warning("Pipes %s: PutEvents on %s failed for %d of %d event(s): %s",
+                   pipe.get("Name"), bus_arn, len(errors), len(entries), errors[first])
+    return first
 
 
 def _start_state_machine_from_records(sm_arn: str, pipe: dict, records: list) -> bool:
@@ -473,6 +807,8 @@ def _describe_response(pipe):
     for key in _OPTIONAL_PIPE_FIELDS:
         if pipe.get(key):
             out[key] = pipe[key]
+    # A pipe with no target parameters describes them as {} (measured on AWS).
+    out.setdefault("TargetParameters", {})
     return out
 
 
@@ -513,6 +849,11 @@ def _apply_optional_fields(pipe, body):
             merged[sub] = copy.deepcopy(value)
             if kept and isinstance(merged[sub], dict):
                 merged[sub].update(kept)
+        # An empty Filters list removes the filter, and an empty template is not kept (measured on AWS).
+        if not (merged.get("FilterCriteria") or {}).get("Filters"):
+            merged.pop("FilterCriteria", None)
+        if not merged.get("InputTemplate"):
+            merged.pop("InputTemplate", None)
         pipe[key] = merged
 
 
@@ -543,6 +884,9 @@ def _create_pipe(name, body):
         or {}
     ) if isinstance(source_params, dict) else {}
     try:
+        check_parameter_schema(source_params, body.get("TargetParameters"))
+        check_filter_patterns(source_params)
+        check_batch_size(target, source_params)
         pipe = register_pipe(
             name=name,
             source=source,
@@ -556,6 +900,9 @@ def _create_pipe(name, body):
     except ValueError as e:
         return _error(400, "ValidationException", str(e))
     _apply_optional_fields(pipe, body)
+    if _arn_service(source) == "dynamodb" and _arn_service(target) == "events":
+        stream = pipe.setdefault("SourceParameters", {}).setdefault("DynamoDBStreamParameters", {})
+        stream.setdefault("BatchSize", _EVENT_BUS_MAX_BATCH_SIZE)
     _pipes[name] = pipe
     return _json_resp(200, _lifecycle_response(pipe))
 
@@ -571,8 +918,16 @@ def _update_pipe(name, body):
     pipe = _pipes.get(name)
     if pipe is None:
         return _not_found(name)
+    sent_source_params = body.get("SourceParameters") or {}
+    batch_size = (sent_source_params.get("DynamoDBStreamParameters") or {}).get("BatchSize")
+    if batch_size is None:
+        batch_size = ((pipe.get("SourceParameters") or {}).get("DynamoDBStreamParameters") or {}).get("BatchSize")
     try:
         check_target_supported(body.get("Target") or "")
+        check_parameter_schema(sent_source_params, body.get("TargetParameters"))
+        check_filter_patterns(sent_source_params)
+        check_batch_size(body.get("Target") or pipe.get("Target", ""),
+                         {"DynamoDBStreamParameters": {"BatchSize": batch_size}})
     except ValueError as e:
         return _error(400, "ValidationException", str(e))
     if "Description" in body:
