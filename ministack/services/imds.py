@@ -96,6 +96,12 @@ _plain_server = None
 _plain_lock = threading.Lock()
 
 
+def plain_credentials_response(path):
+    """The credentials-only listener and the isolated relay share this exact lookup."""
+    record = _task_credentials.get(path[len("/v2/credentials/"):]) if path.startswith("/v2/credentials/") else None
+    return _json_resp(_ecs_task_credentials_doc(record)) if record else _not_found()
+
+
 def plain_credentials_port(bind_host: str) -> int:
     """A plain-HTTP listener serving only /v2/credentials/<id>, which SDKs fetch over http while a USE_SSL
     gateway speaks only https; started once, returns its port."""
@@ -107,9 +113,7 @@ def plain_credentials_port(bind_host: str) -> int:
             class _Handler(BaseHTTPRequestHandler):
                 def do_GET(self):
                     path = self.path.split("?", 1)[0].rstrip("/")
-                    record = _task_credentials.get(path[len("/v2/credentials/"):]) \
-                        if path.startswith("/v2/credentials/") else None
-                    status, headers, body = _json_resp(_ecs_task_credentials_doc(record)) if record else _not_found()
+                    status, headers, body = plain_credentials_response(path)
                     self.send_response(status)
                     for name, value in headers.items():
                         self.send_header(name, value)

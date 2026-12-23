@@ -2240,7 +2240,7 @@ def _invoke_as_api_owner(api_id: str) -> str | None:
 
 async def _handle_execute_api_request(
     host: str, path: str, method: str, headers: dict, body: bytes, query_params: dict,
-    raw_path: str | None = None, raw_query_string: str | None = None,
+    raw_path: str | None = None, raw_query_string: str | None = None, *, local_only=False,
 ):
     """Handle API Gateway execute-api data plane requests (Host-based,
     path-based, and registered custom domains)."""
@@ -2262,7 +2262,12 @@ async def _handle_execute_api_request(
     if parsed is None:
         return None
     api_id, tentative_stage, execute_path = parsed
-    caller_account = _invoke_as_api_owner(api_id)
+    if local_only:
+        from ministack.core.responses import get_account_id, get_region
+        if not any(_get_module(mod).find_api_scope(api_id) == (get_account_id(), get_region())
+                   for mod in ("apigateway_v1", "apigateway")):
+            return 403, {}, b"Forbidden"
+    caller_account = None if local_only else _invoke_as_api_owner(api_id)
 
     # WebSocket @connections management API — /{stage}/@connections/{id}.
     # The @connections prefix is authoritative; skip $default resolution.
@@ -3328,10 +3333,11 @@ def _unknown_query_error(body: bytes, request_id: str):
 
 
 async def _dispatch_service_request(
-    method: str, path: str, headers: dict, body: bytes, query_params: dict, request_id: str
+    method: str, path: str, headers: dict, body: bytes, query_params: dict, request_id: str,
+    *, endpoint_service=None,
 ):
     """Dispatch AWS service requests and Kubernetes TokenReviews."""
-    if method == "POST" and path.startswith("/_ministack/eks-auth/"):
+    if endpoint_service is None and method == "POST" and path.startswith("/_ministack/eks-auth/"):
         # TokenReview carries its own credentials; EKS authenticates the token.
         return await _get_module("eks").handle_request(
             method, path, headers, body, query_params
@@ -3341,6 +3347,11 @@ async def _dispatch_service_request(
     routing_params = _routing_params(method, path, headers, body, query_params)
     service = detect_service(method, path, headers, routing_params)
 
+    if endpoint_service is not None:
+        from ministack.core.vpc_endpoints import permits
+        if not permits(endpoint_service, service):
+            return 403, {}, b"Forbidden"
+
     # S3 is the exception: there Content-Encoding is object metadata, and the
     # body must reach the handler exactly as sent. Everywhere else the header
     # means the request body itself is compressed.
@@ -3349,6 +3360,12 @@ async def _dispatch_service_request(
         if inflated is not body:
             body = inflated
             routing_params = _routing_params(method, path, headers, body, query_params)
+
+    if endpoint_service:
+        from ministack.core.vpc_gateway import service_allowed
+        policy_params = query_params if service in ("s3", "codeartifact") else routing_params
+        if not service_allowed(service, method, path, headers, body, policy_params):
+            return 403, {}, b"Forbidden"
 
     athena_rest = False
     if service == "athena" and not headers.get("x-amz-target"):
@@ -3408,6 +3425,8 @@ async def _dispatch_service_request(
 
         pin_request_caller(headers, query_params)
         iam_action = extract_iam_action(service, method, path, headers, body, routing_params)
+        if endpoint_service and not iam_action:
+            return 403, {}, b"Forbidden"
         denial_message = ""
         if service == "ses" and (path.startswith("/v2/") or "sesv2" in headers.get("x-amz-target", "").lower()):
             # SES v2 also answers on paths without /v2/email when the target header names it: authorize the call

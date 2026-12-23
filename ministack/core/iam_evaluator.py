@@ -27,6 +27,7 @@ from typing import Any
 
 logger = logging.getLogger("ministack")
 
+request_endpoint = contextvars.ContextVar("request_endpoint", default=None)
 _request_origin: contextvars.ContextVar[tuple[str, bool]] = contextvars.ContextVar(
     "ministack_request_origin", default=("127.0.0.1", False))
 
@@ -202,6 +203,8 @@ def _resolve_condition_key(key: str, ctx: EvalContext) -> Any:
     k = key.lower()
     if k == "aws:principalarn":
         return ctx.principal_keys.get(k, ctx.principal_arn)
+    if k == "aws:principalservicename":
+        return ctx.principal_keys.get(k) if ctx.principal_type == "Service" else None
     if k == "aws:principalaccount":
         return ctx.principal_account
     if k == "aws:principaltype":
@@ -214,6 +217,8 @@ def _resolve_condition_key(key: str, ctx: EvalContext) -> Any:
         return ctx.region
     if k == "aws:securetransport":
         return str(ctx.secure_transport).lower()
+    if k in ("aws:sourcevpce", "aws:sourcevpc") and (endpoint := request_endpoint.get()):
+        return endpoint.get("VpcEndpointId" if k == "aws:sourcevpce" else "VpcId")
     if k == "aws:sourceip":
         return ctx.source_ip
     if k == "aws:tagkeys":
@@ -233,7 +238,7 @@ def _resolve_condition_key(key: str, ctx: EvalContext) -> Any:
         # account field, which then wins. CDK's bootstrap file-publishing
         # role conditions its S3 grant on this key, so leaving it unresolved
         # denied every `cdk deploy` under AUTH=true.
-        return _account_from_arn(ctx.resource_arn) or ctx.principal_account
+        return _account_from_arn(ctx.resource_arn) or ctx.service_context.get("aws:resourceaccount", ctx.principal_account)
     if k == "aws:principalisawsservice" and ctx.principal_type == "Service":
         return "true"
     if k in ctx.principal_keys:
@@ -749,6 +754,8 @@ def evaluate_resource_policy(doc: str | dict | None, ctx: EvalContext,
             doc = json.loads(doc)
         except (json.JSONDecodeError, TypeError):
             doc = None
+    if service and ctx.principal_type == "Service":
+        ctx = replace(ctx, principal_keys={**ctx.principal_keys, "aws:principalservicename": service})
     statements = doc.get("Statement", []) if isinstance(doc, dict) else []
     if isinstance(statements, dict):
         statements = [statements]

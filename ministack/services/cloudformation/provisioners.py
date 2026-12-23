@@ -73,7 +73,7 @@ import ministack.services.sqs as _sqs
 import ministack.services.ssm as _ssm
 import ministack.services.stepfunctions as _sfn
 import ministack.services.waf as _waf
-from ministack.core import emulated_hosts, vpc_network
+from ministack.core import emulated_hosts, vpc_endpoints, vpc_network
 from ministack.core.responses import get_account_id, get_region, new_uuid, now_iso
 
 from .helpers import _sdk_error
@@ -8923,12 +8923,14 @@ def _ec2_vpc_delete(physical_id, props):
 def _ec2_vpc_endpoint_attributes(endpoint):
     return {
         "CreationTimestamp": endpoint["CreationTimestamp"],
-        "DnsEntries": endpoint.get("DnsEntries", []),
+        "DnsEntries": [f"{d['HostedZoneId']}:{d['DnsName']}" for d in endpoint.get("DnsEntries", [])]
+        if vpc_network.enabled() else endpoint.get("DnsEntries", []),
         "Id": endpoint["VpcEndpointId"],
         "NetworkInterfaceIds": endpoint.get("NetworkInterfaceIds", []),
     }
 
 
+@vpc_network.changes_rules
 def _ec2_vpc_endpoint_create(logical_id, props, stack_name):
     _ec2._ensure_defaults_initialized()
     endpoint_id = "vpce-" + "".join(random.choices(string.hexdigits[:16], k=17))
@@ -8948,7 +8950,11 @@ def _ec2_vpc_endpoint_create(logical_id, props, stack_name):
         "OwnerId": get_account_id(),
         "CreationTimestamp": now_iso(),
     }
-    _ec2._vpc_endpoints[endpoint_id] = endpoint
+    if vpc_network.enabled():
+        endpoint["GroupIds"] = endpoint["SecurityGroupIds"]
+        vpc_endpoints.install(endpoint)
+    else:
+        _ec2._vpc_endpoints[endpoint_id] = endpoint
     tags = [
         {"Key": tag.get("Key", ""), "Value": tag.get("Value", "")}
         for tag in props.get("Tags", [])
@@ -8958,11 +8964,14 @@ def _ec2_vpc_endpoint_create(logical_id, props, stack_name):
     return endpoint_id, _ec2_vpc_endpoint_attributes(endpoint)
 
 
+@vpc_network.changes_rules
 def _ec2_vpc_endpoint_update(physical_id, old_props, new_props, stack_name):
     _ec2._ensure_defaults_initialized()
     endpoint = _ec2._vpc_endpoints.get(physical_id)
     if not endpoint:
         return _ec2_vpc_endpoint_create(physical_id, new_props, stack_name)
+    if vpc_network.enabled():
+        endpoint = dict(endpoint)
     endpoint.update({
         "VpcEndpointType": new_props.get("VpcEndpointType", "Gateway"),
         "VpcId": new_props.get("VpcId", _ec2._DEFAULT_VPC_ID),
@@ -8973,6 +8982,9 @@ def _ec2_vpc_endpoint_update(physical_id, old_props, new_props, stack_name):
         "PrivateDnsEnabled": new_props.get("PrivateDnsEnabled", False),
         "PolicyDocument": new_props.get("PolicyDocument"),
     })
+    if vpc_network.enabled():
+        endpoint["GroupIds"] = endpoint["SecurityGroupIds"]
+        vpc_endpoints.install(endpoint)
     tags = [
         {"Key": tag.get("Key", ""), "Value": tag.get("Value", "")}
         for tag in new_props.get("Tags", [])
@@ -8984,8 +8996,12 @@ def _ec2_vpc_endpoint_update(physical_id, old_props, new_props, stack_name):
     return physical_id, _ec2_vpc_endpoint_attributes(endpoint)
 
 
+@vpc_network.changes_rules
 def _ec2_vpc_endpoint_delete(physical_id, props):
-    _ec2._vpc_endpoints.pop(physical_id, None)
+    if vpc_network.enabled():
+        vpc_endpoints.remove(physical_id)
+    else:
+        _ec2._vpc_endpoints.pop(physical_id, None)
     _ec2._tags.pop(physical_id, None)
 
 
@@ -9418,6 +9434,7 @@ def _ec2_rtb_update(physical_id, old_props, new_props, stack_name, logical_id=No
     return physical_id, {"RouteTableId": physical_id}
 
 
+@vpc_network.changes_rules
 def _ec2_rtb_delete(physical_id, props):
     _ec2._route_tables.pop(physical_id, None)
     _ec2._tags.pop(physical_id, None)
@@ -9497,6 +9514,7 @@ def _ec2_route_delete(physical_id, props):
                              if all(r.get(p) != parts[1] for p in _EC2_ROUTE_DESTINATIONS)]
 
 
+@vpc_network.changes_rules
 def _ec2_subnet_rtb_assoc_create(logical_id, props, stack_name):
     import random
     import string
@@ -9515,6 +9533,7 @@ def _ec2_subnet_rtb_assoc_create(logical_id, props, stack_name):
     return assoc_id, {}
 
 
+@vpc_network.changes_rules
 def _ec2_subnet_rtb_assoc_delete(physical_id, props):
     for rtb in _ec2._route_tables.values():
         rtb["Associations"] = [a for a in rtb["Associations"] if a["RouteTableAssociationId"] != physical_id]

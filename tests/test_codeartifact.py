@@ -375,6 +375,25 @@ def test_state_of_every_tenant_survives_a_persistence_round_trip():
 
 
 @pytest.mark.auth_contract
+def test_repository_endpoint_permission(iam_user, auth_enabled, codeartifact, domain):
+    repo = codeartifact.create_repository(domain=domain, repository="allowed")["repository"]
+    codeartifact.create_repository(domain=domain, repository="other")
+    client = iam_user(policy={"Statement": [{"Effect": "Allow", "Action": "codeartifact:GetRepositoryEndpoint",
+                                             "Resource": repo["arn"]}]}).client("codeartifact")
+
+    def endpoint(name):
+        return client.get_repository_endpoint(domain=domain, repository=name, format="npm")["repositoryEndpoint"]
+
+    assert endpoint("allowed") == f"https://{domain}-{ACCOUNT}.d.codeartifact.us-east-1.amazonaws.com/npm/allowed/"
+    if auth_enabled:
+        with pytest.raises(ClientError) as exc:
+            endpoint("other")
+        assert _code(exc) in ("AccessDeniedException", "AccessDenied")
+    else:
+        assert endpoint("other").endswith("/npm/other/")
+
+
+@pytest.mark.auth_contract
 def test_tag_resource_is_scoped_to_the_repository_arn(iam_user, auth_enabled, codeartifact, domain):
     for name in ("repo-a", "repo-b"):
         codeartifact.create_repository(domain=domain, repository=name)

@@ -79,7 +79,7 @@ import time
 from urllib.parse import parse_qs
 from xml.sax.saxutils import escape as _esc
 
-from ministack.core import container_reaper, vpc_network
+from ministack.core import container_reaper, vpc_endpoints, vpc_network
 from ministack.core.concurrency import resource_lock, run_offloop
 from ministack.core.responses import (
     AccountRegionScopedDict,
@@ -597,6 +597,8 @@ async def handle_request(method, path, headers, body, query_params):
             "ModifySecurityGroupRules", "DeleteSecurityGroup",
             "CreateManagedPrefixList", "ModifyManagedPrefixList", "DeleteManagedPrefixList",
             "AttachNetworkInterface", "DetachNetworkInterface",
+            "CreateVpcEndpoint", "ModifyVpcEndpoint", "DeleteVpcEndpoints",
+            "AssociateRouteTable", "DisassociateRouteTable", "ReplaceRouteTableAssociation", "DeleteRouteTable",
         }:
             return await run_offloop(vpc_network.changes_rules(_ACTION_MAP[action]), params)
     handler = _ACTION_MAP.get(action)
@@ -3461,12 +3463,17 @@ def _modify_vpc_attribute(p):
     vpc_id = _p(p, "VpcId")
     if vpc_id not in _vpcs:
         return _error("InvalidVpcID.NotFound", f"The vpc ID '{vpc_id}' does not exist", 400)
-    # EnableDnsSupport / EnableDnsHostnames — store but don't enforce
+    # The isolated resolver checks EnableDnsSupport on each query.
     for attr in ("EnableDnsSupport.Value", "EnableDnsHostnames.Value", "EnableNetworkAddressUsageMetrics.Value"):
         val = _p(p, attr)
         if val:
             _vpcs[vpc_id][attr.split(".")[0]] = val.lower() == "true"
     return _xml(200, "ModifyVpcAttributeResponse", "<return>true</return>")
+
+
+def _dns_hostnames(vpc):
+    """A VPC's enableDnsHostnames: on for the default VPC until changed, off for one created with CreateVpc."""
+    return vpc.get("EnableDnsHostnames", bool(vpc.get("IsDefault")))
 
 
 def _describe_vpc_attribute(p):
@@ -3480,7 +3487,7 @@ def _describe_vpc_attribute(p):
         return _xml(200, "DescribeVpcAttributeResponse",
                     f"<vpcId>{_esc(str(vpc_id))}</vpcId><enableDnsSupport><value>{'true' if val else 'false'}</value></enableDnsSupport>")
     elif attribute == "enableDnsHostnames":
-        val = vpc.get("EnableDnsHostnames", False)
+        val = _dns_hostnames(vpc)
         return _xml(200, "DescribeVpcAttributeResponse",
                     f"<vpcId>{_esc(str(vpc_id))}</vpcId><enableDnsHostnames><value>{'true' if val else 'false'}</value></enableDnsHostnames>")
     elif attribute == "enableNetworkAddressUsageMetrics":
@@ -3736,13 +3743,12 @@ def allocate_task_interface(subnet_id, group_ids, task_arn):
     else:
         raise ValueError(f"No free addresses in {subnet_id}")
     eni_id = "eni-" + new_uuid().replace("-", "")[:17]
-    domain = "ec2.internal" if get_region() == "us-east-1" else f"{get_region()}.compute.internal"
     eni = {
         "NetworkInterfaceId": eni_id, "SubnetId": subnet_id, "VpcId": vpc_id,
         "AvailabilityZone": subnet["AvailabilityZone"], "OwnerId": get_account_id(),
         "Description": f"ECS task {task_arn}", "Status": "in-use", "Groups": groups,
         "MacAddress": "02:00:" + ":".join(f"{b:02x}" for b in block[offset].packed),
-        "PrivateIpAddress": ip, "PrivateDnsName": f"ip-{ip.replace('.', '-')}.{domain}",
+        "PrivateIpAddress": ip, "PrivateDnsName": _private_dns_name(ip),
         "RequesterManaged": True, "_ecs_task": task_arn,
     }
     _network_interfaces[eni_id] = eni
@@ -3889,6 +3895,8 @@ def _attach_network_interface(p):
     if not eni:
         return _error("InvalidNetworkInterfaceID.NotFound",
                       f"The network interface '{eni_id}' does not exist", 400)
+    if eni.get("_endpoint"):
+        return _error("OperationNotPermitted", "The VPC endpoint manages this interface", 400)
     if eni.get("_ecs_task"):
         return _error("InvalidNetworkInterface.InUse", "Interface is attached to an ECS task", 400)
     attachment_id = "eni-attach-" + "".join(random.choices(string.hexdigits[:16], k=17))
@@ -3925,7 +3933,7 @@ def _create_vpc_endpoint(p):
     service_name = _p(p, "ServiceName") or ""
     endpoint_type = _p(p, "VpcEndpointType") or "Gateway"
     vpce_id = "vpce-" + "".join(random.choices(string.hexdigits[:16], k=17))
-    _vpc_endpoints[vpce_id] = {
+    ep = {
         "VpcEndpointId": vpce_id,
         "VpcEndpointType": endpoint_type,
         "VpcId": vpc_id,
@@ -3936,7 +3944,14 @@ def _create_vpc_endpoint(p):
         "OwnerId": get_account_id(),
         "GroupIds": _parse_member_list(p, "SecurityGroupId"),
     }
-    _apply_vpce_options(_vpc_endpoints[vpce_id], p)
+    _apply_vpce_options(ep, p)
+    if vpc_network.enabled():
+        try:
+            vpc_endpoints.install(ep)
+        except ValueError as exc:
+            return _error("InvalidParameterValue", str(exc), 400)
+    else:
+        _vpc_endpoints[vpce_id] = ep
     _parse_tag_specs(p, "vpc-endpoint", vpce_id)
     return _xml(200, "CreateVpcEndpointResponse",
                 _vpce_fields_xml(_vpc_endpoints[vpce_id], tag="vpcEndpoint"))
@@ -3945,7 +3960,10 @@ def _create_vpc_endpoint(p):
 def _delete_vpc_endpoints(p):
     ids = _parse_member_list(p, "VpcEndpointId")
     for vpce_id in ids:
-        _vpc_endpoints.pop(vpce_id, None)
+        if vpc_network.enabled():
+            vpc_endpoints.remove(vpce_id)
+        else:
+            _vpc_endpoints.pop(vpce_id, None)
         _tags.pop(vpce_id, None)
     return _xml(200, "DeleteVpcEndpointsResponse", "<unsuccessful/>")
 
@@ -3966,7 +3984,7 @@ _VPCE_GATEWAY_SERVICES = ("s3", "dynamodb")
 _VPCE_INTERFACE_SERVICES = (
     "ec2", "sts", "logs", "sqs", "sns", "kinesis", "lambda",
     "ssm", "ssmmessages", "ec2messages", "secretsmanager", "kms",
-    "monitoring", "events", "ecr.api", "ecr.dkr", "execute-api",
+    "monitoring", "events", "ecr.api", "ecr.dkr", "execute-api", "codeartifact.api", "codeartifact.repositories",
 )
 
 
@@ -4007,6 +4025,11 @@ def _describe_vpc_endpoint_services(p):
         else:
             base_dns = f"<item>{short}.{region}.vpce.amazonaws.com</item>"
             private_dns = f"<privateDnsName>{short}.{region}.amazonaws.com</privateDnsName>"
+            if vpc_network.enabled() or ".codeartifact." in name:
+                service = name.removeprefix(f"com.amazonaws.{region}.")
+                base_dns = f"<item>{_esc(vpc_endpoints.endpoint_suffix(service, region))}</item>"
+                dns_name = vpc_endpoints.private_names(service, region)[0]
+                private_dns = f"<privateDnsName>{_esc(dns_name)}</privateDnsName>"
         detail_items.append(f"""<item>
             <serviceName>{_esc(str(name))}</serviceName>
             <serviceId>vpce-svc-{hashlib.sha256(name.encode()).hexdigest()[:12]}</serviceId>
@@ -5217,6 +5240,12 @@ def _vpce_fields_xml(ep, tag="item"):
     rtb_ids = "".join(f"<item>{_esc(str(r))}</item>" for r in ep.get("RouteTableIds", []))
     subnet_ids = "".join(f"<item>{_esc(str(s))}</item>" for s in ep.get("SubnetIds", []))
     extra = ""
+    if vpc_network.enabled():
+        ids = "".join(f"<item>{_esc(i)}</item>" for i in ep.get("NetworkInterfaceIds", []))
+        names = "".join(f"<item><dnsName>{_esc(d['DnsName'])}</dnsName>"
+                        f"<hostedZoneId>{_esc(d['HostedZoneId'])}</hostedZoneId></item>"
+                        for d in ep.get("DnsEntries", []))
+        extra += f"<networkInterfaceIdSet>{ids}</networkInterfaceIdSet><dnsEntrySet>{names}</dnsEntrySet>"
     if ep.get("PolicyDocument"):
         extra += f"<policyDocument>{_esc(ep['PolicyDocument'])}</policyDocument>"
     if ep.get("GroupIds"):
@@ -6361,6 +6390,8 @@ def _modify_vpc_endpoint(p):
     ep = _vpc_endpoints.get(vpce_id)
     if not ep:
         return _error("InvalidVpcEndpointId.NotFound", f"The VPC endpoint '{vpce_id}' does not exist", 400)
+    if vpc_network.enabled():
+        ep = copy.deepcopy(ep)
     add_rtbs = _parse_member_list(p, "AddRouteTableId")
     rm_rtbs = _parse_member_list(p, "RemoveRouteTableId")
     add_subnets = _parse_member_list(p, "AddSubnetId")
@@ -6380,6 +6411,11 @@ def _modify_vpc_endpoint(p):
     if _p(p, "ResetPolicy").lower() == "true":
         ep.pop("PolicyDocument", None)
     _apply_vpce_options(ep, p)
+    if vpc_network.enabled():
+        try:
+            vpc_endpoints.install(ep)
+        except ValueError as exc:
+            return _error("InvalidParameterValue", str(exc), 400)
     return _xml(200, "ModifyVpcEndpointResponse", "<return>true</return>")
 
 

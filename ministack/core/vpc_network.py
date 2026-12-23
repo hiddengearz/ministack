@@ -11,7 +11,7 @@ import tarfile
 import threading
 from ipaddress import IPv4Address, IPv4Network
 
-from ministack.core import container_reaper
+from ministack.core import container_reaper, vpc_endpoints
 from ministack.core.responses import get_account_id, get_region, new_uuid
 
 logger = logging.getLogger("vpc_network")
@@ -114,12 +114,29 @@ table bridge vpc {
 """
 
 
-def compile_rules(cidr, interfaces, groups, prefixes):
+def compile_rules(cidr, interfaces, groups, prefixes, destinations=()):
     """Validate before the bridge learns a MAC. Egress returns to the caller
     only on success, then the destination gets the final say on ingress.
     """
     cidr = IPv4Network(cidr)
     guards, chains, outgoing, incoming = [], [], [], []
+    local = [
+        "ether type arp accept",
+        "ct state invalid drop",
+        "ether type ip ip frag-off & 0x3fff != 0 drop",
+        f"ip daddr {{ {cidr[2]}, 169.254.169.253 }} udp dport 53 accept",
+        f"ip daddr {{ {cidr[2]}, 169.254.169.253 }} tcp dport 53 accept",
+        "ip daddr 169.254.170.2 tcp dport 80 accept",
+    ]
+    interfaces = list(interfaces)
+    peers = interfaces + [e for _, _, e in destinations if e]
+    for _, _, endpoint in destinations:
+        if endpoint:
+            chains.extend([
+                f"chain in_{_port(endpoint)} {{",
+                "ct state established accept",
+                *_permissions(endpoint, peers, groups, prefixes, False), "}",
+            ])
     for eni in interfaces:
         port = _port(eni)
         mac = eni["MacAddress"]
@@ -136,21 +153,27 @@ def compile_rules(cidr, interfaces, groups, prefixes):
         chains.extend([
             f"chain out_{port} {{",
             "ct state established,related return",
-            *_permissions(eni, interfaces, groups, prefixes, True),
+            *_permissions(eni, peers, groups, prefixes, True),
             "drop", "}",
             f"chain in_{port} {{",
             "ct state established,related accept",
-            *_permissions(eni, interfaces, groups, prefixes, False),
+            *_permissions(eni, peers, groups, prefixes, False),
             "}",
         ])
+        for ep, address, endpoint in destinations:
+            if endpoint or vpc_endpoints.routed(ep, eni):
+                match = f'iifname "{port}" ip daddr {IPv4Address(address)} tcp dport 443'
+                local.append(f"{match} jump out_{port}")
+                verdict = f"jump in_{_port(endpoint)}" if endpoint else "accept"
+                local.append(f"{match} {verdict}")
         outgoing.append(f'iifname "{port}" jump out_{port}')
         incoming.append(f'oifname "{port}" ether daddr {mac} ip daddr {ip} jump in_{port}')
     return "\n".join([
         "flush ruleset", "table bridge vpc {",
         "chain guard { type filter hook prerouting priority -300; policy drop;",
         *guards, "}",
-        "chain input { type filter hook input priority 0; policy drop; ether type arp accept; }",
         *chains,
+        "chain input { type filter hook input priority 0; policy drop;", *local, "}",
         "chain forward { type filter hook forward priority 0; policy drop;",
         "ether type arp accept", "ct state invalid drop", *outgoing, *incoming,
         "}", "}", "",
@@ -195,6 +218,9 @@ class Network:
         self.interfaces = {}
         self.reserved_ips = set()
         self.rules = None
+        self.addresses = set()
+        self.tasks = {}
+        self.relay = None
 
     def release_ip(self, ip):
         # Either endpoint can have initiated the connection. Combining the
@@ -213,10 +239,26 @@ class Network:
         try:
             prefixes = {p["PrefixListId"]: p for p in ec2._get_aws_managed_prefix_lists()}
             prefixes.update(ec2._prefix_lists.items())
-            rules = compile_rules(self.cidr, self.interfaces.values(), ec2._security_groups, prefixes)
+            vpc = next(iter(self.interfaces.values()))["VpcId"] if self.interfaces else None
+            destinations = list(vpc_endpoints.destinations(vpc))
+            addresses = {ip for _, ip, _ in destinations}
+            if addresses.intersection(self.tasks):
+                raise ValueError("Overlapping task and endpoint addresses")
+            for _, ip, endpoint in destinations:
+                if (IPv4Address(ip) in IPv4Network(self.cidr)) != bool(endpoint):
+                    raise ValueError("Invalid endpoint address for VPC")
+            for ip in addresses - self.addresses:
+                _exec(self.router, "ip", "addr", "replace", f"{IPv4Address(ip)}/32", "dev", "br0")
+                self.addresses.add(ip)
+            rules = compile_rules(self.cidr, self.interfaces.values(), ec2._security_groups, prefixes,
+                                  destinations)
             if self.rules != rules:
                 _load(self.router, rules)
                 self.rules = rules
+            for ip in self.addresses - addresses:
+                _exec(self.router, "ip", "addr", "del", f"{ip}/32", "dev", "br0")
+                self.addresses.remove(ip)
+                self.release_ip(ip)
         except Exception:
             self.rules = None
             logger.exception("Cannot update VPC %s, blocking all traffic", self.router.id)
@@ -228,7 +270,24 @@ class Network:
             if attaching:
                 raise
 
+    def recover_relay(self, failed):
+        from ministack.core.vpc_relay import Relay
+
+        with _lock:
+            if self.relay is not failed or not self.tasks:
+                return
+            try:
+                self.relay = Relay(self, str(IPv4Network(self.cidr)[2]))
+                logger.info("VPC relay restored for %s", self.router.id)
+            except Exception:
+                logger.exception("Cannot restore DNS and endpoints for %s. Stop and restart tasks in this VPC.",
+                                 self.router.id)
+
     def close(self):
+        self.rules = None
+        if self.relay:
+            self.relay.close()
+            self.relay = None
         try:
             self.router.remove(force=True, v=True)
         except Exception:
@@ -285,7 +344,7 @@ def _create(client, cidr):
         _own_image(client), entrypoint=["sleep"], command=["infinity"], detach=True,
         labels=container_reaper.own_labels("ecs"), network="none",
         cap_drop=["ALL"], cap_add=["NET_ADMIN"], healthcheck={"test": ["NONE"]},
-        sysctls={"net.ipv4.ip_forward": "0", "net.ipv6.conf.all.disable_ipv6": "1",
+        sysctls={"net.ipv4.ip_unprivileged_port_start": "0", "net.ipv4.ip_forward": "0", "net.ipv6.conf.all.disable_ipv6": "1",
                  "net.ipv6.conf.default.disable_ipv6": "1"},
     )
     network = Network(router, cidr)
@@ -294,7 +353,12 @@ def _create(client, cidr):
         # the others keep sending DNS and endpoint traffic to the old one until their neighbor entry expires.
         # A workload's address starts 02:00, so none can be this one.
         _exec(router, "ip", "link", "add", "br0", "address", "02:01:00:00:00:01", "type", "bridge")
+        from ministack.core.vpc_relay import Relay
+        resolver = str(IPv4Network(cidr)[2])
+        for address in (resolver, "169.254.169.253", "169.254.170.2"):
+            _exec(router, "ip", "addr", "add", f"{address}/32", "dev", "br0")
         _exec(router, "ip", "link", "set", "br0", "up")
+        network.relay = Relay(network, resolver)
         return network
     except Exception:
         network.close()
@@ -344,6 +408,7 @@ def attach(client, holder, task):
                 _networks[key] = _create(client, ec2._vpcs[vpc_id]["CidrBlock"])
             network = _networks[key]
             network.interfaces[eni["NetworkInterfaceId"]] = eni
+            network.tasks[eni["PrivateIpAddress"]] = task
             network.reload(attaching=True)
             subnet = IPv4Network(ec2._subnets[eni["SubnetId"]]["CidrBlock"])
             _connect(client, network, holder, eni, subnet)
@@ -364,6 +429,7 @@ def detach(eni_id):
         network = _networks.get(key)
         if network:
             network.interfaces.pop(eni_id, None)
+            network.tasks.pop(eni["PrivateIpAddress"], None)
             if network.interfaces:
                 network.reload()
                 network.release_ip(eni["PrivateIpAddress"])

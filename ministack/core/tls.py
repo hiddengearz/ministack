@@ -38,19 +38,27 @@ def cognito_idp_host() -> str:
     return f"cognito-idp.{region}.amazonaws.com"
 
 
-def cognito_idp_hosts() -> "list[str]":
-    """Every region's Cognito issuer host, so a pool in any region validates."""
+def certificate_regions():
+    from ministack.core import vpc_network
     from ministack.services.account import _REGIONS_LIST
 
-    hosts = [cognito_idp_host()] + [f"cognito-idp.{r}.amazonaws.com" for r in _REGIONS_LIST]
-    return list(dict.fromkeys(hosts))
+    regions = _REGIONS_LIST
+    if vpc_network.enabled():
+        import re
+        regions = os.environ.get("MINISTACK_VPC_TLS_REGIONS", "").replace(",", " ").split()
+        if any(not re.fullmatch("[a-z0-9-]{1,63}", r) for r in regions):
+            raise RuntimeError("Invalid region in MINISTACK_VPC_TLS_REGIONS")
+    return list(dict.fromkeys([os.environ.get("MINISTACK_REGION", "us-east-1"), *regions]))
+
+
+def cognito_idp_hosts() -> "list[str]":
+    """Cognito issuer hosts covered by the gateway certificate."""
+    return [f"cognito-idp.{r}.amazonaws.com" for r in certificate_regions()]
 
 
 def iot_endpoint_hosts() -> "list[str]":
-    """Every region's IoT DescribeEndpoint hosts, which SDKs dial as https://<address>."""
+    """Configured regions' IoT DescribeEndpoint hosts, which SDKs dial as https://<address>."""
     import ipaddress
-
-    from ministack.services.account import _REGIONS_LIST
 
     host = os.environ.get("MINISTACK_HOST", "localhost").strip().lower()
     try:
@@ -60,16 +68,15 @@ def iot_endpoint_hosts() -> "list[str]":
         pass
     if not host or ":" in host:
         return []
-    regions = [os.environ.get("MINISTACK_REGION", "us-east-1")] + _REGIONS_LIST
+    regions = certificate_regions()
     hosts = [name for r in regions for name in (f"*.iot.{r}.{host}", f"*.credentials.iot.{r}.{host}")]
     return list(dict.fromkeys(hosts))
 
 
 def emulated_endpoint_hosts() -> "list[str]":
-    """Every region's API Gateway invoke and Function URL hosts, which containers MiniStack starts resolve to it."""
-    from ministack.services.account import _REGIONS_LIST
+    """Configured regions' API Gateway invoke and Function URL hosts, which containers MiniStack starts resolve to it."""
 
-    regions = [os.environ.get("MINISTACK_REGION", "us-east-1")] + _REGIONS_LIST
+    regions = certificate_regions()
     hosts = [name for r in regions for name in (f"*.execute-api.{r}.amazonaws.com", f"*.lambda-url.{r}.on.aws")]
     return list(dict.fromkeys(hosts))
 
@@ -95,9 +102,8 @@ def _is_ip(host: str) -> bool:
 def advertised_hosts() -> "list[str]":
     """The host MiniStack advertises for itself, and the S3 endpoint and bucket hosts a container
     gets under it and under host.docker.internal (``s3.<region>.<host>``, ``<bucket>.s3.<region>.<host>``)."""
-    from ministack.services.account import _REGIONS_LIST
 
-    regions = [os.environ.get("MINISTACK_REGION", "us-east-1")] + _REGIONS_LIST
+    regions = certificate_regions()
     bases = ["host.docker.internal"]
     host = _advertised_host()
     if host and not _is_ip(host):
@@ -111,8 +117,14 @@ def advertised_hosts() -> "list[str]":
 
 def _generated_cert_names() -> "list[str]":
     # Docker Lambda containers reach the gateway as host.docker.internal.
-    return list(dict.fromkeys(advertised_hosts() + cognito_idp_hosts() + iot_endpoint_hosts()
-                              + emulated_endpoint_hosts()))
+    from ministack.core import vpc_endpoints, vpc_network
+
+    extra = vpc_endpoints.certificate_names(certificate_regions()) if vpc_network.enabled() else []
+    names = list(dict.fromkeys(extra + advertised_hosts() + cognito_idp_hosts() + iot_endpoint_hosts()
+                               + emulated_endpoint_hosts()))
+    if extra and sum(len(n) + 3 for n in names) > 11000:
+        raise RuntimeError("Too many TLS names. Reduce MINISTACK_VPC_TLS_REGIONS or supply a certificate.")
+    return names
 
 
 def _in_container() -> bool:
@@ -254,7 +266,7 @@ def java_truststore_path(cert_path: str) -> "str | None":
     return _write_atomic(target, blob) if target else None
 
 
-def _cert_names(cert_path: str, names: "list[str]", ips: "list[str]" = ()) -> bool:
+def _cert_names(cert_path: str, names: "list[str]", ips: "list[str]" = (), *, exact=False) -> bool:
     """Whether the certificate at `cert_path` carries every name in `names` (and address in `ips`) as a SAN
     and is no CA.
 
@@ -271,6 +283,8 @@ def _cert_names(cert_path: str, names: "list[str]", ips: "list[str]" = ()) -> bo
     import ipaddress
 
     listed = {item.strip() for item in text.replace("\n", ",").split(",")}
+    if exact and {n[4:] for n in listed if n.startswith("DNS:")} != {"localhost", "ministack", *names}:
+        return False
     return (all(f"DNS:{name}" in listed for name in names)
             and all(f"IP Address:{ipaddress.ip_address(ip).compressed}" in listed
                     or f"IP Address:{ipaddress.ip_address(ip).exploded}" in listed for ip in ips)
@@ -348,10 +362,12 @@ def resolve_tls_material() -> "tuple[str, str]":
         return cert, key
 
     tls_dir = private_tls_dir()
+    from ministack.core import vpc_network
+
     cert_path = os.path.join(tls_dir, "server.crt")
     key_path = os.path.join(tls_dir, "server.key")
     if not (_owned_file(cert_path, 0o600, 0o644) and _owned_file(key_path, 0o600)
-            and _cert_names(cert_path, _generated_cert_names(), _generated_cert_ips())):
+            and _cert_names(cert_path, _generated_cert_names(), _generated_cert_ips(), exact=vpc_network.enabled())):
         # Reject symlinks, foreign owners and unsafe modes. A certificate cached by
         # an older build or for another MINISTACK_HOST lacks names. Regenerate both.
         for path in (cert_path, key_path):

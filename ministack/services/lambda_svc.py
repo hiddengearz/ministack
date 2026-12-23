@@ -4781,7 +4781,7 @@ _CONTAINER_TRUSTSTORE_PATH = "/var/ministack/truststore.p12"
 _CONTAINER_CA_VARS = ("NODE_EXTRA_CA_CERTS", "AWS_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE")
 
 
-def _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime="", copies=None, own_ca=None):
+def _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime="", copies=None, own_ca=None, isolated=False):
     """Under USE_SSL=1, resolve the Cognito issuer hosts to the gateway and trust its cert.
 
     With ``copies`` (MiniStack in a container) the trust files are listed for docker cp, not bind-mounted.
@@ -4791,7 +4791,7 @@ def _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime="", cop
     """
     from ministack.core import tls as _tls
 
-    if not _tls.use_ssl_enabled():
+    if not isolated and not _tls.use_ssl_enabled():
         return
     try:
         cert_path, _key_path = _tls.resolve_tls_material()
