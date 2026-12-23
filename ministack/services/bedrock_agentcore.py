@@ -2159,11 +2159,13 @@ def _attach_session(client, resource, kwargs, *, interpreter=False):
 
     network = resource["networkConfiguration"]["vpcConfig" if interpreter else "networkModeConfig"]
     role = resource.get("executionRoleArn" if interpreter else "roleArn")
-    required = (resource.get("metadataConfiguration") or {}).get("requireMMDSV2", False)
+    # requireMMDSV2 is a runtime setting. A Code Interpreter session always needs the token, and its
+    # metadata names the role execution_role whatever its IAM name.
+    required = interpreter or (resource.get("metadataConfiguration") or {}).get("requireMMDSV2", False)
     owner = resource["codeInterpreterId" if interpreter else "agentRuntimeId"]
     workload = vpc_network.Workload(
         client, network["subnets"], network["securityGroups"], f"Amazon Bedrock AgentCore {owner}",
-        "agentic_ai", kwargs["labels"], MMDS(role, required) if role else None)
+        "agentic_ai", kwargs["labels"], MMDS(role, required, "execution_role" if interpreter else None) if role else None)
     workload.configure(kwargs)
     return workload
 
