@@ -193,8 +193,11 @@ that explicitly copy it or record their environment can still do so.
   `GetRepositoryEndpoint` returns
   `https://<domain>-<owner>.d.codeartifact.<region>.amazonaws.com/<format>/<repository>/`.
   MiniStack accepts its temporary token as Bearer or Basic credentials.
-  Repositories are empty. The PyPI simple index lists no packages, package
-  lookups return 404 and publishing and upstream proxying are unsupported.
+  For [npm](https://docs.aws.amazon.com/codeartifact/latest/ug/npm-auth.html),
+  set the registry to that URL and scope the bearer token to its host and path.
+  For [pip](https://docs.aws.amazon.com/codeartifact/latest/ug/python-configure-pip.html),
+  use the PyPI URL with `simple/` appended and Basic credentials (user `aws`,
+  password the token). See [package downloads](#package-downloads).
 * The [S3 gateway endpoint](https://docs.aws.amazon.com/vpc/latest/privatelink/gateway-endpoints.html)
   uses an address in the regional managed prefix list. Associate the
   subnet's effective route table and allow outbound TCP 443 to that prefix
@@ -205,6 +208,47 @@ that explicitly copy it or record their environment can still do so.
   registered v4 paths are served on 169.254.170.2. The isolated namespace
   hosts this listener in place of the shared-network credentials forwarder.
   Both use the same credentials-only lookup.
+
+## Package downloads
+
+Connect a repository to `public:npmjs` or `public:pypi`. To use both, put
+each connection on a separate repository and add both as upstreams of the
+repository the task reads. The gateway makes the public requests. The task
+still needs only the private endpoint. HTTPS requests go directly to
+`registry.npmjs.org`, `pypi.org` and `files.pythonhosted.org`. The gateway
+checks TLS, accepts only same-host HTTPS redirects and sends no client
+credentials to a registry.
+
+A version lookup checks the requested repository, then its upstreams in
+[priority order](https://docs.aws.amazon.com/codeartifact/latest/ug/repo-upstream-search-order.html)
+(depth first, at most 10 direct upstreams and 25 repositories), then its
+external connection. Only the requested repository needs read permission.
+The requester and the repository with the connection
+[retain the version](https://docs.aws.amazon.com/codeartifact/latest/ug/repo-upstream-behavior.html)
+when a file is fetched. Removing an upstream leaves those copies available.
+AWS copies every file of a Python release at once. Here the other files, up
+to 256, are kept as references with their hashes and fetched when first
+asked for. An outage leaves stored files available. Missing packages return 404 and upstream failures or invalid hashes return 502.
+
+The gateway checks each download against the registry hashes before serving
+it. It stores verified files by SHA-256 in a temporary directory or, with
+`PERSIST_STATE=1`, under `STATE_DIR/codeartifact-blobs`. A reset clears the
+store. Deleting a repository removes its references. At
+2 GiB the gateway drops the files served longest ago and fetches them again
+when needed. It refuses new entries with 507 when every stored file was
+served in the last 10 minutes, or at 64 MiB of retained file records. In-flight temporary files are separate.
+
+Public metadata expires after 30 minutes. The cache holds up to 256 indexes
+and 64 MiB measured by response size. A registry response can contain up to
+48 MiB of metadata or 128 MiB per asset. The gateway allows 12 simultaneous
+fetches, up to four per account and access key. Each metadata fetch has 10
+seconds, a file has 45 seconds and resolving a request has 90 seconds.
+
+The [origin defaults](https://docs.aws.amazon.com/codeartifact/latest/ug/package-origin-controls.html)
+for ingested packages apply throughout (upstream allowed, publishing blocked).
+Custom origin rules, publishing, npm audit, search and whoami, the PyPI project
+list and separate wheel metadata files are unsupported. Other package formats
+return 404. These package routes exist only on the repositories VPC endpoint.
 
 ## Isolation and limits
 

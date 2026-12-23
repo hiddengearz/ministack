@@ -288,7 +288,7 @@ def _registry_checks(method, path, params):
     return checks
 
 
-async def _route(ep, method, path, headers, body, params, request_id, raw_path, query, sni):
+async def _route(ep, method, path, headers, body, params, request_id, raw_path, query, sni, receive=None):
     from ministack import app
     from ministack.services import s3
 
@@ -372,7 +372,7 @@ async def _route(ep, method, path, headers, body, params, request_id, raw_path, 
     if service.startswith("codeartifact."):
         from ministack.services import codeartifact
         if service == "codeartifact.repositories":
-            return codeartifact.package_request(method, host, path, headers, doc)
+            return await codeartifact.package_request(method, host, path, headers, doc, receive, raw_path)
         if (method, path.rstrip("/")) not in codeartifact._ROUTES:
             return DENIED
     return await app._dispatch_service_request(method, path, headers, body, params, request_id,
@@ -423,7 +423,7 @@ async def dispatch(scope, receive, send, current, task, eni, ep, sni=None):
             headers["x-forwarded-proto"] = "https"
             token = iam_evaluator.request_endpoint.set(ep)
             try:
-                response = await _route(ep, method, path, headers, body, params, request_id, raw_path, query, sni)
+                response = await _route(ep, method, path, headers, body, params, request_id, raw_path, query, sni, receive)
             finally:
                 iam_evaluator.request_endpoint.reset(token)
     # Hypercorn drains between ASGI messages. One large message would copy
