@@ -1,5 +1,6 @@
 # Copyright (c) 2026 MiniStack Contributors. SPDX-License-Identifier: MIT
 """Local CodeBuild execution, without an AWS account or a shared gateway."""
+import base64
 import io
 import json
 import subprocess
@@ -16,6 +17,8 @@ from ministack.core import vpc_network
 from ministack.core.responses import get_account_id
 from ministack.services import cloudwatch_logs, ec2, ecr, ecs
 from ministack.services import codebuild as cb
+
+PASSWORD = "registry-password"
 
 
 @pytest.fixture(scope="session")
@@ -231,7 +234,7 @@ def test_attach_failure(runner, monkeypatch):
 
 
 @pytest.fixture
-def registry(runner, images):
+def registry(runner, images, monkeypatch):
     sg = group("sg-registry")
     for name in ("ecr.api", "ecr.dkr"):
         ec2_action("CreateVpcEndpoint", VpcId=ec2._DEFAULT_VPC_ID, ServiceName="com.amazonaws.us-east-1." + name,
@@ -240,15 +243,21 @@ def registry(runner, images):
     ec2_action("AuthorizeSecurityGroupIngress", GroupId=sg, **permission("sg-build", 443))
     ecr._ptc_store("base", "latest", *ecr._ptc_saved_blobs(ecs._docker.images.get(images + ":base").save()))
     ecr._create_repository(dict(repositoryName="result"))
+    token = base64.b64encode(f"AWS:{PASSWORD}".encode()).decode()
+    monkeypatch.setitem(ecr._endpoint_tokens, token, (get_account_id(), time.time() + 600))
     return get_account_id() + ".dkr.ecr.us-east-1.amazonaws.com"
+
+
+def login(registry):
+    return f"echo {PASSWORD} | docker login -u AWS --password-stdin {registry}"
 
 
 @pytest.mark.data_plane
 def test_inner_docker(registry):
     commands = [
         'curl -fsS "http://169.254.170.2$AWS_CONTAINER_CREDENTIALS_RELATIVE_URI" | grep -q RoleArn',
-        f"docker pull {registry}/base",
-        f"cat > Dockerfile <<'EOF'\nFROM {registry}/base\nRUN curl -fsS https://{registry}/v2/\n"
+        login(registry), f"docker pull {registry}/base",
+        f"cat > Dockerfile <<'EOF'\nFROM {registry}/base\nRUN curl -fsS -u AWS:{PASSWORD} https://{registry}/v2/\n"
         "RUN grep -q 'NoNewPrivs:.0' /proc/self/status && grep -q 'Seccomp:.2' /proc/self/status\n"
         "RUN ! mount -t tmpfs none /mnt\nEOF",
         f"docker build --progress=plain -t {registry}/result .", f"docker push {registry}/result",
@@ -265,7 +274,7 @@ def test_tls_layers(registry):
     # Pre-create the two ordinary Docker mount points. Creating and removing
     # them at RUN time would change /etc's mtime even without CA injection.
     commands = [
-        f"docker pull {registry}/base",
+        login(registry), f"docker pull {registry}/base",
         f"""cat > Dockerfile <<'EOF'
 FROM {registry}/base
 COPY Dockerfile /etc/hosts
@@ -303,7 +312,7 @@ EOF""",
 def test_cancel(registry, reason, monkeypatch):
     if reason == "TIMED_OUT":
         monkeypatch.setattr(cb, "_timeout_seconds", lambda project: 18)
-    commands = [f"docker pull {registry}/base", f"printf 'FROM {registry}/base\nRUN echo running-now && sleep 180\n' > Dockerfile",
+    commands = [login(registry), f"docker pull {registry}/base", f"printf 'FROM {registry}/base\nRUN echo running-now && sleep 180\n' > Dockerfile",
                 "docker build --progress=plain ."]
     build = start(buildspecOverride=yaml.safe_dump(spec(*commands)))
     wait(build, lambda b: b["buildComplete"] or (
@@ -331,7 +340,7 @@ def test_policy(registry):
     endpoint = next(ep for ep in ec2._vpc_endpoints.values() if ep["ServiceName"].endswith("ecr.dkr"))
     endpoint["PolicyDocument"] = json.dumps(dict(Statement=[dict(Effect="Allow", Principal="*", Resource="*",
         Action=["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"])]))
-    commands = [f"docker pull {registry}/base", f"docker tag {registry}/base {registry}/result", f"docker push {registry}/result"]
+    commands = [login(registry), f"docker pull {registry}/base", f"docker tag {registry}/base {registry}/result", f"docker push {registry}/result"]
     build = start(buildspecOverride=yaml.safe_dump(spec(*commands)))
     assert wait(build) == "FAILED", str(build["phases"]) + output(build)
     assert "docker push" in str(build["phases"]) and not ecr._images.get("result")
@@ -357,9 +366,9 @@ def test_private_network(registry, launch, request):
               peer["PrivateIpAddress"] + ":8080"]
     checks = ('for dst in ' + " ".join(denied) +
               '; do if nc -w1 "${dst%:*}" "${dst##*:}" </dev/null; then exit 1; fi; done')
-    tls = f"curl -fsS https://{registry}/v2/"
+    tls = f"curl -fsS -u AWS:{PASSWORD} https://{registry}/v2/"
     dockerfile = f"FROM {registry}/base\nRUN {tls} && {checks}\nRUN --network=host {tls} && {checks}"
-    build = start(buildspecOverride=yaml.safe_dump(spec(tls, checks, f"cat > Dockerfile <<'EOF'\n{dockerfile}\nEOF",
+    build = start(buildspecOverride=yaml.safe_dump(spec(login(registry), tls, checks, f"cat > Dockerfile <<'EOF'\n{dockerfile}\nEOF",
                                                        "docker build --allow network.host --progress=plain .")))
     assert wait(build) == "SUCCEEDED", str(build["phases"]) + output(build)
     ec2_action("RevokeSecurityGroupIngress", GroupId="sg-registry", **permission("sg-build", 443))
@@ -376,7 +385,7 @@ def test_metadata_filter(registry):
     targets = "169.254.170.2 169.254.169.254"
     drop = f"for ip in {targets}; do iptables -I OUTPUT -d $ip -j DROP && iptables -I FORWARD -d $ip -j DROP; done"
     check = f'for ip in {targets}; do if curl -sS --max-time 2 http://$ip/; then exit 1; fi; done'
-    commands = [access, drop, check, f"cat > Dockerfile <<'EOF'\nFROM {registry}/base\nRUN {check}\nEOF",
+    commands = [login(registry), access, drop, check, f"cat > Dockerfile <<'EOF'\nFROM {registry}/base\nRUN {check}\nEOF",
                 "docker build --progress=plain .", drop.replace("-I ", "-D "), access]
     build = start(buildspecOverride=yaml.safe_dump(spec(*commands)))
     assert wait(build) == "SUCCEEDED", str(build["phases"]) + output(build)
