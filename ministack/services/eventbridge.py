@@ -2793,6 +2793,7 @@ def _events_may_assume(role, rule, service="events.amazonaws.com"):
         resource_arn=role.get("Arn", ""),
         region=get_region(),
         service_context={"aws:sourceaccount": get_account_id(), "aws:sourcearn": rule.get("Arn", "")},
+        principal_keys={"aws:principalservicename": "events.amazonaws.com"},
     )
     allowed = False
     for stmt in statements if isinstance(statements, list) else [statements]:

@@ -103,6 +103,11 @@ def test_interface_lifecycle(vpc):
     assert query(vpc, ep["DnsEntries"][0]["DnsName"])[7] == 1
     endpoints.install(dict(ep, PrivateDnsEnabled=True))
     assert query(vpc, name)[7] == 1
+    ec2._vpcs[vpc]["EnableDnsHostnames"] = False
+    assert query(vpc, name)[3] & 15 == 3
+    assert query(vpc, ep["DnsEntries"][0]["DnsName"])[7] == 1
+    ec2._vpcs[vpc]["EnableDnsHostnames"] = True
+    assert query(vpc, name)[7] == 1
     endpoints.remove("vpce-test")
     assert eni_id not in ec2._network_interfaces
     assert query(vpc, name)[3] & 15 == 3
@@ -281,6 +286,47 @@ def test_registry_policy(vpc):
     # The version check every Docker client sends first names no repository.
     assert call("/v2/", doc)[0] != 403
     assert call("/v2/", doc, "PUT")[0] == 403
+
+
+@pytest.mark.auth_contract
+def test_registry_endpoint_never_fills_a_pull_through_cache(vpc, monkeypatch):
+    import asyncio
+    import json
+    import time
+
+    from ministack.core.responses import get_account_id
+    from ministack.services import ecr
+    account = get_account_id()
+    host = f"{account}.dkr.ecr.us-east-1.amazonaws.com"
+    assert ecr._create_pull_through_cache_rule(
+        {"ecrRepositoryPrefix": "hub", "upstreamRegistryUrl": "public.ecr.aws"})[0] == 200
+    ecr._endpoint_tokens["ptc"] = account, time.time() + 60
+    pulled = []
+
+    def pull(client, ref):
+        pulled.append(ref)
+        raise RuntimeError("no upstream in this test")
+
+    monkeypatch.setattr(ecr, "_ptc_docker", lambda: object())
+    monkeypatch.setattr(ecr, "_ptc_daemon_image", pull)
+    child = "sha256:" + "a" * 64
+    headers = {"authorization": "Basic ptc"}
+
+    def get(ref, repo="hub/evil/image", method="GET"):
+        return request(vpc, "ecr.dkr", host, f"/v2/{repo}/manifests/{ref}", policy("*"), method, headers)
+
+    for method in ("GET", "HEAD"):
+        assert get("exfiltrated-data", method=method)[0] == 404
+    index = json.dumps({"schemaVersion": 2, "manifests": [{"digest": child}]}).encode()
+    ecr._create_repository({"repositoryName": "hub/held"})
+    ecr._manifest_blobs["hub/held"] = {ecr._content_digest(index): index}
+    assert get(child, "hub/held")[0] == 404
+    assert pulled == []
+    # What the cache holds is served, and the same pull from outside the VPC does go upstream.
+    assert get(ecr._content_digest(index), "hub/held") == (200, index)
+    path = "/v2/hub/evil/image/manifests/latest"
+    assert asyncio.run(ecr.handle_registry_request("GET", path, {**headers, "host": host}, b"", {}))[0] == 404
+    assert pulled == ["public.ecr.aws/evil/image:latest"]
 
 
 @pytest.mark.auth_contract

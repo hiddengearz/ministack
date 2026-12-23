@@ -1963,15 +1963,18 @@ async def handle_registry_request(method, path, headers, body, query_params):
             return _v2_delete_blob(name, ref)
         return _registry_error(405, "UNSUPPORTED", "method not allowed", {})
 
-    if verb == "manifest" and method in ("GET", "HEAD") and ref.startswith("sha256:") \
-            and _ptc_match(name)[0] is not None:
+    # A cache's first pull needs a route to the internet, which an isolated VPC does not have; what the cache
+    # already holds is still served (ECR guide, vpc-endpoints).
+    from ministack.core.iam_evaluator import request_endpoint
+    fills_cache = verb == "manifest" and method in ("GET", "HEAD") and not request_endpoint.get() \
+        and _ptc_match(name)[0] is not None
+    if fills_cache and ref.startswith("sha256:"):
         try:
             await asyncio.to_thread(_ptc_fill_child, name, ref, f"arn:aws:iam::{get_account_id()}:root")
         except PullThroughMiss:
             pass  # answered as MANIFEST_UNKNOWN below, like any digest the cache does not hold
 
-    if verb == "manifest" and method in ("GET", "HEAD") and not ref.startswith("sha256:") \
-            and _ptc_match(name)[0] is not None:
+    if fills_cache and not ref.startswith("sha256:"):
         try:
             await asyncio.to_thread(_ptc_fill, name, ref, f"arn:aws:iam::{get_account_id()}:root")
         except PullThroughMiss:

@@ -117,6 +117,42 @@ def test_invalid_never_widens_rule(bad, caplog):
     assert "Ignoring" in caplog.text
 
 
+@pytest.mark.parametrize("extra, container, reason", [
+    ({}, {"privileged": True}, "privileged container one"),
+    ({"volumes": [{"name": "sock", "host": {"sourcePath": "/var/run/docker.sock"}}]}, {}, "host volume sock"),
+    # Both spellings at once: the check must read the one the container is built from.
+    ({"volumes": [{"name": "sock", "host": {"sourcePath": ""}, "Host": {"SourcePath": "/"}}]}, {}, "host volume sock"),
+    ({}, {"linuxParameters": {"capabilities": {"add": ["SYS_PTRACE"]}, "Capabilities": {"Add": ["SYS_ADMIN"]}}},
+     "Linux capabilities SYS_ADMIN"),
+    ({"pidMode": "host"}, {}, "pidMode host"),
+    ({"ipcMode": "host"}, {}, "ipcMode host"),
+    ({}, {"linuxParameters": {"capabilities": {"add": ["SYS_PTRACE", "NET_ADMIN"]}}}, "Linux capabilities NET_ADMIN"),
+    ({}, {"linuxParameters": {"capabilities": {"add": ["ALL"]}}}, "Linux capabilities ALL"),
+    ({}, {"linuxParameters": {"devices": [{"hostPath": "/dev/kmsg"}]}}, "host devices in container one"),
+])
+def test_host_access_is_refused_before_docker_is_used(subnet, monkeypatch, extra, container, reason):
+    from unittest.mock import MagicMock
+
+    client = MagicMock()
+    monkeypatch.setattr(ecs, "_get_docker", lambda: client)
+    ecs._register_task_definition({"family": "escape", "networkMode": "awsvpc", **extra,
+                                   "containerDefinitions": [{"name": "one", "image": "unused", **container}]})
+    task = json.loads(ecs._run_task({"taskDefinition": "escape"})[2])["tasks"][0]
+    assert task["lastStatus"] == "STOPPED"
+    assert task["stoppedReason"] == f"ResourceInitializationError: VPC networking does not allow {reason}"
+    client.containers.run.assert_not_called()
+    client.containers.create.assert_not_called()
+
+
+@pytest.mark.parametrize("extra", [
+    {"volumes": [{"name": "scratch"}, {"name": "empty", "host": {}}], "pidMode": "task"},
+    {"containerDefinitions": [{"name": "one", "linuxParameters": {
+        "capabilities": {"add": ["SYS_PTRACE"], "drop": ["ALL"]}}}]},
+])
+def test_what_fargate_allows_is_not_refused(extra):
+    assert ecs._host_access({"containerDefinitions": [{"name": "one"}], **extra}) is None
+
+
 def test_no_docker_does_not_simulate_success(subnet, monkeypatch):
     monkeypatch.setattr(ecs, "_get_docker", lambda: None)
     ecs._register_task_definition({"family": "isolated", "networkMode": "awsvpc",
@@ -230,11 +266,11 @@ def launch(subnet, monkeypatch):
     monkeypatch.setattr(ecs, "_docker", client)
     tasks = []
 
-    def start(groups, *, subnet_id=subnet, privileged=False, failure=False, sidecar=False, role=None, client_image=None):
+    def start(groups, *, subnet_id=subnet, failure=False, sidecar=False, role=None, client_image=None):
         family = "isolated-" + uuid.uuid4().hex[:8]
         containers = [{"image": IMAGE, "entryPoint": ["python"],
                        "command": ["-c", LISTEN], "name": "web",
-                       "privileged": privileged, "stopTimeout": 2}]
+                       "stopTimeout": 2}]
         if client_image:
             try:
                 client.images.get(client_image)
@@ -359,7 +395,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
 @pytest.mark.data_plane
 def test_live_traffic_and_release(launch):
     client, server = group("sg-client"), group("sg-server")
-    a, first, arn = launch([client], privileged=True)
+    a, first, arn = launch([client])
     b, second, _ = launch([server], sidecar=True)
     ip = second["PrivateIpAddress"]
     allow = dict(GroupId=server, **permission(client))
@@ -387,7 +423,7 @@ def test_live_traffic_and_release(launch):
         gateway.remove(force=True, v=True)
     assert not reaches(a, "fe80::1%eth0")
     assert a.exec_run(["cat", "/proc/sys/net/ipv6/conf/eth0/disable_ipv6"]).output.strip() == b"1"
-    assert a.exec_run(["nft", "flush", "ruleset"]).exit_code == 0
+    assert a.exec_run(["nft", "flush", "ruleset"]).exit_code != 0
     assert reaches(a, ip)
     assert not reaches(a, ip, 8081)
     a.exec_run(["python", "-c", """
@@ -604,7 +640,7 @@ def test_private_services(launch, subnet):
         return next(e for e in ec2._vpc_endpoints.values() if e["ServiceName"].endswith("." + service))
 
     logs = create("logs")
-    box, eni, _ = launch([client], privileged=True)
+    box, eni, _ = launch([client])
     ip = ec2._network_interfaces[logs["NetworkInterfaceIds"][0]]["PrivateIpAddress"]
     assert not reaches(box, ip, 443)
     ec2_action("AuthorizeSecurityGroupIngress", GroupId=server, **permission(client, 443))
@@ -762,7 +798,7 @@ def test_task_only_paths_and_resolver(launch, subnet):
 
     sg = group("sg-none", egress=False)
     role = f"arn:aws:iam::{get_account_id()}:role/example"
-    a, first, _ = launch([sg], privileged=True, role=role)
+    a, first, _ = launch([sg], role=role)
     b, _, other = launch([sg], role=role)
     task = ecs._tasks[other]
     run_python(a, """
@@ -887,3 +923,24 @@ def test_package_install(launch, subnet, monkeypatch, tmp_path, fmt):
         """
     code, output = box.exec_run(["sh", "-ec", command], environment=env)
     assert code == 0, output
+
+
+@pytest.mark.parametrize("settings, services", [
+    ({}, []),
+    ({"LAMBDA_EXECUTOR": "docker", "MINISTACK_CODEBUILD_EXECUTE": "1"}, []),
+    ({"MINISTACK_VPC_NETWORK": "1"}, ["bedrock-agentcore", "ecs"]),
+    ({"MINISTACK_VPC_NETWORK": "1", "LAMBDA_EXECUTOR": "docker", "MINISTACK_CODEBUILD_EXECUTE": "1"},
+     ["bedrock-agentcore", "codebuild", "ecs", "lambda"]),
+])
+def test_health_lists_the_services_that_can_isolate_a_workload(monkeypatch, settings, services):
+    from ministack import app
+    from ministack.services import lambda_svc
+
+    for name in ("MINISTACK_VPC_NETWORK", "MINISTACK_CODEBUILD_EXECUTE"):
+        monkeypatch.delenv(name, raising=False)
+        if name in settings:
+            monkeypatch.setenv(name, settings[name])
+    monkeypatch.setattr(lambda_svc, "LAMBDA_EXECUTOR", settings.get("LAMBDA_EXECUTOR", "local"))
+    status, _, body = app._handle_health_request("/_ministack/health", "request")
+    assert status == 200
+    assert json.loads(body)["vpc_network"] == services

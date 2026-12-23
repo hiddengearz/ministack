@@ -1939,6 +1939,21 @@ def _register_metadata(task_arn, cluster_arn, td, cdef, launch_type, env,
     return token
 
 
+def _volume_host_path(volume):
+    host = volume.get("Host") or volume.get("host") or {}
+    return host.get("SourcePath") or host.get("sourcePath")
+
+
+def _added_capabilities(cdef):
+    params = cdef.get("linuxParameters") or cdef.get("LinuxParameters") or {}
+    caps = params.get("Capabilities") or params.get("capabilities") or {}
+    return caps.get("Add") or caps.get("add") or []
+
+
+def _is_privileged(cdef):
+    return bool(cdef.get("privileged") or cdef.get("Privileged"))
+
+
 def _docker_mounts_from_taskdef(td, cdef, task_id, task_arn):
     vol_src = {}
     task_volumes = {}
@@ -1946,8 +1961,7 @@ def _docker_mounts_from_taskdef(td, cdef, task_id, task_arn):
         name = v.get("Name") or v.get("name")
         if not name:
             continue
-        host = v.get("Host") or v.get("host") or {}
-        vol_src[name] = host.get("SourcePath") or host.get("sourcePath")
+        vol_src[name] = _volume_host_path(v)
         if not vol_src[name] and v.keys() <= {"name", "Name", "host", "Host"}:
             task_volumes[name] = f"ministack-ecs-{task_id}-{index}"
     binds = []
@@ -1993,7 +2007,7 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
     """
     lp = cdef.get("linuxParameters") or cdef.get("LinuxParameters") or {}
     caps = lp.get("Capabilities") or lp.get("capabilities") or {}
-    cap_add = caps.get("Add") or caps.get("add") or []
+    cap_add = _added_capabilities(cdef)
     binds, mounts = _docker_mounts_from_taskdef(td, cdef, task_id, task_arn)
 
     # A task definition's runtimePlatform says which architecture its image is
@@ -2016,7 +2030,7 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
         name=f"ministack-ecs-{task_id[:8]}-{cdef['name']}",
         labels=_task_container_labels(td, task_arn, cluster_arn, cdef["name"]),
         command=cdef.get("command"),
-        privileged=bool(cdef.get("privileged") or cdef.get("Privileged")),
+        privileged=_is_privileged(cdef),
     )
     if check := cdef.get("healthCheck"):
         kwargs["healthcheck"] = {
@@ -3106,6 +3120,30 @@ def _startup_order(task, definitions, docker_client):
                 _startup_changed.wait_for(lambda: not _task_is_active(arn, task), timeout=0.1)
 
 
+def _host_access(td):
+    """What *td* asks for that Fargate refuses because it reaches the host, or None.
+
+    An isolated task shares the Docker host's kernel, so any of these would let it bypass the VPC rules.
+    https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-security-considerations.html
+    """
+    for volume in td.get("volumes") or []:
+        if _volume_host_path(volume):
+            return f"host volume {volume.get('name') or volume.get('Name')}"
+    for key in ("pidMode", "ipcMode"):
+        if td.get(key) == "host":
+            return f"{key} host"
+    for cdef in td.get("containerDefinitions") or []:
+        if _is_privileged(cdef):
+            return f"privileged container {cdef['name']}"
+        added = {str(cap).upper().removeprefix("CAP_") for cap in _added_capabilities(cdef)}
+        if added - {"SYS_PTRACE"}:
+            return f"Linux capabilities {', '.join(sorted(added - {'SYS_PTRACE'}))}"
+        params = cdef.get("linuxParameters") or cdef.get("LinuxParameters") or {}
+        if params.get("devices") or params.get("Devices"):
+            return f"host devices in container {cdef['name']}"
+    return None
+
+
 def _start_task_worker(task, td, container_overrides, docker_client):
     task_arn = task["taskArn"]
     task_id = task_arn.rsplit("/", 1)[-1]
@@ -3522,12 +3560,16 @@ def _launch_tasks(data, cluster_name, docker_client, token_key=None):
             config = (data.get("networkConfiguration") or {}).get("awsvpcConfiguration") or {}
             task["_vpc_groups"] = config.get("securityGroups") or []
         _tasks[task_arn] = task
-        if "_vpc_groups" in task and not docker_backed:
-            _fail_task_start(task, None, "ResourceInitializationError: VPC networking requires Docker")
+        if "_vpc_groups" in task:
+            refused = "VPC networking requires Docker" if not docker_backed else None
+            if host_access := _host_access(td):
+                refused = f"VPC networking does not allow {host_access}"
+            if refused:
+                _fail_task_start(task, None, "ResourceInitializationError: " + refused)
         if req_tags:
             _tags[task_arn] = list(req_tags)
         tasks.append(_sanitize(task))
-        if docker_backed:
+        if docker_backed and task["lastStatus"] != "STOPPED":
             worker_args.append((task, task_definition, container_overrides))
 
     if token_key and tasks:
