@@ -372,7 +372,8 @@ def test_ecr_token_principal(vpc, auth_enabled):
     from ministack.core.responses import get_account_id
     account = get_account_id()
     headers = {"authorization": f"AWS4-HMAC-SHA256 Credential={account}/20260101/us-east-1/ecr/aws4_request",
-               "x-amz-target": "AmazonEC2ContainerRegistry_V20150921.GetAuthorizationToken"}
+               "x-amz-target": "AmazonEC2ContainerRegistry_V20150921.GetAuthorizationToken",
+               "content-type": "application/x-amz-json-1.1"}
     status, data = request(vpc, "ecr.api", "api.ecr.us-east-1.amazonaws.com", "/",
                            policy("ecr:GetAuthorizationToken"), "POST", headers)
     assert status == 200
@@ -395,28 +396,21 @@ def test_unknown_resource_and_explicit_deny(vpc):
     assert request(vpc, "ec2", "ec2.us-east-1.amazonaws.com", "/?Action=DescribeUnknown", policy("*"))[0] == 403
 
 
-def test_one_meaning_per_request():
-    from ministack.core.vpc_gateway import _one_reading
-    form = {"content-type": "application/x-www-form-urlencoded"}
-    body = b"Action=GetQueueUrl&QueueName=a"
-    read = {"Action": ["GetQueueUrl"], "QueueName": ["a"]}
-    assert _one_reading("sqs", form, body, {}, read)
-    assert _one_reading("sqs", {}, b"", read, read)
-    # In both places, or in a body that is not declared as a form and so was not read.
-    assert not _one_reading("sqs", form, body, {"QueueName": ["b"]}, {**read, "QueueName": ["b"]})
-    assert not _one_reading("sqs", {}, b"QueueName=b", read, read)
-    # A target header doesn't stop a handler from reading the form body.
-    for service, target, kind, expected in [
-        ("sns", "AmazonSimpleNotificationService.ListTopics", "text/plain", False),
-        ("ec2", "AmazonEC2.DescribeVpcs", "application/x-amz-json-1.1", False),
-        ("sqs", "Other.GetQueueUrl", "application/x-amz-json-1.0", False),
-        ("sqs", "AmazonSQS.GetQueueUrl", "application/x-amz-json-1.0", True),
-        ("sts", "AWSSecurityTokenServiceV20110615.GetCallerIdentity", "text/plain", False),
-        ("logs", "Logs_20140328.PutLogEvents", "application/x-amz-json-1.1", True),
-    ]:
-        headers = {"x-amz-target": target, "content-type": kind}
-        assert _one_reading(service, headers, body, {}, {}) == expected
-    assert not _one_reading("monitoring", {**form, "smithy-protocol": "rpc-v2-cbor"}, body, {}, read)
+def test_json_request_has_one_meaning(vpc):
+    from ministack.core.vpc_gateway import _json_request
+    headers = {"x-amz-target": "Logs_20140328.FilterLogEvents", "content-type": "application/x-amz-json-1.1"}
+    assert _json_request(headers, b'{"logGroupName": "a"}')
+    assert not _json_request(headers, b'{"logGroupName": "a", "logGroupIdentifier": "b"}')
+    assert not _json_request(headers, b"logGroupName=a") and not _json_request(headers, b"[]")
+    assert not _json_request({**headers, "content-type": "text/plain"}, b"{}")
+    args = (vpc, "logs", "logs.us-east-1.amazonaws.com")
+    assert request(*args, "/?Action=DescribeLogGroups", None, "POST", headers)[0] == 403
+    assert request(vpc, "s3", "s3.us-east-1.amazonaws.com", "/b?prefix=a&prefix=b")[0] == 403
+
+
+@pytest.mark.parametrize("service", ["ec2", "sts", "sqs", "sns", "monitoring", "iam"])
+def test_other_services_are_not_served(vpc, service):
+    assert request(vpc, service, f"{service}.us-east-1.amazonaws.com", "/?Action=GetCallerIdentity")[0] == 403
 
 
 def test_signed_region_is_the_endpoints_own(vpc):

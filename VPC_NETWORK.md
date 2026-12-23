@@ -26,7 +26,8 @@ task when created.
   use one requester-managed ENI per selected subnet. The network namespace
   owns those addresses and accepts connections only on TCP 443. Logs,
   ECR API, ECR registry and API Gateway invocation have dedicated checks.
-  Other supported service names are listed in `ministack/core/vpc_endpoints.py`.
+  Only Logs, ECR, CodeArtifact, S3 and API Gateway invocation are served. An
+  endpoint for another service is recorded but gets no name or address in the VPC.
   MiniStack serves [ECR](https://docs.aws.amazon.com/AmazonECR/latest/userguide/vpc-endpoints.html) layer URLs through its registry endpoint. AWS stores image layers in S3. Set up both `ecr.api` and
   `ecr.dkr` to fetch layers.
 * [CodeArtifact](https://docs.aws.amazon.com/codeartifact/latest/ug/create-vpc-endpoints.html)
@@ -115,8 +116,8 @@ An unsigned request has `aws:PrincipalAccount` set to `anonymous`.
   A REST policy restricting `aws:SourceVpce` must allow the actual endpoint
   even with AUTH off. The `execute-api:/*` shorthand is supported. This
   does not change the public gateway path.
-* A request signed for another region is refused, as is a query-protocol
-  request with the same parameter in the query string and the body. An S3
+* A request signed for another region is refused. So is a
+  request that repeats a query parameter, except to API Gateway. An S3
   access point needs a policy that allows both the access point and its
   bucket. With a policy, address an access point by its alias.
 * ECR manifest reads use `BatchGetImage`, blob GET uses

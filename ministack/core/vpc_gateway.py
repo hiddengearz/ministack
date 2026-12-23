@@ -1,5 +1,6 @@
 # Copyright (c) 2026 MiniStack Contributors. SPDX-License-Identifier: MIT
 """Restricted ASGI entry point. Never passes through admin or fallback routes."""
+import json
 from functools import lru_cache
 from urllib.parse import parse_qs
 
@@ -46,25 +47,15 @@ def _in_region(headers, params):
     return not signed or extract_signed_region(headers, params) == get_region()
 
 
-# Services whose handler can read a form body, and the target header with which it reads JSON instead.
-_FORM_SERVICES = {"ec2": None, "sns": None, "sqs": "AmazonSQS.", "sts": "AWSSecurityTokenServiceV20110615.",
-                  "monitoring": "GraniteServiceVersion20100801."}
-
-
-def _one_reading(service, headers, body, query, params):
-    """Whether a query-protocol request has one meaning. Handlers merge the query string and the body in
-    different orders, so a parameter in both, or a body the policy check did not read, is refused."""
-    target, kind = headers.get("x-amz-target"), headers.get("content-type", "")
-    if target:
-        prefix = _FORM_SERVICES.get(service, "")
-        # Without its own prefix and a JSON type, a handler can fall back to the form body.
-        return prefix == "" or bool(prefix) and target.startswith(prefix) and kind.startswith("application/x-amz-json")
-    form = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True) if body else {}
-    if "Action" not in query and "Action" not in form:
-        return True
-    if "cbor" in kind or "cbor" in headers.get("smithy-protocol", ""):
+def _json_request(headers, body):
+    """A JSON protocol request that names its resource once."""
+    if not headers.get("x-amz-target") or not headers.get("content-type", "").startswith("application/x-amz-json-1."):
         return False
-    return not form.keys() & query.keys() and {**form, **query} == params
+    try:
+        data = json.loads(body or b"{}")
+    except ValueError:
+        return False
+    return isinstance(data, dict) and not {"logGroupName", "logGroupIdentifier"} <= data.keys()
 
 
 def allows(doc, key, checks, *, verify=False):
@@ -114,36 +105,29 @@ def allows(doc, key, checks, *, verify=False):
 # Accept that sentinel only for known unscoped operations.
 _GLOBAL = {
     "s3:ListAllMyBuckets", "logs:DescribeLogGroups", "logs:DescribeResourcePolicies",
-    "ecr:GetAuthorizationToken", "ecr:DescribeRepositories", "sts:GetCallerIdentity",
-    "codeartifact:ListDomains", "codeartifact:ListRepositories", "sqs:ListQueues",
-    "sns:ListTopics", "kms:ListKeys", "lambda:ListFunctions", "secretsmanager:ListSecrets",
-    "ssm:DescribeParameters", "kinesis:ListStreams", "events:ListEventBuses",
-    "cloudwatch:PutMetricData", "cloudwatch:ListMetrics",
+    "ecr:GetAuthorizationToken", "ecr:DescribeRepositories",
+    "codeartifact:ListDomains", "codeartifact:ListRepositories",
 }
 
 
 @lru_cache(maxsize=32)
 def _operations(service):
     from ministack.core.iam_actions import _load_botocore_model
-    model = _load_botocore_model("cloudwatch" if service == "monitoring" else service)
+    model = _load_botocore_model(service)
     return frozenset((model or {}).get("operations", {}))
 
 
-def service_allowed(service, method, path, headers, body, params, query=None):
+def service_allowed(service, method, path, headers, body, params):
     from ministack.core import iam_actions as actions
     from ministack.services import s3
 
     doc = (iam_evaluator.request_endpoint.get() or {}).get("PolicyDocument")
     if doc is None or doc == "":
         return True
-    if headers.get("x-amz-target") and "Action" in params:
-        return False
-    if service not in ("s3", "lambda", "codeartifact") and not _one_reading(service, headers, body, query or {}, params):
-        return False
     action = actions.extract_iam_action(service, method, path, headers, body, params)
-    # Query and JSON operation names originate on the wire. REST actions
+    # JSON operation names originate on the wire. REST actions
     # already come from method/path mappings and can differ from SDK names.
-    if not action or (service not in ("s3", "lambda") and action.partition(":")[2] not in _operations(service)):
+    if not action or (service != "s3" and action.partition(":")[2] not in _operations(service)):
         return False
     region, account = get_region(), get_account_id()
     resource = actions.extract_resource_arn(service, method, path, headers, body, params, region, account)
@@ -152,7 +136,7 @@ def service_allowed(service, method, path, headers, body, params, query=None):
         resource = f"arn:aws:codeartifact:{region}:{account}:domain/{domain}" if domain else None
     if action == "codeartifact:GetRepositoryEndpoint" and ":repository/" not in resource:
         return False
-    if resource == "*" and action not in _GLOBAL and not action.startswith("ec2:Describe"):
+    if resource == "*" and action not in _GLOBAL:
         return False
     checks = [(action, resource)]
     if service == "s3":
@@ -163,10 +147,6 @@ def service_allowed(service, method, path, headers, body, params, query=None):
         checks.extend(actions.s3_additional_checks(method, path, merged, body, params))
     elif action == "codeartifact:GetAuthorizationToken":
         checks.append(("sts:GetServiceBearerToken", "*"))
-    elif service == "ssm":
-        checks.extend((action, arn) for arn in actions.ssm_parameter_arns(action.split(":")[1], body, region, account))
-    elif service == "events":
-        checks.extend((action, arn) for arn in actions.eventbridge_resource_arns(body, region, account))
     return allows(doc, extract_access_key_id(headers, params), checks)
 
 
@@ -208,8 +188,10 @@ async def _route(ep, method, path, headers, body, params, request_id, raw_path, 
         return DENIED
     if not _in_region(headers, params):
         return DENIED
+    if service != "execute-api" and any(len(values) > 1 for values in params.values()):
+        return DENIED  # The check and the handler could each pick another value.
     if service in ("logs", "ecr.api"):
-        if path != "/" or method != "POST" or not headers.get("x-amz-target"):
+        if path != "/" or method != "POST" or params or not _json_request(headers, body):
             return DENIED
     elif service in ("execute-api", "s3", "ecr.dkr", "codeartifact.api", "codeartifact.repositories") and headers.get("x-amz-target"):
         return DENIED
