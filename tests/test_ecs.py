@@ -5608,6 +5608,38 @@ def test_ecs_docker_container_limits():
                                "init", "cap_drop", "tmpfs", "mounts", "volumes"}
 
 
+@pytest.mark.parametrize("effect,tag,allowed", [
+    ("Allow", None, True), ("Deny", None, False), (None, None, False), ("Allow", "blocked", False)])
+def test_ecs_environment_file_in_another_account(monkeypatch, effect, tag, allowed):
+    from ministack.core.responses import request_scope
+    from ministack.services import iam, s3
+    monkeypatch.setattr("ministack.app.AUTH", True)
+    ours, theirs = "111111111111", "222222222222"
+    bucket, role = "env-" + uuid.uuid4().hex[:12], "files-" + uuid.uuid4().hex[:12]
+    role_arn, arn = f"arn:aws:iam::{ours}:role/{role}", f"arn:aws:s3:::{bucket}"
+    allow = {"Effect": "Allow", "Action": "s3:*", "Resource": [arn, arn + "/*"]}
+    statements = [{**allow, "Principal": {"AWS": f"arn:aws:iam::{ours}:root"}}] if effect else []
+    if effect == "Deny":
+        statements.append({**allow, "Effect": "Deny", "Principal": {"AWS": role_arn}})
+    statements.append({"Effect": "Deny", "Principal": "*", "Action": "s3:GetObject", "Resource": arn + "/*",
+                       "Condition": {"StringEquals": {"s3:ExistingObjectTag/state": "blocked"}}})
+    try:
+        with request_scope(theirs, "us-east-1"):
+            s3._create_bucket(bucket, b"", {})
+            s3._put_object(bucket, "a.env", b"A=1", {"x-amz-tagging": f"state={tag}"} if tag else {})
+            s3._bucket_policies[bucket] = json.dumps({"Statement": statements})
+        with request_scope(ours, "us-east-1"):
+            iam._roles[role] = {"RoleName": role, "Arn": role_arn, "AttachedPolicies": [],
+                                "InlinePolicies": {"read": json.dumps({"Statement": [allow]})}}
+            assert ecs_service._execution_role_can_read(role_arn, bucket, "a.env") is allowed
+    finally:
+        with request_scope(theirs, "us-east-1"):
+            s3._delete_object(bucket, "a.env", {})
+            s3._delete_bucket(bucket)
+        with request_scope(ours, "us-east-1"):
+            iam._roles.pop(role, None)
+
+
 @requires_ecs_docker
 @pytest.mark.data_plane
 @pytest.mark.parametrize("read_only", [False, True])
