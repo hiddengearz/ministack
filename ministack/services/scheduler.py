@@ -676,9 +676,9 @@ def _is_event_bus_arn(arn):
     return spec.service == "events" and spec.resource.startswith("event-bus/")
 
 
-def _call_sdk(arn, params, role_arn):
+def _call_sdk(arn, params, role_arn, group):
     from ministack import app
-    from ministack.services import iam, stepfunctions, sts
+    from ministack.services import eventbridge, iam, stepfunctions, sts
 
     status = 0
 
@@ -688,7 +688,10 @@ def _call_sdk(arn, params, role_arn):
             body = body.encode()
         if app.AUTH:
             role = iam._roles.get(role_arn.rsplit("/", 1)[-1])
-            if not role or role["Arn"] != role_arn:
+            # AWS gives the schedule group's ARN as aws:SourceArn, not the schedule's.
+            source = {"Arn": f"arn:aws:scheduler:{get_region()}:{get_account_id()}:schedule-group/{group}"}
+            if (not role or role["Arn"] != role_arn
+                    or not eventbridge._events_may_assume(role, source, "scheduler.amazonaws.com")):
                 raise PermissionError(role_arn)
             principal, _ = sts._assumed_role_arn(role_arn, new_uuid())
             key = iam._gen_session_access_key()
@@ -727,7 +730,7 @@ def _invoke_universal(sched, scheduled, started, attempt=1):
                .replace("<aws.scheduler.scheduled-time>", timestamp)
                .replace("<aws.scheduler.execution-id>", execution_id)
                .replace("<aws.scheduler.attempt-number>", str(attempt)))
-    failure = _call_sdk(arn, json.loads(payload), target["RoleArn"])
+    failure = _call_sdk(arn, json.loads(payload), target["RoleArn"], sched["GroupName"])
     if not failure:
         return
     code, message, retryable = failure
@@ -753,7 +756,7 @@ def _invoke_universal(sched, scheduled, started, attempt=1):
         if not queue or _call_sdk(_UNIVERSAL_PREFIX + "sqs:sendMessage", {
             "QueueUrl": queue["url"], "MessageBody": payload,
             "MessageAttributes": {k: {"DataType": "String", "StringValue": v} for k, v in attributes.items()},
-        }, target["RoleArn"]):
+        }, target["RoleArn"], sched["GroupName"]):
             logger.warning("Scheduler delivery to dead-letter queue %s failed", dlq)
 
 
@@ -769,9 +772,12 @@ def _tick_schedules():
     try:
         for execution_id, (due, sched, scheduled, started, attempt) in list(_pending_retries.items()):
             if due <= now and _pending_retries.pop(execution_id, None):
-                scope = parse_arn(sched["Arn"])
-                with request_scope(scope.account_id, scope.region):
-                    _invoke_universal(sched, scheduled, started, attempt)
+                try:
+                    scope = parse_arn(sched["Arn"])
+                    with request_scope(scope.account_id, scope.region):
+                        _invoke_universal(sched, scheduled, started, attempt)
+                except Exception:
+                    logger.exception("Scheduler retry failed for %s", sched["Arn"])
         for state_key, sched in list(_schedules._data.items()):
             account_id, region, key = state_key
             if sched.get("State") != "ENABLED":
