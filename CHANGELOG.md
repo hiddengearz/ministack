@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **API Gateway — custom API IDs** — REST and HTTP APIs now answer requests on their invoke hostnames when the `ms-custom-id` tag sets a valid hostname label, including one with hyphens.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
