@@ -5586,3 +5586,221 @@ def test_ecs_task_credentials_plain_http_listener():
             assert exc.value.code == 404
     finally:
         imds.unregister_task_credentials(cred_id)
+
+
+@pytest.fixture
+def lifecycle_task(monkeypatch):
+    containers = {}
+    stopped = []
+    restarted = []
+
+    def launch(image, kwargs):
+        name = kwargs["labels"]["com.amazonaws.ecs.container-name"]
+        container = _version_probe_container(name)
+        container.kwargs = kwargs
+        state = container.attrs["State"] = {"Health": {"Status": "starting"}, "ExitCode": 0}
+        container.wait = lambda: {"StatusCode": state["ExitCode"]}
+
+        def start():
+            restarted.append(name)
+            container.status = "running"
+
+        def stop(timeout):
+            if container.status != "exited":
+                stopped.append((name, timeout))
+            container.status = "exited"
+
+        container.start = start
+        container.stop = stop
+        containers[name] = container
+        return container
+
+    engine, client = _fake_docker_recorder(launch)
+    engine.get = containers.__getitem__
+    engine.list = lambda **kwargs: list(containers.values())
+    client.images = SimpleNamespace(get=lambda image: SimpleNamespace(
+        attrs={"Config": {"Healthcheck": {"Test": ["CMD", "false"]}} if image == "inherited" else {}}))
+    monkeypatch.setattr(ecs_service, "_get_docker", lambda: client)
+    cluster = f"lifecycle-{uuid.uuid4().hex[:8]}"
+    task = SimpleNamespace(containers=containers, stopped=stopped, restarted=restarted)
+
+    def run(*definitions):
+        ecs_service._register_task_definition({
+            "family": cluster,
+            "containerDefinitions": [{"image": "plain", **c} for c in definitions],
+        })
+        response = ecs_service._run_task({"cluster": cluster, "taskDefinition": cluster})
+        arn = json.loads(response[2])["tasks"][0]["taskArn"]
+        task.describe = lambda: json.loads(ecs_service._describe_tasks(
+            {"cluster": cluster, "tasks": [arn]})[2])["tasks"][0]
+        task.stop = lambda: ecs_service._stop_task({"cluster": cluster, "task": arn})
+        task.record = ecs_service._tasks[arn]
+        return task
+
+    yield run
+    if hasattr(task, "stop"):
+        task.stop()
+
+
+_CHECK = {"command": ["CMD", "true"]}
+
+
+def test_ecs_lifecycle_health(lifecycle_task):
+    check = {"command": ["CMD-SHELL", "exit 0"], "interval": 5, "timeout": 2,
+             "retries": 1, "startPeriod": 12}
+    task = lifecycle_task({"name": "app", "healthCheck": _CHECK},
+                          {"name": "db", "healthCheck": check},
+                          {"name": "side", "healthCheck": _CHECK, "essential": False},
+                          {"name": "other", "image": "inherited"})
+    _wait_until(lambda: task.describe()["lastStatus"] == "RUNNING")
+    containers = task.containers
+    assert containers["app"].kwargs["healthcheck"] == {
+        "test": ["CMD", "true"], "interval": 30_000_000_000, "timeout": 5_000_000_000,
+        "retries": 3, "start_period": 0}
+    assert containers["db"].kwargs["healthcheck"] == {
+        "test": check["command"], "interval": 5_000_000_000, "timeout": 2_000_000_000,
+        "retries": 1, "start_period": 12_000_000_000}
+    assert containers["other"].kwargs["healthcheck"]["test"] == ["NONE"]
+    for name in ("app", "side", "other"):
+        containers[name].attrs["State"]["Health"]["Status"] = "unhealthy"
+    _wait_until(lambda: task.describe()["healthStatus"] == "UNHEALTHY")
+    assert task.describe()["lastStatus"] == "RUNNING"
+    containers["app"].attrs["State"]["Health"]["Status"] = "healthy"
+    _wait_until(lambda: task.describe()["healthStatus"] == "UNKNOWN")
+    containers["db"].attrs["State"]["Health"]["Status"] = "healthy"
+    _wait_until(lambda: task.describe()["healthStatus"] == "HEALTHY")
+    assert [c["healthStatus"] for c in task.describe()["containers"]] == [
+        "HEALTHY", "HEALTHY", "UNHEALTHY", "UNKNOWN"]
+
+
+def _depends(name, condition):
+    return {"containerName": name, "condition": condition}
+
+
+def test_ecs_lifecycle_dependencies(lifecycle_task):
+    task = lifecycle_task(
+        {"name": "app", "dependsOn": [_depends("db", "HEALTHY"), _depends("init", "SUCCESS")],
+         "stopTimeout": 7},
+        {"name": "init", "essential": False, "dependsOn": [_depends("setup", "COMPLETE")]},
+        {"name": "db", "healthCheck": _CHECK},
+        {"name": "setup", "essential": False},
+        {"name": "side", "dependsOn": [_depends("db", "START")]})
+    c = task.containers
+    _wait_until(lambda: "side" in c)
+    assert set(c) == {"db", "setup", "side"}
+    assert task.describe()["lastStatus"] == "ACTIVATING"
+    c["setup"].attrs["State"]["ExitCode"] = 3
+    c["setup"].status = "exited"
+    _wait_until(lambda: "init" in c)
+    c["init"].status = "exited"
+    _wait_until(lambda: task.describe()["containers"][1].get("exitCode") == 0)
+    assert "app" not in c
+    c["db"].attrs["State"]["Health"]["Status"] = "healthy"
+    _wait_until(lambda: task.describe()["lastStatus"] == "RUNNING")
+    assert task.describe()["containers"][3]["exitCode"] == 3
+    task.stop()
+    assert task.stopped == [("app", 7), ("side", 30), ("db", 30)]
+
+
+@pytest.mark.parametrize("event", ["nonzero", "unhealthy", "timeout", "essential", "stop", "reset"])
+def test_ecs_lifecycle_wait(lifecycle_task, event):
+    condition = "SUCCESS" if event == "nonzero" else "HEALTHY"
+    task = lifecycle_task(
+        {"name": "app", "dependsOn": [_depends("init", condition)]},
+        {"name": "init", "essential": False, "healthCheck": _CHECK,
+         "startTimeout": 2 if event == "timeout" else 120},
+        {"name": "worker"})
+    c = task.containers
+    _wait_until(lambda: "worker" in c)
+    assert "app" not in c
+    if event == "nonzero":
+        c["init"].attrs["State"]["ExitCode"] = 1
+        c["init"].status = "exited"
+    elif event == "unhealthy":
+        c["init"].attrs["State"]["Health"]["Status"] = "unhealthy"
+    elif event == "essential":
+        c["worker"].status = "exited"
+    elif event == "stop":
+        task.stop()
+    elif event == "reset":
+        ecs_service.reset()
+    _wait_until(lambda: all(handle.removed for handle in c.values()), timeout=4 if event == "timeout" else 1)
+    assert "app" not in c
+    if event != "reset":
+        assert task.describe()["lastStatus"] == "STOPPED"
+        assert task.describe()["stopCode"] == {
+            "essential": "EssentialContainerExited", "stop": "UserInitiated"
+        }.get(event, "TaskFailedToStart")
+
+
+@pytest.mark.parametrize("update", [
+    {"dependsOn": [_depends("missing", "START")]},
+    {"dependsOn": [_depends("other", "START")]},
+    {"dependsOn": [_depends("plain", "HEALTHY")]},
+    {"dependsOn": [_depends("plain", "SUCCESS")]},
+    {"healthCheck": {**_CHECK, "interval": 4}},
+    {"healthCheck": {**_CHECK, "timeout": 61}},
+    {"healthCheck": {**_CHECK, "retries": 0}},
+    {"healthCheck": {**_CHECK, "startPeriod": 301}},
+    {"healthCheck": {"command": ["true"]}},
+    {"restartPolicy": {"enabled": True, "restartAttemptPeriod": 59}},
+    {"restartPolicy": {"enabled": True, "ignoredExitCodes": list(range(51))}},
+])
+def test_ecs_lifecycle_invalid_definition(ecs, update):
+    with pytest.raises(ClientError) as exc:
+        ecs.register_task_definition(family="invalid-lifecycle", containerDefinitions=[
+            {"name": "app", "image": "plain", **update},
+            {"name": "other", "image": "plain", "dependsOn": [_depends("app", "START")]},
+            {"name": "plain", "image": "plain"}])
+    assert exc.value.response["Error"]["Code"] == "ClientException"
+
+
+@pytest.mark.parametrize("policy,finish,code", [
+    ({"ignoredExitCodes": [9]}, "00:05:00", 9),
+    ({"restartAttemptPeriod": 60}, "00:00:59", 0),
+])
+def test_ecs_lifecycle_restart(lifecycle_task, policy, finish, code):
+    task = lifecycle_task({"name": "app", "restartPolicy": {"enabled": True, **policy}})
+    _wait_until(lambda: task.describe()["lastStatus"] == "RUNNING")
+    app = task.containers["app"]
+    state = app.attrs["State"]
+    state.update(StartedAt="2026-01-01T00:00:00Z",
+                 FinishedAt="2026-01-01T00:01:00Z" if code == 0 else "2026-01-01T00:05:00Z",
+                 ExitCode=0)
+    app.status = "exited"
+    _wait_until(lambda: task.restarted or task.record["lastStatus"] == "STOPPED")
+    assert task.restarted == ["app"]
+    assert task.describe()["lastStatus"] == "RUNNING"
+    state.update(FinishedAt=f"2026-01-01T{finish}Z", ExitCode=code)
+    app.status = "exited"
+    _wait_until(lambda: task.describe()["lastStatus"] == "STOPPED")
+    assert task.describe()["containers"][0]["exitCode"] == code
+    assert task.restarted == ["app"]
+
+
+@requires_ecs_docker
+@pytest.mark.data_plane
+def test_ecs_lifecycle_docker_health(ecs):
+    cluster = f"health-{uuid.uuid4().hex[:8]}"
+    ecs.create_cluster(clusterName=cluster)
+    ecs.register_task_definition(family=cluster, containerDefinitions=[
+        {"name": "app", "image": "alpine:latest", "command": ["sleep", "60"], "stopTimeout": 2,
+         "dependsOn": [_depends("db", "HEALTHY")]},
+        {"name": "db", "image": "alpine:latest", "command": ["sleep", "60"], "stopTimeout": 2,
+         "healthCheck": {"command": ["CMD-SHELL", "true"], "interval": 5, "retries": 1}},
+    ])
+    arn = ecs.run_task(cluster=cluster, taskDefinition=cluster)["tasks"][0]["taskArn"]
+
+    def describe():
+        return ecs.describe_tasks(cluster=cluster, tasks=[arn])["tasks"][0]
+
+    try:
+        _wait_until(lambda: describe()["lastStatus"] in ("RUNNING", "STOPPED"), timeout=20)
+        task = describe()
+        assert task["lastStatus"] == "RUNNING"
+        assert task["healthStatus"] == "HEALTHY"
+        assert [c["healthStatus"] for c in task["containers"]] == ["UNKNOWN", "HEALTHY"]
+    finally:
+        ecs.stop_task(cluster=cluster, task=arn)
+        ecs.deregister_task_definition(taskDefinition=f"{cluster}:1")
+        ecs.delete_cluster(cluster=cluster)

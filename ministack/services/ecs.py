@@ -44,6 +44,7 @@ import threading
 import time
 import uuid
 from collections import Counter
+from graphlib import CycleError, TopologicalSorter
 
 from ministack.core import container_reaper, emulated_hosts
 from ministack.core.arn import ArnParseError, parse_arn
@@ -138,7 +139,7 @@ def _live_container_ids():
     for _key, task in _tasks.all_items():
         if task.get("lastStatus") == "STOPPED":
             continue
-        for cid in [*(task.get("_docker_ids") or []), *(task.get("_net_holder_ids") or []),
+        for cid in [*(task.get("_docker_ids") or {}).values(), *(task.get("_net_holder_ids") or []),
                     task.get("_pause_id"), task.get("_credentials_container_id")]:
             if cid:
                 ids.add(cid)
@@ -663,6 +664,43 @@ def _recount_cluster(cluster_name):
 # Task Definitions
 # ---------------------------------------------------------------------------
 
+def _valid_container_settings(definitions, fargate):
+    by_name = {c["name"]: c for c in definitions}
+    graph = TopologicalSorter()
+    for c in definitions:
+        if "healthCheck" in c:
+            check = c["healthCheck"]
+            command = check.get("command", [])
+            if len(command) < 2 or command[0] not in ("CMD", "CMD-SHELL"):
+                return False
+            for field, low, high in (("interval", 5, 300), ("timeout", 2, 60),
+                                     ("retries", 1, 10), ("startPeriod", 0, 300)):
+                if field in check and not low <= check[field] <= high:
+                    return False
+        if "restartPolicy" in c:
+            policy = c["restartPolicy"]
+            if ("enabled" not in policy or len(policy.get("ignoredExitCodes", [])) > 50
+                    or not 60 <= policy.get("restartAttemptPeriod", 300) <= 1800):
+                return False
+        if fargate and "startTimeout" in c and not 2 <= c["startTimeout"] <= 120:
+            return False
+        for dep in c.get("dependsOn", []):
+            target = by_name.get(dep.get("containerName"))
+            condition = dep.get("condition")
+            if not target or condition not in ("START", "COMPLETE", "SUCCESS", "HEALTHY"):
+                return False
+            if condition == "HEALTHY" and not target.get("healthCheck"):
+                return False
+            if condition in ("COMPLETE", "SUCCESS") and target["essential"]:
+                return False
+            graph.add(c["name"], target["name"])
+    try:
+        graph.prepare()
+    except CycleError:
+        return False
+    return True
+
+
 def _register_task_definition(data):
     family = data.get("family")
     if not family:
@@ -681,6 +719,9 @@ def _register_task_definition(data):
                 f"Container definition {idx} ({cdef['name']}): image is required.", 400)
         cdef.setdefault("cpu", 0)
         cdef.setdefault("essential", True)
+
+    if not _valid_container_settings(container_defs, "FARGATE" in data.get("requiresCompatibilities", [])):
+        return error_response_json("ClientException", "", 400)
 
     rev = _next_task_def_revision(family)
     td_key = f"{family}:{rev}"
@@ -1964,6 +2005,14 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
         command=cdef.get("command"),
         privileged=bool(cdef.get("privileged") or cdef.get("Privileged")),
     )
+    if check := cdef.get("healthCheck"):
+        kwargs["healthcheck"] = {
+            "test": check["command"],
+            "interval": check.get("interval", 30) * 1_000_000_000,
+            "timeout": check.get("timeout", 5) * 1_000_000_000,
+            "retries": check.get("retries", 3),
+            "start_period": check.get("startPeriod", 0) * 1_000_000_000,
+        }
     if cdef.get("entryPoint"):
         kwargs["entrypoint"] = cdef["entryPoint"]
     if cdef.get("user"):
@@ -2333,7 +2382,8 @@ def _remove_docker_container(docker_client, container_or_id):
         except Exception:
             return
     try:
-        container.stop(timeout=5)
+        if getattr(container, "status", None) != "exited":
+            container.stop(timeout=5)
     except Exception:
         pass
     try:
@@ -2348,13 +2398,15 @@ def _remove_docker_container(docker_client, container_or_id):
 def _cleanup_task_resources(task, docker_client, extra_container=None):
     task_arn = task.get("taskArn", "")
     with resource_lock("ecs-task", task_arn):
-        docker_ids = list(task.get("_docker_ids") or [])
+        docker_ids = list((task.get("_docker_ids") or {}).values())
+        if task.get("_has_dependencies"):
+            docker_ids.reverse()
         metadata_tokens = list(task.get("_metadata_tokens") or [])
         pause_id = task.pop("_pause_id", None)
         credentials_id = task.pop("_credentials_id", None)
         credentials_container_id = task.pop("_credentials_container_id", None)
         net_holder_ids = task.pop("_net_holder_ids", None) or []
-        task["_docker_ids"] = []
+        task["_docker_ids"] = {}
         task["_metadata_tokens"] = []
 
     for token in metadata_tokens:
@@ -2413,6 +2465,8 @@ def _mark_task_stopped(task_arn, task, reason, stop_code, exit_code=None):
             if exit_code is not None and container.get("exitCode") is None:
                 container["exitCode"] = exit_code
 
+    with _startup_changed:
+        _startup_changed.notify_all()
     ecs_metadata.set_task_status(
         task_arn, known_status="STOPPED", desired_status="STOPPED"
     )
@@ -2514,7 +2568,7 @@ def _attach_started_container(task, container, index, metadata_token, ecs_networ
     with resource_lock("ecs-task", task_arn):
         if not _task_is_active(task_arn, task):
             return False
-        task.setdefault("_docker_ids", []).append(container_id)
+        task.setdefault("_docker_ids", {})[index] = container_id
         if index < len(task.get("containers", [])):
             task["containers"][index]["runtimeId"] = container_id[:12]
             task["containers"][index]["lastStatus"] = "RUNNING"
@@ -2665,13 +2719,26 @@ def _load_held_image(docker_client, image, platform, principal_arn=None):
 def _run_docker_container(
         docker_client, cdef, run_kwargs, *, refresh_image=False, allow_cached=True,
         cache_image=None, fallback_image=None, auth_config=None, execution_role=None, copies=None):
-    def launch(image):
+    def launch(image, local=None):
+        kwargs = run_kwargs
+        images = getattr(docker_client, "images", None)
+        if "healthcheck" not in kwargs and hasattr(images, "get"):
+            from docker.errors import ImageNotFound
+            if local is None:
+                try:
+                    local = images.get(image)
+                except ImageNotFound:
+                    local = images.pull(image, platform=kwargs.get("platform"))
+            config = getattr(local, "attrs", {}).get("Config") or {}
+            test = (config.get("Healthcheck") or {}).get("Test")
+            if test and test[0] in ("CMD", "CMD-SHELL"):
+                kwargs = dict(kwargs, healthcheck={"test": ["NONE"]})
         if not copies:
-            return docker_client.containers.run(image, **run_kwargs)
+            return docker_client.containers.run(image, **kwargs)
         # Files to place before the entrypoint runs (the gateway's trust files): create, copy, start.
         from ministack.services import lambda_svc
 
-        container = docker_client.containers.create(image=image, **run_kwargs)
+        container = docker_client.containers.create(image=image, **kwargs)
         try:
             for target, source in copies:
                 lambda_svc._docker_cp_file(container, source, target)
@@ -2689,6 +2756,7 @@ def _run_docker_container(
         if held:
             return launch(held)
         create_image = cdef["image"]
+        pulled = None
         if refresh_image:
             try:
                 pull_kwargs = {"platform": run_kwargs["platform"]} if run_kwargs.get("platform") else {}
@@ -2712,14 +2780,14 @@ def _run_docker_container(
                     if not candidate:
                         continue
                     try:
-                        docker_client.images.get(candidate)
+                        pulled = docker_client.images.get(candidate)
                     except ImageNotFound:
                         continue
                     create_image = candidate
                     break
                 else:
                     raise _ImagePullError(str(exc)) from exc
-        return launch(create_image)
+        return launch(create_image, pulled)
 
     container = None
     try:
@@ -2784,6 +2852,55 @@ def _fail_task_start(task, docker_client, reason):
         _cleanup_task_resources(task, docker_client)
 
 
+_startup_changed = threading.Condition()
+
+
+def _startup_order(task, definitions, docker_client):
+    if not task.get("_has_dependencies"):
+        yield from enumerate(definitions)
+        return
+
+    arn = task["taskArn"]
+    started = {}
+    deadlines = {}
+    pending = dict(enumerate(definitions))
+    while pending and _task_is_active(arn, task):
+        _maybe_mark_stopped(task, docker_client)
+        if not _task_is_active(arn, task):
+            return
+        progress = False
+        for index, cdef in list(pending.items()):
+            ready = True
+            for dep in cdef.get("dependsOn", []):
+                name, condition = dep["containerName"], dep["condition"]
+                if name not in started:
+                    ready = False
+                    continue
+                container = started[name]
+                exited = container["lastStatus"] == "STOPPED"
+                health = container["healthStatus"]
+                if condition == "START" or (condition == "HEALTHY" and health == "HEALTHY" and not exited):
+                    continue
+                if exited and (condition == "COMPLETE" or (condition == "SUCCESS" and container["exitCode"] == 0)):
+                    continue
+                if (exited or (condition == "HEALTHY" and health == "UNHEALTHY")
+                        or (name in deadlines and time.monotonic() >= deadlines[name])):
+                    logger.warning("ECS: %s cannot start: %s did not become %s", cdef["name"], name, condition)
+                    _fail_task_start(task, docker_client, "")
+                    return
+                ready = False
+            if ready:
+                yield index, cdef
+                started[cdef["name"]] = task["containers"][index]
+                if "startTimeout" in cdef:
+                    deadlines[cdef["name"]] = time.monotonic() + cdef["startTimeout"]
+                del pending[index]
+                progress = True
+        if not progress:
+            with _startup_changed:
+                _startup_changed.wait_for(lambda: not _task_is_active(arn, task), timeout=0.1)
+
+
 def _start_task_worker(task, td, container_overrides, docker_client):
     task_arn = task["taskArn"]
     task_id = task_arn.rsplit("/", 1)[-1]
@@ -2836,7 +2953,7 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             _cleanup_task_resources(task, docker_client)
             return
 
-    for i, cdef in enumerate(td.get("containerDefinitions", [])):
+    for i, cdef in _startup_order(task, td["containerDefinitions"], docker_client):
         with resource_lock("ecs-task", task_arn):
             active = _task_is_active(task_arn, task)
         if not active:
@@ -2938,6 +3055,8 @@ def _start_task_worker(task, td, container_overrides, docker_client):
                              task_arn.split(":")[4], hosts_mapped)
         _start_awslogs_forwarder(container, effective_cdef, task_id)
 
+    if task.get("_has_dependencies") and not _task_is_active(task_arn, task):
+        return
     if not _mark_task_running(task_arn, task):
         _cleanup_task_resources(task, docker_client)
 
@@ -3105,7 +3224,10 @@ def _run_task(data):
             "tags": req_tags,
             "healthStatus": "UNKNOWN",
             "ephemeralStorage": td.get("ephemeralStorage", {"sizeInGiB": 20}),
-            "_docker_ids": [],
+            "_docker_ids": {},
+            "_has_dependencies": any(c.get("dependsOn") for c in td["containerDefinitions"]),
+            "_health_checks": [i for i, c in enumerate(td["containerDefinitions"]) if c.get("healthCheck")],
+            "_restart_policies": [c.get("restartPolicy", {}) for c in td["containerDefinitions"]],
             "_deployment_id": deployment_id,
             # Metadata-only tasks have no asynchronous startup window.
             "_startup_stable": not docker_backed,
@@ -3179,11 +3301,13 @@ def _record_stop_exit_codes(task, docker_client):
     it handles SIGTERM. Without a Docker container the code stays 0."""
     task_arn = task.get("taskArn", "")
     with resource_lock("ecs-task", task_arn):
-        docker_ids = list(task.get("_docker_ids") or [])
+        docker_ids = dict(task.get("_docker_ids") or {})
         timeouts = list(task.get("_container_stop_timeouts") or [])
-    for index, container in enumerate(task.get("containers", [])):
+    order = reversed(docker_ids) if task.get("_has_dependencies") else range(len(task["containers"]))
+    for index in order:
+        container = task["containers"][index]
         code = 0
-        if docker_client and index < len(docker_ids):
+        if docker_client and index in docker_ids:
             try:
                 handle = docker_client.containers.get(docker_ids[index])
                 handle.stop(timeout=timeouts[index] if index < len(timeouts) else 30)
@@ -3220,69 +3344,91 @@ def _describe_tasks(data):
     return json_response({"tasks": result, "failures": failures})
 
 
+def _restart_allowed(policy, state, exit_code):
+    if not policy.get("enabled") or exit_code in policy.get("ignoredExitCodes", []):
+        return False
+
+    def timestamp(value):
+        # Docker reports nanoseconds. Python 3.10 accepts only 3 or 6 fractional digits.
+        return _epoch(re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), value))
+
+    try:
+        duration = timestamp(state["FinishedAt"]) - timestamp(state["StartedAt"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return duration >= policy.get("restartAttemptPeriod", 300)
+
+
 def _maybe_mark_stopped(task, docker_client=None):
-    """Reflect an essential container exit in the task lifecycle.
-
-    ECS stops the task when an essential container exits; a non-essential
-    container can exit without taking its task down.  Docker has no ECS task
-    primitive, so inspect each container and map that outcome back to the ECS
-    task and container fields.
-    """
-    task_arn = task.get("taskArn", "")
+    task_arn = task["taskArn"]
     with resource_lock("ecs-task", task_arn):
-        if (not _task_is_active(task_arn, task)
-                or task.get("lastStatus") != "RUNNING"
-                or not task.get("_docker_ids")):
+        activating = task["lastStatus"] == "ACTIVATING" and task.get("_has_dependencies")
+        if (not _task_is_active(task_arn, task) or task.get("_inspecting")
+                or not (activating or task["lastStatus"] == "RUNNING") or not task.get("_docker_ids")):
             return
-        docker_ids = list(task["_docker_ids"])
-        essentials = list(task.get("_container_essentials") or [])
+        docker_ids = list(task["_docker_ids"].items())
+        # A DescribeTasks poll and the watcher must not both restart the same exit.
+        task["_inspecting"] = True
+    try:
+        _inspect_containers(task, docker_client or _get_docker(), docker_ids)
+    finally:
+        with resource_lock("ecs-task", task_arn):
+            task.pop("_inspecting", None)
 
-    docker_client = docker_client or _get_docker()
-    if not docker_client:
-        return
 
-    all_stopped = True
-    exit_code = 0
+def _inspect_containers(task, docker_client, docker_ids):
+    arn = task["taskArn"]
+    checks = task.get("_health_checks", [])
+    essentials = task["_container_essentials"]
+    containers = task["containers"]
     essential_exited = False
-    for index, docker_id in enumerate(docker_ids):
-        container_exit_code = None
+    for index, docker_id in docker_ids:
+        record = containers[index]
+        if record["lastStatus"] == "STOPPED":
+            continue
         try:
             container = docker_client.containers.get(docker_id)
-            # docker SDK caches status; refresh before checking lifecycle
-            try:
-                container.reload()
-            except Exception:
-                pass
-            if getattr(container, "status", None) != "exited":
-                all_stopped = False
-                continue
-            result = container.wait()
-            container_exit_code = result.get("StatusCode", 0)
+            container.reload()
+            state = container.attrs.get("State", {})
+            health = (state.get("Health") or {}).get("Status")
+            exited = container.status == "exited"
+            if exited:
+                code = state.get("ExitCode")
+                if code is None:
+                    code = container.wait()["StatusCode"]
         except Exception:
-            # An inspect failure (daemon unavailable, transient transport
-            # error) is not evidence that the process exited.  Keep the ECS
-            # task live until Docker positively reports an exit; otherwise a
-            # temporary Docker outage would manufacture task failures.
-            all_stopped = False
+            # A transient inspect failure isn't an exit.
             continue
+        if exited and _restart_allowed(task["_restart_policies"][index], state, code):
+            if not _task_is_active(arn, task):
+                return
+            try:
+                container.start()
+                exited = False
+                health = None
+            except Exception as exc:
+                logger.warning("ECS: restart failed for %s: %s", docker_id, exc)
+        with resource_lock("ecs-task", arn):
+            if not _task_is_active(arn, task):
+                return
+            if index in checks:
+                record["healthStatus"] = health.upper() if health in ("healthy", "unhealthy") else "UNKNOWN"
+            if exited:
+                record["lastStatus"] = "STOPPED"
+                record["exitCode"] = code
+                essential_exited |= essentials[index]
 
-        exit_code = max(exit_code, container_exit_code or 0)
-        with resource_lock("ecs-task", task_arn):
-            if index < len(task.get("containers", [])):
-                task["containers"][index]["lastStatus"] = "STOPPED"
-                task["containers"][index]["exitCode"] = container_exit_code
-        if index >= len(essentials) or essentials[index]:
-            essential_exited = True
+    with resource_lock("ecs-task", arn):
+        if checks:
+            statuses = {containers[i]["healthStatus"] for i in checks if essentials[i]}
+            task["healthStatus"] = ("UNHEALTHY" if "UNHEALTHY" in statuses else
+                                    "HEALTHY" if statuses == {"HEALTHY"} else "UNKNOWN")
+        if not essential_exited and not all(c["lastStatus"] == "STOPPED" for c in containers):
+            return
 
-    if not essential_exited and not all_stopped:
-        return
-
-    stopped = _mark_task_stopped(
-        task_arn, task, "Essential container exited",
-        "EssentialContainerExited", exit_code=exit_code,
-    )
-    if stopped:
-        _cleanup_task_resources(task, None)
+    exit_code = max(c.get("exitCode") or 0 for c in containers)
+    if _mark_task_stopped(arn, task, "Essential container exited", "EssentialContainerExited", exit_code):
+        _cleanup_task_resources(task, docker_client if len(containers) > 1 else None)
 
 
 def _list_tasks(data):
@@ -3302,8 +3448,7 @@ def _list_tasks(data):
         # Reconcile lifecycle on the fly: a task whose container has exited
         # naturally (handler returned, process crashed) should report STOPPED
         # — not the stale RUNNING that survives until someone calls
-        # DescribeTasks. _maybe_mark_stopped is a no-op for tasks not in
-        # RUNNING or without docker ids, so the hot path is cheap.
+        # DescribeTasks.
         _maybe_mark_stopped(t)
         if t.get("desiredStatus") != status_filter:
             continue
@@ -5070,11 +5215,18 @@ _ACTION_MAP = {
 
 
 def reset():
+    waiting = []
     for _key, task in _tasks.all_items():
         with resource_lock("ecs-task", task.get("taskArn", "")):
             task["_ecs_resetting"] = True
+            if task.get("_has_dependencies") and task["lastStatus"] == "ACTIVATING":
+                waiting.append(task)
+    with _startup_changed:
+        _startup_changed.notify_all()
 
     docker_client = _get_docker()
+    for task in waiting:
+        _cleanup_task_resources(task, docker_client)
     if docker_client:
         # Stop + remove this instance's ministack=ecs containers (running OR exited).
         # Including exited ones matters because short-lived commands
