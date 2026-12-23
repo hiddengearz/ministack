@@ -5808,7 +5808,11 @@ def test_ecs_environment_files_execution_role(ecs, iam, s3, iam_user, auth_enabl
                                          "environmentFiles": [_env_file("missing.env")]}])
         grants = [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": bucket + "/override.env"},
                   {"Effect": "Allow", "Action": "s3:GetBucketLocation", "Resource": bucket}]
-        for statements in (grants[:1], grants[1:], grants):
+        deny = {"Effect": "Deny", "Principal": {"AWS": role["Arn"]}, "Action": "s3:GetObject",
+                "Resource": bucket + "/override.env"}
+        for statements, denied in ((grants[:1], False), (grants[1:], False), (grants, False), (grants, True)):
+            if denied:
+                s3.put_bucket_policy(Bucket=name, Policy=json.dumps({"Statement": [deny]}))
             iam.put_role_policy(RoleName=name, PolicyName=name, PolicyDocument=json.dumps({"Statement": statements}))
             arn = caller.run_task(taskDefinition=name, overrides={
                 "executionRoleArn": role["Arn"], "containerOverrides": [
@@ -5818,7 +5822,7 @@ def test_ecs_environment_files_execution_role(ecs, iam, s3, iam_user, auth_enabl
                 return ecs.describe_tasks(tasks=[arn])["tasks"][0]
             _wait_until(lambda: task()["lastStatus"] == "STOPPED", timeout=30)
             stopped = task()
-            if auth_enabled and len(statements) < 2:
+            if auth_enabled and (denied or len(statements) < 2):
                 assert stopped["stopCode"] == "TaskFailedToStart"
                 assert stopped["stoppedReason"].startswith("ResourceInitializationError")
                 assert "runtimeId" not in stopped["containers"][0]

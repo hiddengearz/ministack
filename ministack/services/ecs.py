@@ -2235,15 +2235,21 @@ def _start_awslogs_forwarder(container, cdef, task_id):
     thread.start()
 
 
-def _execution_role_can_read(role_arn, bucket_arn, object_arn):
+def _execution_role_can_read(role_arn, bucket, key):
     from ministack.app import AUTH
 
     if not role_arn:
         return False
     if not AUTH:
         return True
-    from ministack.core.iam_evaluator import EvalContext, _gather_role_policies, _permissions_boundary, evaluate
-    from ministack.services import iam
+    from ministack.core.iam_evaluator import (
+        EvalContext,
+        _gather_role_policies,
+        _permissions_boundary,
+        combine_resource_policy,
+        evaluate,
+    )
+    from ministack.services import iam, s3
 
     account = get_account_id()
     name = role_arn.rsplit("/", 1)[-1]
@@ -2251,10 +2257,15 @@ def _execution_role_can_read(role_arn, bucket_arn, object_arn):
         return False
     policies = _gather_role_policies(name, account)
     limits = _permissions_boundary(iam._roles, name, account)
-    for action, resource in (("s3:GetBucketLocation", bucket_arn), ("s3:GetObject", object_arn)):
+    bucket_arn = f"arn:aws:s3:::{bucket}"
+    bucket_policy = s3.bucket_policy_for_owner(bucket_arn, account)
+    for action, resource in (("s3:GetBucketLocation", bucket_arn), ("s3:GetObject", f"{bucket_arn}/{key}")):
         ctx = EvalContext(principal_arn=role_arn, principal_type="AssumedRole", principal_account=account,
                           action=action, resource_arn=resource, region=get_region())
-        if evaluate(ctx, policies, *limits).decision != "Allow":
+        result = evaluate(ctx, policies, *limits)
+        if bucket_policy:
+            result = combine_resource_policy(result, ctx, *bucket_policy, limits=limits)
+        if result.decision != "Allow":
             return False
     return True
 
@@ -2279,10 +2290,10 @@ def _task_environment_files(task, td, container_overrides):
         for entry in entries:
             arn = parse_arn(entry["value"])
             bucket, _, key = arn.resource.partition("/")
-            if (entry["type"] != "s3" or arn.service != "s3" or arn.region or arn.account_id
+            if (entry["type"] != "s3" or arn.partition != "aws" or arn.service != "s3" or arn.region or arn.account_id
                     or not bucket or not key.endswith(".env")):
                 raise ValueError
-            if not _execution_role_can_read(role, f"arn:{arn.partition}:s3:::{bucket}", str(arn)):
+            if not _execution_role_can_read(role, bucket, key):
                 raise PermissionError
             body = s3._get_object_data_for_caller(bucket, key)
             if body is None:
