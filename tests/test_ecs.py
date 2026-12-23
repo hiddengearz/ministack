@@ -6072,6 +6072,10 @@ def test_ecs_lifecycle_docker_health(ecs):
         ecs.stop_task(cluster=cluster, task=arn)
         ecs.deregister_task_definition(taskDefinition=f"{cluster}:1")
         ecs.delete_cluster(cluster=cluster)
+
+
+@requires_ecs_docker
+@pytest.mark.data_plane
 @pytest.mark.parametrize("read_only", [False, True])
 def test_ecs_trust_files_reach_read_only_container(tmp_path, read_only):
     import docker
