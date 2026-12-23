@@ -512,7 +512,8 @@ def test_codeartifact_endpoints(vpc):
     assert status == 200
     bearer = {"authorization": "Bearer " + json.loads(data)["authorizationToken"]}
     read = policy("codeartifact:ReadFromRepository", arn, **{"aws:PrincipalAccount": account})
-    assert request(*packages, "/pypi/tools/simple/", read, headers=bearer)[0] == 200
+    assert request(*packages, "/npm/tools/-/ping", read, headers=bearer)[0] == 200
+    assert request(*packages, "/pypi/tools/simple/", read, headers=bearer)[0] == 404
     assert request(*packages, "/pypi/tools/simple/absent/", read, headers=bearer)[0] == 404
     assert request(*packages, "/pypi/other/simple/", read, headers=bearer)[0] == 403
     assert request(*packages, "/pypi/tools/simple/", read)[0] == 401

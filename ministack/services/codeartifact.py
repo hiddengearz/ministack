@@ -2,8 +2,9 @@
 CodeArtifact control plane: domains, repositories, upstreams, external connections and tags.
 
 Domains and repositories also come from the AWS::CodeArtifact::Domain and
-AWS::CodeArtifact::Repository provisioners. Isolated readers see empty
-repositories. There is no package storage or upstream proxy.
+AWS::CodeArtifact::Repository provisioners. Isolated VPC readers can install npm and
+PyPI packages through upstream repositories and public external connections.
+Verified assets are retained on disk. Publishing is unsupported.
 Shapes follow the botocore codeartifact model (2018-09-22) and the CodeArtifact API reference.
 """
 
@@ -77,6 +78,8 @@ def _invalid(message):
 
 
 def reset():
+    from ministack.services import codeartifact_packages
+    codeartifact_packages.reset()
     _tokens.clear()
     _domains.clear()
     _repositories.clear()
@@ -472,19 +475,26 @@ def _repository_endpoint(data, q):
     return _reply({"repositoryEndpoint": f"https://{host}/{fmt}/{name}/"})
 
 
-def package_request(method, host, path, headers, doc):
+async def package_request(method, host, path, headers, doc, receive=None, raw_path=""):
     from ministack import app
     from ministack.core import iam_evaluator, vpc_gateway
 
     domain = host.removesuffix(f"-{get_account_id()}.d.codeartifact.{get_region()}.amazonaws.com")
     fmt, _, rest = path[1:].partition("/")
     name, _, package = rest.partition("/")
-    if method not in ("GET", "HEAD") or fmt not in _FORMATS or not _DOMAIN_NAME.fullmatch(domain) or not name:
+    # Ingested packages default to Upstream ALLOW and Publish BLOCK.
+    # https://docs.aws.amazon.com/codeartifact/latest/ug/package-origin-controls.html
+    if (method not in ("GET", "HEAD") or fmt not in _FORMATS or not _DOMAIN_NAME.fullmatch(domain)
+            or not _REPOSITORY_NAME.fullmatch(name)):
         return vpc_gateway.DENIED
+    # https://docs.aws.amazon.com/codeartifact/latest/ug/npm-auth.html
     scheme, _, token = headers.get("authorization", "").partition(" ")
     if scheme.lower() == "basic":
         try:
-            token = base64.b64decode(token, validate=True).decode().partition(":")[2]
+            # https://docs.aws.amazon.com/codeartifact/latest/ug/python-configure-pip.html
+            user, _, token = base64.b64decode(token, validate=True).decode().partition(":")
+            if user != "aws":
+                token = ""
         except ValueError:
             token = ""
     elif scheme.lower() != "bearer":
@@ -497,8 +507,16 @@ def package_request(method, host, path, headers, doc):
         return vpc_gateway.DENIED
     if app.AUTH and iam_evaluator.enforce(key, action, "codeartifact", get_region(), resource_arn=arn):
         return vpc_gateway.DENIED
-    if _key(domain, name) in _repositories and fmt == "pypi" and package.rstrip("/") == "simple":
-        return 200, {"Content-Type": "text/html"}, b"<!DOCTYPE html><html><body></body></html>"
+    # Hypercorn decodes the path once. Only npm's scope separator may be an encoded slash.
+    if "%2f" in raw_path.lower() and not re.fullmatch(
+            r"/npm/[^/%]+/(?:@|%40)[^/%]+%2[fF][^/%]+(?:/-/[^/%]+)?", raw_path):
+        return 404, {}, b"Not Found"
+    repo = _repositories.get(_key(domain, name))
+    if repo and fmt in ("npm", "pypi"):
+        from ministack.services import codeartifact_packages
+        base = f"https://{host}/{fmt}/{name}/"
+        return await codeartifact_packages.read(repo, fmt, package, base, headers.get("accept", "*/*"),
+                                                key, method == "HEAD", receive)
     return 404, {}, b"Not Found"
 
 
