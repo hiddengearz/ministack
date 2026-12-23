@@ -481,6 +481,86 @@ def test_ecs_run_task_metadata_v4(ecs):
 
 @requires_ecs_docker
 @pytest.mark.data_plane
+def test_ecs_awsvpc_task_reads_its_role_from_the_relative_uri(ecs):
+    import docker
+    client = docker.from_env()
+    role_arn = "arn:aws:iam::000000000000:role/creds-task-role"
+    ecs.create_cluster(clusterName="creds-c")
+    ecs.register_task_definition(
+        family="creds-td", networkMode="awsvpc", requiresCompatibilities=["FARGATE"],
+        cpu="256", memory="512", taskRoleArn=role_arn,
+        containerDefinitions=[
+            {"name": "web", "image": "nginx:alpine", "essential": True},
+            {"name": "app", "image": "alpine:3", "essential": False, "command": [
+                "sh", "-c", 'echo "full=${AWS_CONTAINER_CREDENTIALS_FULL_URI:-unset}"; '
+                'wget -q -O - "http://169.254.170.2$AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"; echo; '
+                'sleep 3; wget -q -O /dev/null http://localhost:80 && echo WEB80; echo CREDSEND']}],
+    )
+    task_arn = ecs.run_task(
+        cluster="creds-c", taskDefinition="creds-td", launchType="FARGATE",
+        networkConfiguration={"awsvpcConfiguration": {"subnets": ["subnet-test"]}},
+    )["tasks"][0]["taskArn"]
+    name = f"ministack-ecs-{task_arn.rsplit('/', 1)[-1][:8]}-app"
+
+    def logs():
+        try:
+            return client.containers.get(name).logs().decode()
+        except docker.errors.NotFound:
+            return ""
+
+    _wait_until(lambda: "CREDSEND" in logs(), timeout=120)
+    out = logs()
+    assert "full=unset" in out
+    doc = json.loads(out.split("\n")[1])
+    assert sorted(doc) == ["AccessKeyId", "Expiration", "RoleArn", "SecretAccessKey", "Token"]
+    assert doc["RoleArn"] == role_arn
+    assert "WEB80" in out
+    ecs.stop_task(cluster="creds-c", task=task_arn)
+
+
+@requires_ecs_docker
+@pytest.mark.data_plane
+def test_ecs_bridge_task_reads_its_role_and_keeps_its_published_port(ecs):
+    import urllib.request
+
+    import docker
+    client = docker.from_env()
+    role_arn = "arn:aws:iam::000000000000:role/creds-bridge-role"
+    ecs.create_cluster(clusterName="creds-b")
+    ecs.register_task_definition(
+        family="creds-bridge", networkMode="bridge", requiresCompatibilities=["EC2"], taskRoleArn=role_arn,
+        containerDefinitions=[
+            {"name": "web", "image": "nginx:alpine", "memory": 128, "essential": True,
+             "portMappings": [{"containerPort": 80, "hostPort": 18986}]},
+            {"name": "app", "image": "alpine:3", "memory": 128, "essential": False, "command": [
+                "sh", "-c", 'echo "full=${AWS_CONTAINER_CREDENTIALS_FULL_URI:-unset}"; '
+                'wget -q -O - "http://169.254.170.2$AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"; echo; echo CREDSEND']}],
+    )
+    task_arn = ecs.run_task(cluster="creds-b", taskDefinition="creds-bridge", launchType="EC2")["tasks"][0]["taskArn"]
+    name = f"ministack-ecs-{task_arn.rsplit('/', 1)[-1][:8]}-app"
+
+    def logs():
+        try:
+            return client.containers.get(name).logs().decode()
+        except docker.errors.NotFound:
+            return ""
+
+    _wait_until(lambda: "CREDSEND" in logs(), timeout=120)
+    out = logs()
+    assert "full=unset" in out
+    assert json.loads(out.split("\n")[1])["RoleArn"] == role_arn
+    def published():
+        try:
+            return b"nginx" in urllib.request.urlopen("http://127.0.0.1:18986", timeout=3).read()
+        except OSError:
+            return False
+
+    _wait_until(published, timeout=30)
+    ecs.stop_task(cluster="creds-b", task=task_arn)
+
+
+@requires_ecs_docker
+@pytest.mark.data_plane
 def test_ecs_awsvpc_task_containers_share_localhost(ecs):
     import docker
     client = docker.from_env()
@@ -5373,3 +5453,26 @@ def test_express_gateway_service(ecs, elbv2, subnets):
         assert _code(e) == ("InvalidParameterException", f"Resource not found: {arn}")
     assert _rule_for_host(elbv2, urlparse(endpoint).hostname) is None
     assert lb["LoadBalancerArn"] not in [l["LoadBalancerArn"] for l in elbv2.describe_load_balancers()["LoadBalancers"]]
+
+
+def test_ecs_task_credentials_plain_http_listener():
+    """Under USE_SSL the task's relay forwards to a plain-HTTP listener that serves only /v2/credentials/<id>."""
+    import urllib.error
+    import urllib.request
+
+    from ministack.services import imds
+
+    cred_id = f"plain-{uuid.uuid4().hex}"
+    imds.register_task_credentials(cred_id, "arn:aws:ecs:us-east-1:000000000000:task/c/t", "arn:aws:iam::000000000000:role/r")
+    try:
+        port = imds.plain_credentials_port("127.0.0.1")
+        assert imds.plain_credentials_port("127.0.0.1") == port
+        doc = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/v2/credentials/{cred_id}", timeout=5))
+        assert doc["RoleArn"] == "arn:aws:iam::000000000000:role/r"
+        assert {"AccessKeyId", "SecretAccessKey", "Token", "Expiration"} <= set(doc)
+        for path in ("/v2/credentials/missing", "/latest/meta-data/"):
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5)
+            assert exc.value.code == 404
+    finally:
+        imds.unregister_task_credentials(cred_id)

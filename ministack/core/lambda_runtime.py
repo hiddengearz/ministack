@@ -13,6 +13,7 @@ import logging
 import os
 import queue
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -22,7 +23,7 @@ import time
 import zipfile
 
 from ministack.core.arn import ArnParseError, parse_arn
-from ministack.core.responses import _12_DIGIT_RE
+from ministack.core.responses import _12_DIGIT_RE, new_uuid
 
 logger = logging.getLogger("lambda_runtime")
 
@@ -1781,6 +1782,8 @@ def _worker_class_for(config: dict):
     ``provided.*`` speaks the HTTP Lambda Runtime API; python/nodejs speak the
     JSON-line stdio protocol of the bundled worker scripts.
     """
+    if runs_snapstart_in_container(config):
+        return ContainerWorker
     if str(config.get("Runtime", "")).startswith("provided"):
         return ProvidedWorker
     return Worker
@@ -2164,6 +2167,13 @@ class ProvidedWorker(Worker):
                 self._respond(500, b'{"errorMessage":"execution environment stopped"}')
 
             def do_GET(self):
+                if not self.path.startswith(worker._path_prefix + "/"):
+                    self._respond(404)
+                    return
+                if "/runtime/restore/next" in self.path:
+                    # SnapStart: init is done; with no snapshot to take, restore at once.
+                    self._respond(200 if worker._mark_first_poll(generation) else 500)
+                    return
                 if "/runtime/invocation/next" not in self.path:
                     self._respond(404)
                     return
@@ -2205,12 +2215,15 @@ class ProvidedWorker(Worker):
 
             def do_POST(self):
                 body = self._read_body()
+                if not self.path.startswith(worker._path_prefix + "/"):
+                    self._respond(404)
+                    return
                 try:
                     parsed = json.loads(body)
                 except json.JSONDecodeError:
                     parsed = body.decode("utf-8", errors="replace")
 
-                if "/runtime/init/error" in self.path:
+                if "/runtime/init/error" in self.path or "/runtime/restore/error" in self.path:
                     worker._record_init_error(generation, parsed)
                     self._respond(202)
                     return
@@ -2274,18 +2287,16 @@ class ProvidedWorker(Worker):
 
     # -- Lifecycle --------------------------------------------------------
 
-    def _spawn(self, init_timeout: float | None = None):
-        import socketserver
+    _bind_host = "127.0.0.1"
+    _path_prefix = ""
 
+    def _start_process(self, port: int):
+        """Start the bootstrap against the Runtime API on ``port``; set ``self._proc``."""
         from ministack.services.lambda_svc import (
             _provided_code_lock,
             _provided_runtime_code_dir,
             _provided_worker_env,
         )
-
-        # A respawn used to abandon the previous generation's HTTP server,
-        # thread and listening socket — one leaked set per bootstrap crash.
-        self._teardown()
 
         code_dir = _provided_runtime_code_dir(self.code_zip)
         bootstrap_path = os.path.join(code_dir, "bootstrap")
@@ -2298,6 +2309,35 @@ class ProvidedWorker(Worker):
                 else "Couldn't execute the bootstrap binary: permission denied",
                 "Runtime.InvalidEntrypoint",
             )
+        proc_env = _provided_worker_env(self.config, code_dir, port)
+
+        # Spawn under the code lock: no fork may overlap an extraction write
+        # elsewhere, or the child inherits the open write fd and execve fails
+        # with ETXTBSY (#1051).
+        with _provided_code_lock:
+            try:
+                self._proc = subprocess.Popen(
+                    [bootstrap_path],
+                    cwd=code_dir,
+                    env=proc_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                )
+            except OSError as exc:
+                # A bootstrap the host cannot execute is the same class of
+                # failure as a missing one, and AWS names it the same way.
+                raise ProvidedRuntimeError(
+                    f"Couldn't execute the bootstrap binary: {exc}",
+                    "Runtime.InvalidEntrypoint",
+                ) from exc
+
+    def _spawn(self, init_timeout: float | None = None):
+        import socketserver
+
+        # A respawn used to abandon the previous generation's HTTP server,
+        # thread and listening socket — one leaked set per bootstrap crash.
+        self._teardown()
 
         pending: queue.Queue = queue.Queue(maxsize=1)
         log_queue: queue.Queue = queue.Queue(maxsize=_PROVIDED_LOG_MAX_LINES)
@@ -2329,35 +2369,14 @@ class ProvidedWorker(Worker):
             # Threading server: /next long-polls, so a single-threaded server
             # would wedge the response POST behind the next poll.
             self._server = _QuietThreadingServer(
-                ("127.0.0.1", 0), self._build_handler_class(generation, pending))
+                (self._bind_host, 0), self._build_handler_class(generation, pending))
             port = self._server.server_address[1]
             self._server_thread = threading.Thread(
                 target=self._server.serve_forever, kwargs={"poll_interval": 0.1},
                 daemon=True, name=f"provided-api-{self.func_name}")
             self._server_thread.start()
 
-            proc_env = _provided_worker_env(self.config, code_dir, port)
-
-            # Spawn under the code lock: no fork may overlap an extraction write
-            # elsewhere, or the child inherits the open write fd and execve fails
-            # with ETXTBSY (#1051).
-            with _provided_code_lock:
-                try:
-                    self._proc = subprocess.Popen(
-                        [bootstrap_path],
-                        cwd=code_dir,
-                        env=proc_env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                    )
-                except OSError as exc:
-                    # A bootstrap the host cannot execute is the same class of
-                    # failure as a missing one, and AWS names it the same way.
-                    raise ProvidedRuntimeError(
-                        f"Couldn't execute the bootstrap binary: {exc}",
-                        "Runtime.InvalidEntrypoint",
-                    ) from exc
+            self._start_process(port)
 
             self._log_thread = threading.Thread(
                 target=self._pump_output, args=(self._proc.stdout, log_queue),
@@ -2552,11 +2571,114 @@ class ProvidedWorker(Worker):
         self._join_log_thread()
 
 
+def runs_snapstart_in_container(config: dict) -> bool:
+    """A published java/dotnet SnapStart version: its runtime runs straight against our Runtime API."""
+    return (config.get("PackageType", "Zip") == "Zip"
+            and str(config.get("Runtime", "")).startswith(("java", "dotnet"))
+            and config.get("Version", "$LATEST") != "$LATEST"
+            and (config.get("SnapStart") or {}).get("OptimizationStatus") == "On")
+
+
+class _ContainerLogStream:
+    """``readline`` over a container's followed log stream."""
+
+    def __init__(self, container, secret: str = ""):
+        self._chunks = container.logs(stream=True, follow=True, stdout=True, stderr=True)
+        self._buf = b""
+        self._secret = secret.encode()
+
+    def readline(self) -> bytes:
+        while b"\n" not in self._buf:
+            try:
+                self._buf += next(self._chunks)
+            except Exception:
+                line, self._buf = self._buf, b""
+                return self._scrub(line)
+        line, _, self._buf = self._buf.partition(b"\n")
+        return self._scrub(line + b"\n")
+
+    def _scrub(self, line: bytes) -> bytes:
+        # A runtime that reports a Runtime API error prints the URL, token included.
+        return line.replace(self._secret, b"") if self._secret else line
+
+    def close(self):
+        try:
+            self._chunks.close()
+        except Exception:
+            pass
+
+
+class _ContainerProc:
+    """The ``Popen`` surface ProvidedWorker uses, over a Lambda container."""
+
+    def __init__(self, container, tmpdir, secret: str = ""):
+        self.container = container
+        self._tmpdir = tmpdir
+        self.returncode = None
+        self.stdout = _ContainerLogStream(container, secret)
+        threading.Thread(target=self._wait, daemon=True, name="lambda-container-wait").start()
+
+    def _wait(self):
+        try:
+            code = self.container.wait().get("StatusCode", 1)
+        except Exception:
+            code = 1
+        self.returncode = code
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        pass
+
+    def wait(self, timeout=None):
+        from ministack.services.lambda_svc import _kill_pool_entry
+        _kill_pool_entry({"container": self.container, "tmpdir": self._tmpdir})
+        if self.returncode is None:
+            self.returncode = -9
+        return self.returncode
+
+    def kill(self):
+        self.wait()
+
+
+class ContainerWorker(ProvidedWorker):
+    """ProvidedWorker whose bootstrap is the official runtime image's, in a Lambda container.
+
+    With ``AWS_LAMBDA_RUNTIME_API`` set, ``/lambda-entrypoint.sh`` runs the runtime
+    directly instead of RIE, so init runs once at container start, as SnapStart does at
+    publish. The server listens only on the address the container reaches, and a
+    per-generation token in the path keeps every other client out.
+    """
+
+    _bind_host = "0.0.0.0"
+
+    def _start_process(self, port: int):
+        import secrets
+
+        from ministack.services.lambda_svc import _spawn_lambda_container
+
+        token = secrets.token_hex(16)
+        self._path_prefix = "/" + token
+        config = {**self.config, "_ms_runtime_api": f"{port}{self._path_prefix}"}
+        container, tmpdir = _spawn_lambda_container(config, self.code_zip)
+        self._proc = _ContainerProc(container, tmpdir, token)
+
+    def _spawn(self, init_timeout: float | None = None):
+        from ministack.services.lambda_svc import runtime_api_bind_host
+
+        self._bind_host = runtime_api_bind_host()
+        if init_timeout is None:
+            init_timeout = max(_PROVIDED_INIT_TIMEOUT, float(self.config.get("Timeout", 3)))
+        super()._spawn(init_timeout)
+
+
 # ---------------------------------------------------------------------------
 # Runtime API for container-image execution environments
 # ---------------------------------------------------------------------------
 
 _CONTAINER_RESULT_RE = re.compile(r"/2018-06-01/runtime/invocation/([^/]+)/(response|error)")
+_METADATA_PATH = "/2026-01-15/metadata/execution-environment"
 
 
 class ContainerRuntimeAPI:
@@ -2582,12 +2704,15 @@ class ContainerRuntimeAPI:
     check can only be loopback, which no other machine can reach.
     """
 
-    def __init__(self, bind_host: str):
+    def __init__(self, bind_host: str, *, zone_id: str | None = None):
         import http.server
+
+        self.metadata_token = secrets.token_urlsafe(32) if zone_id else None
 
         self._cond = threading.Condition()
         self._event = None          # (request_id, body, headers) not yet taken by /next
         self._request_id = None     # the invocation whose result is awaited
+        self._completed_id = None   # the last result until the runtime takes another event
         self._outcome = None        # (kind, payload, error_type); kind is response, error or init_error
         self._closed = False
         self.taken_at = None        # when the runtime took the in-flight event
@@ -2619,15 +2744,29 @@ class ContainerRuntimeAPI:
                 return self.rfile.read(length) if length else b""
 
             def _respond(self, code: int, body: bytes = b"", headers: dict | None = None):
-                self.send_response(code)
-                for name, value in (headers or {}).items():
+                self.log_request(code)
+                self.send_response_only(code)
+                self.send_header("Date", self.date_time_string())
+                headers = headers or {}
+                for name, value in headers.items():
                     self.send_header(name, value)
-                if body:
+                if body and "Content-Type" not in headers:
                     self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 if body:
                     self.wfile.write(body)
+
+            def _runtime_error(self, status, error_type, message):
+                payload = json.dumps({"errorMessage": message, "errorType": error_type}, separators=(",", ":"))
+                self._respond(status, payload.encode() + b"\n")
+
+            def _invalid_transition(self, current, target):
+                self._runtime_error(
+                    403, "InvalidStateTransition",
+                    f"State transition from {current} to {target} failed for runtime. "
+                    "Error: State transition is not allowed",
+                )
 
             def _caller_allowed(self) -> bool:
                 if api._caller_allowed(self.client_address[0]):
@@ -2635,11 +2774,39 @@ class ContainerRuntimeAPI:
                 self._respond(403, json.dumps({"errorMessage": "Forbidden", "errorType": "AccessDenied"}).encode())
                 return False
 
+            def _unsupported_method(self):
+                self.close_connection = True
+                if self.path.rstrip("/") == _METADATA_PATH and api.metadata_token:
+                    self._respond(405, headers={"Allow": "GET"})
+                else:
+                    self.send_error(501, f"Unsupported method ({self.command!r})")
+
+            do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = _unsupported_method
+
+            def _metadata(self):
+                # https://docs.aws.amazon.com/lambda/latest/dg/configuration-metadata-endpoint.html
+                if not secrets.compare_digest(self.headers.get("Authorization", "").encode(),
+                                                f"Bearer {api.metadata_token}".encode()):
+                    self._respond(401)
+                else:
+                    self._respond(200, json.dumps({"AvailabilityZoneID": zone_id}).encode(),
+                                  {"Cache-Control": "private, max-age=43200, immutable"})
+
             def do_GET(self):
                 if not self._caller_allowed():
                     return
-                if self.path.rstrip("/") != "/2018-06-01/runtime/invocation/next":
-                    self._respond(404)
+                path = self.path.rstrip("/")
+                if path == _METADATA_PATH and api.metadata_token:
+                    return self._metadata()
+                match = _CONTAINER_RESULT_RE.fullmatch(path)
+                if match and match.group(2) == "response":
+                    self._respond(405)
+                    return
+                if path != "/2018-06-01/runtime/invocation/next":
+                    self._respond(404, b"404 page not found\n", {
+                        "Content-Type": "text/plain; charset=utf-8",
+                        "X-Content-Type-Options": "nosniff",
+                    })
                     return
                 taken = api._take()
                 if taken is None:
@@ -2651,6 +2818,8 @@ class ContainerRuntimeAPI:
             def do_POST(self):
                 if not self._caller_allowed():
                     return
+                if self.path.rstrip("/") == _METADATA_PATH and api.metadata_token:
+                    return self._unsupported_method()
                 body = self._read_body()
                 try:
                     payload = json.loads(body)
@@ -2660,25 +2829,24 @@ class ContainerRuntimeAPI:
                 if self.path.rstrip("/") == "/2018-06-01/runtime/init/error":
                     state = api._finish(None, "init_error", payload, error_type)
                     if state:
-                        # The rendering of AWS's Runtime Interface Emulator once Init is over
-                        # (internal/lambda/rapi/handler/initerror.go, core/states.go).
-                        self._respond(403, json.dumps({
-                            "errorMessage": f"State transition from {state} to InitError failed for runtime. "
-                                            "Error: State transition is not allowed",
-                            "errorType": "InvalidStateTransition"}).encode())
+                        self._invalid_transition(state, "InitError")
                         return
-                    self._respond(202, b'{"status":"OK"}')
+                    self._respond(202, b'{"status":"OK"}\n')
                     return
                 match = _CONTAINER_RESULT_RE.fullmatch(self.path.rstrip("/"))
                 if not match:
                     self._respond(404)
                     return
-                if not api._finish(match.group(1), match.group(2), payload, error_type):
-                    # The rendering AWS's Runtime Interface Emulator gives an unknown request ID.
-                    self._respond(400, json.dumps({"errorMessage": "Invalid request ID",
-                                                   "errorType": "InvalidRequestID"}).encode())
+                request_id, kind = match.groups()
+                result = api._finish(request_id, kind, payload, error_type)
+                if isinstance(result, str):
+                    target = "InvocationResponse" if kind == "response" else "InvocationErrorResponse"
+                    self._invalid_transition(result, target)
                     return
-                self._respond(202, b'{"status":"OK"}')
+                if not result:
+                    self._runtime_error(400, "InvalidRequestID", "Invalid request ID")
+                    return
+                self._respond(202, b'{"status":"OK"}\n')
 
         self._server = http.server.ThreadingHTTPServer((bind_host, 0), Handler)
         self._server.daemon_threads = True
@@ -2700,6 +2868,7 @@ class ContainerRuntimeAPI:
         headers = {
             "Lambda-Runtime-Aws-Request-Id": request_id,
             "Lambda-Runtime-Deadline-Ms": str(deadline_ms),
+            "Lambda-Runtime-Invocation-Id": new_uuid(),
             "Lambda-Runtime-Invoked-Function-Arn": function_arn,
         }
         if trace_id:
@@ -2738,20 +2907,23 @@ class ContainerRuntimeAPI:
             if self._closed:
                 return None
             taken, self._event = self._event, None
+            self._completed_id = None
             self.taken_at = time.time()
             self._polled = True
             return taken
 
     def _finish(self, request_id, kind: str, payload, error_type):
-        """Record a result. An init/error once Init is over is refused: the runtime's state name is returned.
-        A result for any request but the one the runtime was handed is refused: False is returned."""
+        """Record a result, or return the state that prevented it (False for an unknown request ID)."""
         with self._cond:
             if kind == "init_error":
                 if self._polled:
                     return "Running" if self._request_id and self._event is None else "Ready"
             else:
+                if request_id is not None and request_id == self._completed_id:
+                    return "RuntimeResponseSentState"
                 if request_id is None or request_id != self._request_id or self._event is not None:
                     return False
+                self._completed_id = request_id
                 self._request_id = None
             self._outcome = (kind, payload, error_type)
             self._cond.notify_all()

@@ -50,7 +50,7 @@ import zlib
 from datetime import datetime, timezone
 from functools import wraps
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlparse
 
 from ministack.core import container_reaper
 from ministack.core.arn import ArnParseError, parse_arn
@@ -74,6 +74,7 @@ from ministack.core.lambda_runtime import (
     invalidate_worker,
     reap_idle_workers,
     release_worker,
+    runs_snapstart_in_container,
     runtime_exit_message,
     runtime_exit_reason,
 )
@@ -1719,7 +1720,35 @@ def _stamp_snapstart_published_version(ver_config: dict) -> bool:
     ver_config["State"] = "Pending"
     ver_config["StateReason"] = "The function is being created."
     ver_config["StateReasonCode"] = "Creating"
+    for key in ("LastUpdateStatus", "LastUpdateStatusReason", "LastUpdateStatusReasonCode"):
+        ver_config.pop(key, None)
     return True
+
+
+def runtime_api_bind_host() -> str:
+    """Where a ContainerWorker's Runtime API listens: only the address its containers reach."""
+    if _running_in_container():
+        return "0.0.0.0"
+    try:
+        client = _get_docker_client()
+        if "Docker Desktop" in (client.info().get("OperatingSystem") or ""):
+            return "127.0.0.1"
+        return client.networks.get("bridge").attrs["IPAM"]["Config"][0]["Gateway"]
+    except Exception:
+        return "0.0.0.0"
+
+
+def _snapstart_init_in_rie(container, tmpdir, config: dict) -> None:
+    """Run init in the pooled RIE container through one invoke the python shim answers itself."""
+    env = (container.attrs.get("Config") or {}).get("Env") or []
+    token = next((item.split("=", 1)[1] for item in env if item.startswith("_MS_INIT_PROBE=")), "")
+    if not token:
+        return
+    result = _invoke_rie(container, {"_ms_init_probe": token}, int(config.get("Timeout", 3)), new_uuid())
+    if result.get("error"):
+        _kill_pool_entry({"container": container, "tmpdir": tmpdir})
+        body = result.get("body")
+        raise RuntimeError(body.get("errorMessage") if isinstance(body, dict) else str(body))
 
 
 def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
@@ -1747,7 +1776,8 @@ def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
         try:
             runtime = ver_config.get("Runtime", "")
             package_type = ver_config.get("PackageType", "Zip")
-            use_docker = (
+            in_container = runs_snapstart_in_container(ver_config) and _docker_available and _get_docker_client() is not None
+            use_docker = not in_container and (
                 LAMBDA_STRICT
                 or package_type == "Image"
                 or LAMBDA_EXECUTOR == "docker"
@@ -1756,6 +1786,7 @@ def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
             if use_docker:
                 if _docker_available and _get_docker_client() is not None:
                     container, tmpdir = _spawn_lambda_container(ver_config, code_zip)
+                    _snapstart_init_in_rie(container, tmpdir, ver_config)
                     key = _warm_pool_key(ver_config["FunctionName"], ver_config)
                     entry = _pool_register(key, container, tmpdir)
                     _pool_release(entry)
@@ -1776,12 +1807,12 @@ def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
             logger.warning("Lambda %s: SnapStart init failed at publish: %s",
                            name, exc)
             ver_config["State"] = "Failed"
-            ver_config["StateReason"] = str(exc)
+            ver_config["StateReason"] = "An error occurred during function initialization."
             ver_config["StateReasonCode"] = "FunctionError"
             return
         ver_config["State"] = "Active"
-        ver_config["StateReason"] = ""
-        ver_config["StateReasonCode"] = ""
+        ver_config.pop("StateReason", None)
+        ver_config.pop("StateReasonCode", None)
         ver_config["LastUpdateStatus"] = "Successful"
 
     ctx_snapshot = contextvars.copy_context()
@@ -3898,11 +3929,9 @@ def _schedule_state_transition(func_name: str, delay: float) -> None:
             ):
                 continue
             cfg["State"] = "Active"
-            cfg["StateReason"] = ""
-            cfg["StateReasonCode"] = ""
             cfg["LastUpdateStatus"] = "Successful"
-            cfg["LastUpdateStatusReason"] = ""
-            cfg["LastUpdateStatusReasonCode"] = ""
+            for key in ("StateReason", "StateReasonCode", "LastUpdateStatusReason", "LastUpdateStatusReasonCode"):
+                cfg.pop(key, None)
 
     ctx_snapshot = contextvars.copy_context()
     threading.Thread(target=ctx_snapshot.run, args=(_flip,), daemon=True).start()
@@ -4784,9 +4813,12 @@ _real = os.environ.get("_MS_REAL_HANDLER", "index.handler")
 _mod_name, _, _fn_name = _real.rpartition(".")
 _target = getattr(importlib.import_module(_mod_name.replace("/", ".")), _fn_name)
 _ARN = os.environ.get("_LAMBDA_FUNCTION_ARN", "")
+_INIT_PROBE = os.environ.get("_MS_INIT_PROBE", "")
 
 
 def handler(event, context):
+    if _INIT_PROBE and isinstance(event, dict) and event.get("_ms_init_probe") == _INIT_PROBE:
+        return None
     if _ARN:
         try:
             context.invoked_function_arn = _ARN
@@ -5116,13 +5148,25 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         "AWS_LAMBDA_FUNCTION_MEMORY_SIZE": str(config.get("MemorySize", 128)),
         "AWS_LAMBDA_FUNCTION_VERSION": config.get("Version", "$LATEST"),
         "AWS_LAMBDA_LOG_STREAM_NAME": new_uuid(),
-        "_LAMBDA_FUNCTION_ARN": config.get("FunctionArn", ""),
-        "_LAMBDA_TIMEOUT": str(timeout),
-        # AWS RIE uses this name and otherwise limits invocations to 300s.
-        "AWS_LAMBDA_FUNCTION_TIMEOUT": str(timeout),
     }
     container_env.update(execution_credentials(config))
-    if is_provided:
+    if package_type == "Image":
+        container_env.update({
+            "AWS_ACCOUNT_ID": get_account_id(),
+            "AWS_XRAY_CONTEXT_MISSING": "LOG_ERROR",
+            "AWS_LAMBDA_INITIALIZATION_TYPE": "on-demand",
+            "AWS_LAMBDA_LOG_GROUP_NAME": (config.get("LoggingConfig") or {}).get("LogGroup")
+            or f"/aws/lambda/{config['FunctionName']}",
+        })
+    else:
+        # Only ZIPs use our context shim and RIE (which otherwise times out
+        # after 300s). Images receive the ARN and deadline through /next.
+        container_env.update({
+            "_LAMBDA_FUNCTION_ARN": config.get("FunctionArn", ""),
+            "_LAMBDA_TIMEOUT": str(timeout),
+            "AWS_LAMBDA_FUNCTION_TIMEOUT": str(timeout),
+        })
+    if is_provided or package_type == "Image":
         container_env["LAMBDA_TASK_ROOT"] = "/var/task"
     container_env["_HANDLER"] = handler
     # Layers are merged into /opt directly (see the spawn below), so the docker
@@ -5134,14 +5178,15 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     # Per-invocation durable-execution overlay (no-op when the call isn't
     # inside a durable function).
     container_env.update(_durable_env_overlay())
-    # Recursive-loop depth of the invocation that cold-started this container.
+    # Recursive-loop depth of the invocation that cold-started this ZIP container.
     # Same staleness-on-reuse caveat as the durable overlay above: the pool
     # hands the container to later invocations without re-baking its env. And
     # unlike the warm/local executors, nothing inside an RIE container stamps
     # this onto outgoing calls — ministack owns no bootstrap in there — so a
     # docker-executor function's nested Invoke arrives without lineage unless
     # the function forwards the variable itself.
-    container_env[INVOKE_DEPTH_ENV] = str(_invoke_depth.get())
+    if package_type == "Zip":
+        container_env[INVOKE_DEPTH_ENV] = str(_invoke_depth.get())
     # NOTE: X-Ray active tracing is NOT supported in the docker RIE
     # executor. AWS RIE explicitly does not implement X-Ray
     # (https://github.com/aws/aws-lambda-runtime-interface-emulator —
@@ -5177,10 +5222,15 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         # Rewrite localhost/127.0.0.1 → host.docker.internal for container access
         endpoint = _rewrite_host_for_container(endpoint)
     container_env["AWS_ENDPOINT_URL"] = endpoint
+    if config.get("_ms_runtime_api"):
+        # ContainerWorker: the runtime talks to MiniStack's Runtime API, not RIE, and inits as SnapStart does.
+        api_host = urlparse(endpoint).hostname if _running_in_container() else "host.docker.internal"
+        container_env["AWS_LAMBDA_RUNTIME_API"] = f"{api_host}:{config['_ms_runtime_api']}"
+        container_env["AWS_LAMBDA_INITIALIZATION_TYPE"] = "snap-start"
     # The host MiniStack advertises for itself (custom-resource ResponseURLs
     # carry it); the Node shim downgrades https to http for it.
     advertised_host = os.environ.get("MINISTACK_HOST", "").split(":")[0]
-    if advertised_host:
+    if advertised_host and package_type == "Zip":
         container_env["_MS_GATEWAY_HOSTS"] = advertised_host
 
     # Mounts (Zip only — Image bakes code in). Layers are NEVER bind-mounted:
@@ -5242,6 +5292,8 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         if shim_cmd:
             container_env["_MS_REAL_HANDLER"] = handler
             run_kwargs["command"] = [shim_cmd]
+            if runtime.startswith("python"):
+                container_env["_MS_INIT_PROBE"] = secrets.token_hex(16)
 
     trust_copies = [] if _running_in_container() else None
     _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime, trust_copies)
@@ -5310,7 +5362,7 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     # at that name, as the ECS and EKS container paths already do. After the
     # flags merge, and setdefault twice over, so an explicit
     # `--add-host host.docker.internal:...` in LAMBDA_DOCKER_FLAGS still wins.
-    if "host.docker.internal" in endpoint:
+    if "host.docker.internal" in endpoint or "host.docker.internal" in container_env.get("AWS_LAMBDA_RUNTIME_API", ""):
         run_kwargs.setdefault("extra_hosts", {}).setdefault(
             "host.docker.internal", "host-gateway"
         )
@@ -5362,8 +5414,17 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     runtime_api = None
     if package_type == "Image":
         bind_host, api_host = _runtime_api_address(client, network)
-        runtime_api = ContainerRuntimeAPI(bind_host)
+        from ministack.services import ec2
+
+        # Pick a stable emulated AZ for this environment, preferring a configured subnet.
+        subnets = (config.get("VpcConfig") or {}).get("SubnetIds") or []
+        zone_id = next((s["AvailabilityZoneId"] for sid in subnets
+                        if (s := ec2._subnets.get(sid)) and s.get("AvailabilityZoneId")),
+                       ec2._az_id_for_zone_name(get_region() + "a"))
+        runtime_api = ContainerRuntimeAPI(bind_host, zone_id=zone_id)
         container_env["AWS_LAMBDA_RUNTIME_API"] = f"{api_host}:{runtime_api.port}"
+        container_env["AWS_LAMBDA_METADATA_API"] = container_env["AWS_LAMBDA_RUNTIME_API"]
+        container_env["AWS_LAMBDA_METADATA_TOKEN"] = runtime_api.metadata_token
         if api_host == "host.docker.internal":
             run_kwargs.setdefault("extra_hosts", {}).setdefault("host.docker.internal", "host-gateway")
 
@@ -5377,7 +5438,15 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     create_kwargs = {k: v for k, v in run_kwargs.items()
                      if k not in ("detach", "stdin_open")}
     try:
-        container = client.containers.create(**create_kwargs)
+        try:
+            container = client.containers.create(**create_kwargs)
+        except Exception as exc:
+            if not (code_dir and not _use_docker_cp and "bind source path does not exist" in str(exc)):
+                raise
+            # Docker Desktop can refuse a just-extracted directory for a few seconds: copy the code in instead.
+            create_kwargs["mounts"] = [m for m in create_kwargs.get("mounts") or [] if m.get("Source") != code_dir]
+            _use_docker_cp = True
+            container = client.containers.create(**create_kwargs)
     except Exception as exc:
         _close_runtime_api()
         if docker_platform and not _is_docker_transport_error(exc):
@@ -5854,6 +5923,8 @@ def _execute_function_dispatch(func: dict, config: dict, event: dict,
     proxy_url = _proxy_url_for(config)
     if proxy_url:
         result = _execute_function_proxy(func, event, proxy_url, request_id)
+    elif runs_snapstart_in_container(config) and _docker_available and _get_docker_client() is not None:
+        result = _execute_function_provided_warm(func, event, request_id)
     elif LAMBDA_STRICT:
         result = _execute_function_docker(func, event, request_id)
     elif config.get("PackageType") == "Image" and config.get("ImageUri"):

@@ -8372,8 +8372,13 @@ def test_lambda_container_passes_configured_timeout_to_rie(monkeypatch, timeout,
             }},
         },
     )
-    assert captured["environment"]["AWS_LAMBDA_FUNCTION_TIMEOUT"] == str(timeout)
-    assert captured["environment"]["_LAMBDA_TIMEOUT"] == str(timeout)
+    env = captured["environment"]
+    if package_type == "Image":
+        # The image polls MiniStack directly and gets its deadline from /next.
+        assert {"_LAMBDA_FUNCTION_ARN", "_LAMBDA_TIMEOUT", "AWS_LAMBDA_FUNCTION_TIMEOUT"}.isdisjoint(env)
+    else:
+        assert env["AWS_LAMBDA_FUNCTION_TIMEOUT"] == str(timeout)
+        assert env["_LAMBDA_TIMEOUT"] == str(timeout)
 
 
 @pytest.mark.parametrize("package_type", ["Zip", "Image"])
@@ -13635,8 +13640,10 @@ def test_lambda_unrunnable_declared_platform_is_remembered(monkeypatch, tmp_path
         "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:arch-x86-fn",
     }
     code = _make_zip("def handler(e, c): pass")
+    # A refused bind mount is retried once with the code copied in.
+    pinned = ["linux/amd64"] * (2 if "bind source path" in str(failure) else 1)
     lsvc._spawn_lambda_container(config, code)
-    assert runs == ["linux/amd64", None]
+    assert runs == pinned + [None]
     assert pulls == ["linux/amd64"]
 
     runs.clear(), pulls.clear()
@@ -13653,7 +13660,7 @@ def test_lambda_unrunnable_declared_platform_is_remembered(monkeypatch, tmp_path
         lsvc.reset()
         assert lsvc._unrunnable_docker_platforms == set()
     else:
-        assert runs == ["linux/amd64", None] and pulls == ["linux/amd64"]
+        assert runs == pinned + [None] and pulls == ["linux/amd64"]
 
 
 # ─────────────────────────────── SnapStart ───────────────────────────────
@@ -14385,7 +14392,76 @@ def test_snapstart_publish_fails_version_on_broken_init(lam):
         ver = lam.publish_version(FunctionName=fname)
         cfg = _snap_wait_state(lam, fname, ver["Version"], "Failed")
         assert cfg["StateReasonCode"] == "FunctionError"
-        assert "boom-init" in cfg["StateReason"]
+        assert cfg["StateReason"] == "An error occurred during function initialization."
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+@pytest.mark.skipif(
+    os.environ.get("LAMBDA_EXECUTOR", "").lower() != "docker",
+    reason="requires LAMBDA_EXECUTOR=docker and Docker daemon",
+)
+def test_snapstart_docker_publish_runs_init_once_and_fails_a_broken_init(lam):
+    fname = f"snap-docker-{_uuid_mod.uuid4().hex[:8]}"
+    good = ("import os\n_path = '/tmp/inits'\nopen(_path, 'a').write('x')\n"
+            "def handler(event, context):\n    return len(open(_path).read())\n")
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12", Role=_LAMBDA_ROLE, Handler="index.handler",
+        Code={"ZipFile": _zip_lambda(good)}, SnapStart={"ApplyOn": "PublishedVersions"},
+    )
+    try:
+        _snap_wait_active(lam, fname)
+        ver = lam.publish_version(FunctionName=fname)["Version"]
+        _snap_wait_state(lam, fname, ver, "Active", attempts=240)
+        out = lam.invoke(FunctionName=fname, Qualifier=ver)
+        assert json.loads(out["Payload"].read()) == 1
+        lam.update_function_code(FunctionName=fname, ZipFile=_zip_lambda("raise RuntimeError('boom-init')\n"))
+        lam.get_waiter("function_updated_v2").wait(FunctionName=fname)
+        bad = lam.publish_version(FunctionName=fname)["Version"]
+        cfg = _snap_wait_state(lam, fname, bad, "Failed", attempts=240)
+        assert cfg["StateReasonCode"] == "FunctionError"
+        assert "LastUpdateStatus" not in cfg
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_snapstart_version_reports_last_update_status_only_when_active(lam):
+    fname = f"snap-lus-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _zip_lambda(
+            "import time\ntime.sleep(2)\ndef handler(event, context):\n    return 1\n")},
+        SnapStart={"ApplyOn": "PublishedVersions"},
+    )
+    try:
+        _snap_wait_active(lam, fname)
+        good = lam.publish_version(FunctionName=fname)
+        assert good["State"] == "Pending"
+        assert "LastUpdateStatus" not in good
+        pending = lam.get_function_configuration(FunctionName=fname, Qualifier=good["Version"])
+        assert pending["State"] == "Pending"
+        assert "LastUpdateStatus" not in pending
+        active = _snap_wait_state(lam, fname, good["Version"], "Active")
+        assert active["LastUpdateStatus"] == "Successful"
+        for key in ("StateReason", "StateReasonCode", "LastUpdateStatusReason", "LastUpdateStatusReasonCode"):
+            assert key not in active
+        latest = lam.get_function_configuration(FunctionName=fname)
+        assert latest["State"] == "Active"
+        for key in ("StateReason", "StateReasonCode", "LastUpdateStatusReason", "LastUpdateStatusReasonCode"):
+            assert key not in latest
+
+        lam.update_function_code(
+            FunctionName=fname,
+            ZipFile=_zip_lambda("raise RuntimeError('init fails')\n"),
+        )
+        lam.get_waiter("function_updated_v2").wait(FunctionName=fname)
+        bad = lam.publish_version(FunctionName=fname)
+        assert "LastUpdateStatus" not in bad
+        failed = _snap_wait_state(lam, fname, bad["Version"], "Failed")
+        assert "LastUpdateStatus" not in failed
+        assert "LastUpdateStatusReason" not in failed
+        assert "LastUpdateStatusReasonCode" not in failed
     finally:
         lam.delete_function(FunctionName=fname)
 
@@ -16429,7 +16505,7 @@ def test_container_runtime_api_serves_one_event_and_refuses_other_request_ids():
         # A second result for the same request is refused: it was already answered.
         with pytest.raises(_urlerr.HTTPError) as again:
             _urlreq.urlopen(_urlreq.Request(base + "invocation/req-1/error", data=b"{}"), timeout=5)
-        assert again.value.code == 400
+        assert again.value.code == 403
 
         api.submit("req-2", b"{}", deadline_ms=1, function_arn="arn")
         _urlreq.urlopen(base + "invocation/next", timeout=5).read()
@@ -17510,3 +17586,22 @@ def test_lambda_memory_size_is_validated_as_on_aws(lam):
         assert raw.update_function_configuration(FunctionName=name, MemorySize=10240)["MemorySize"] == 10240
     finally:
         raw.delete_function(FunctionName=name)
+
+
+def test_recorded_image_environment_identity(monkeypatch):
+    """Compare the locally meaningful image environment variables with the AWS probe."""
+    from pathlib import Path
+
+    capture = Path(__file__).resolve().parent / "fixtures/aws-recordings/pr19-lambda-image-runtime-api.json"
+    observations = json.loads(capture.read_text())[-1]["response"]["messages"]
+    recorded_names = next(json.loads(line[4:])["v"] for line in observations if line.startswith('OBS {"k":"env_names"'))
+    env = _spawn_capture_run_kwargs(
+        monkeypatch, endpoint="http://localhost:" + os.environ.get("GATEWAY_PORT", "4566"),
+        config_overrides={"PackageType": "Image", "ImageUri": "example/probe:latest"},
+    )["environment"]
+    identity = {"AWS_ACCOUNT_ID", "AWS_LAMBDA_INITIALIZATION_TYPE", "AWS_LAMBDA_LOG_GROUP_NAME", "LAMBDA_TASK_ROOT"}
+    assert set(recorded_names) & identity <= env.keys()
+    assert env["AWS_ACCOUNT_ID"] == "000000000000"
+    assert env["AWS_LAMBDA_INITIALIZATION_TYPE"] == "on-demand"
+    assert env["AWS_LAMBDA_LOG_GROUP_NAME"] == "/aws/lambda/test-hg-fn"
+    assert env["LAMBDA_TASK_ROOT"] == "/var/task"
