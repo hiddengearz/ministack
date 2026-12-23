@@ -1,0 +1,581 @@
+[
+ {
+  "label": "create ms-parity-rec-stream",
+  "op": "CreateFunction",
+  "request": {
+   "FunctionName": "ms-parity-rec-stream",
+   "Runtime": "nodejs22.x",
+   "Handler": "index.handler",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Code": {
+    "ZipFile": {
+     "_bytes_b64": "UEsDBBQAAAAAAMx4jl3vJp52mwMAAJsDAAAIAAAAaW5kZXguanMKY29uc3Qgc2xlZXAgPSAobXMpID0+IG5ldyBQcm9taXNlKChyKSA9PiBzZXRUaW1lb3V0KHIsIG1zKSk7CmV4cG9ydHMuaGFuZGxlciA9IGF3c2xhbWJkYS5zdHJlYW1pZnlSZXNwb25zZShhc3luYyAoZXZlbnQsIHN0cmVhbSwgY29udGV4dCkgPT4gewogIGNvbnN0IHEgPSBldmVudC5xdWVyeVN0cmluZ1BhcmFtZXRlcnMgfHwge307CiAgY29uc3QgbW9kZSA9IGV2ZW50Lm1vZGUgfHwgcS5tb2RlIHx8ICdjaHVua3MnOwogIGNvbnN0IHQwID0gRGF0ZS5ub3coKTsKICBpZiAobW9kZSA9PT0gJ25vcHJlbHVkZScpIHsKICAgIHN0cmVhbS53cml0ZSgnYVxuJyk7IGF3YWl0IHNsZWVwKDEwMDApOyBzdHJlYW0ud3JpdGUoJ2JcbicpOyBzdHJlYW0uZW5kKCk7IHJldHVybjsKICB9CiAgaWYgKG1vZGUgPT09ICdlY2hvJykgewogICAgc3RyZWFtID0gYXdzbGFtYmRhLkh0dHBSZXNwb25zZVN0cmVhbS5mcm9tKHN0cmVhbSwgeyBzdGF0dXNDb2RlOiAyMDAsIGhlYWRlcnM6IHsgJ0NvbnRlbnQtVHlwZSc6ICdhcHBsaWNhdGlvbi9qc29uJyB9IH0pOwogICAgc3RyZWFtLndyaXRlKEpTT04uc3RyaW5naWZ5KGV2ZW50KSk7IHN0cmVhbS5lbmQoKTsgcmV0dXJuOwogIH0KICBzdHJlYW0gPSBhd3NsYW1iZGEuSHR0cFJlc3BvbnNlU3RyZWFtLmZyb20oc3RyZWFtLCB7IHN0YXR1c0NvZGU6IDIwMSwgaGVhZGVyczogeyAnQ29udGVudC1UeXBlJzogJ3RleHQvcGxhaW4nLCAnWC1Qcm9iZSc6ICdvbmUnIH0gfSk7CiAgZm9yIChsZXQgaSA9IDA7IGkgPCAzOyBpKyspIHsgc3RyZWFtLndyaXRlKGBjaHVuayR7aX0gdD0ke0RhdGUubm93KCkgLSB0MH1cbmApOyBhd2FpdCBzbGVlcCgxMDAwKTsgfQogIGlmIChtb2RlID09PSAnZmFpbCcpIHRocm93IG5ldyBFcnJvcignYm9vbSBhZnRlciB3cml0ZScpOwogIHN0cmVhbS5lbmQoKTsKfSk7ClBLAQIUAxQAAAAAAMx4jl3vJp52mwMAAJsDAAAIAAAAAAAAAAAAAACAAQAAAABpbmRleC5qc1BLBQYAAAAAAQABADYAAADBAwAAAAA="
+    }
+   },
+   "Timeout": 30,
+   "Tags": {
+    "purpose": "ministack-parity-recording"
+   }
+  },
+  "response": {
+   "FunctionName": "ms-parity-rec-stream",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-stream",
+   "Runtime": "nodejs22.x",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Handler": "index.handler",
+   "CodeSize": 1037,
+   "Description": "",
+   "Timeout": 30,
+   "MemorySize": 128,
+   "LastModified": "2026-12-14T20:06:25.625+0000",
+   "CodeSha256": "UyneWiq7KqGUPgxcwx9JqT/2AFCN/NEclY77VuqaVIc=",
+   "Version": "$LATEST",
+   "TracingConfig": {
+    "Mode": "PassThrough"
+   },
+   "RevisionId": "<uuid>",
+   "State": "Pending",
+   "StateReason": "The function is being created.",
+   "StateReasonCode": "Creating",
+   "PackageType": "Zip",
+   "Architectures": [
+    "x86_64"
+   ],
+   "EphemeralStorage": {
+    "Size": 512
+   },
+   "SnapStart": {
+    "ApplyOn": "None",
+    "OptimizationStatus": "Off"
+   },
+   "RuntimeVersionConfig": {
+    "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:f68bda84dcd0418d48747f0e789ab9f3930ed72858fdfbf058ff74ab270d8c52"
+   },
+   "LoggingConfig": {
+    "LogFormat": "Text",
+    "LogGroup": "/aws/lambda/ms-parity-rec-stream"
+   }
+  },
+  "http": {
+   "status": 201,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:06:25 GMT",
+    "content-type": "application/json",
+    "content-length": "1447",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.6
+ },
+ {
+  "label": "create function url ms-parity-rec-stream (RESPONSE_STREAM)",
+  "op": "CreateFunctionUrlConfig",
+  "request": {
+   "FunctionName": "ms-parity-rec-stream",
+   "AuthType": "NONE",
+   "InvokeMode": "RESPONSE_STREAM"
+  },
+  "response": {
+   "FunctionUrl": "https://<url-id>.lambda-url.us-east-1.on.aws/",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-stream",
+   "AuthType": "NONE",
+   "CreationTime": "2026-12-14T20:06:30.383402035Z",
+   "InvokeMode": "RESPONSE_STREAM"
+  },
+  "http": {
+   "status": 201,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:06:30 GMT",
+    "content-type": "application/json",
+    "content-length": "280",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.17
+ },
+ {
+  "label": "create ms-parity-rec-echo",
+  "op": "CreateFunction",
+  "request": {
+   "FunctionName": "ms-parity-rec-echo",
+   "Runtime": "nodejs22.x",
+   "Handler": "index.handler",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Code": {
+    "ZipFile": {
+     "_bytes_b64": "UEsDBBQAAAAAAM94jl1uS/NpXQEAAF0BAAAIAAAAaW5kZXguanMKY29uc3Qgc2xlZXAgPSAobXMpID0+IG5ldyBQcm9taXNlKChyKSA9PiBzZXRUaW1lb3V0KHIsIG1zKSk7CmV4cG9ydHMuaGFuZGxlciA9IGFzeW5jIChldmVudCkgPT4gewogIGNvbnN0IHEgPSBldmVudC5xdWVyeVN0cmluZ1BhcmFtZXRlcnMgfHwge307CiAgaWYgKHEuc2xlZXApIGF3YWl0IHNsZWVwKE51bWJlcihxLnNsZWVwKSk7CiAgcmV0dXJuIHsgc3RhdHVzQ29kZTogMjAwLCBoZWFkZXJzOiB7ICdjb250ZW50LXR5cGUnOiAnYXBwbGljYXRpb24vanNvbicsICd4LXByb2JlJzogJ2VjaG8nIH0sIGJvZHk6IEpTT04uc3RyaW5naWZ5KHsgbW9kZTogcS5tb2RlIHx8ICdlY2hvJywgZXZlbnQgfSkgfTsKfTsKUEsBAhQDFAAAAAAAz3iOXW5L82ldAQAAXQEAAAgAAAAAAAAAAAAAAIABAAAAAGluZGV4LmpzUEsFBgAAAAABAAEANgAAAIMBAAAAAA=="
+    }
+   },
+   "Timeout": 30,
+   "Tags": {
+    "purpose": "ministack-parity-recording"
+   }
+  },
+  "response": {
+   "FunctionName": "ms-parity-rec-echo",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-echo",
+   "Runtime": "nodejs22.x",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Handler": "index.handler",
+   "CodeSize": 463,
+   "Description": "",
+   "Timeout": 30,
+   "MemorySize": 128,
+   "LastModified": "2026-12-14T20:06:31.070+0000",
+   "CodeSha256": "Z4ri/y/ieBvuZPi9QUTgAkBOA9YkxgX5TmCeqd/lEoo=",
+   "Version": "$LATEST",
+   "TracingConfig": {
+    "Mode": "PassThrough"
+   },
+   "RevisionId": "<uuid>",
+   "State": "Pending",
+   "StateReason": "The function is being created.",
+   "StateReasonCode": "Creating",
+   "PackageType": "Zip",
+   "Architectures": [
+    "x86_64"
+   ],
+   "EphemeralStorage": {
+    "Size": 512
+   },
+   "SnapStart": {
+    "ApplyOn": "None",
+    "OptimizationStatus": "Off"
+   },
+   "RuntimeVersionConfig": {
+    "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:f68bda84dcd0418d48747f0e789ab9f3930ed72858fdfbf058ff74ab270d8c52"
+   },
+   "LoggingConfig": {
+    "LogFormat": "Text",
+    "LogGroup": "/aws/lambda/ms-parity-rec-echo"
+   }
+  },
+  "http": {
+   "status": 201,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:06:31 GMT",
+    "content-type": "application/json",
+    "content-length": "1440",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.52
+ },
+ {
+  "label": "create function url ms-parity-rec-echo (BUFFERED)",
+  "op": "CreateFunctionUrlConfig",
+  "request": {
+   "FunctionName": "ms-parity-rec-echo",
+   "AuthType": "NONE",
+   "InvokeMode": "BUFFERED"
+  },
+  "response": {
+   "FunctionUrl": "https://<url-id>.lambda-url.us-east-1.on.aws/",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-echo",
+   "AuthType": "NONE",
+   "CreationTime": "2026-12-14T20:06:35.860473954Z",
+   "InvokeMode": "BUFFERED"
+  },
+  "http": {
+   "status": 201,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:06:35 GMT",
+    "content-type": "application/json",
+    "content-length": "271",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.18
+ },
+ {
+  "label": "GetFunctionUrlConfig stream",
+  "op": "GetFunctionUrlConfig",
+  "request": {
+   "FunctionName": "ms-parity-rec-stream"
+  },
+  "response": {
+   "FunctionUrl": "https://<url-id>.lambda-url.us-east-1.on.aws/",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-stream",
+   "AuthType": "NONE",
+   "CreationTime": "2026-12-14T20:06:30.383402035Z",
+   "LastModifiedTime": "2026-12-14T20:06:30.383402035Z",
+   "InvokeMode": "RESPONSE_STREAM"
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:06:46 GMT",
+    "content-type": "application/json",
+    "content-length": "332",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.15
+ },
+ {
+  "label": "function URL RESPONSE_STREAM, prelude 201 + X-Probe, 3 chunks 1s apart",
+  "op": "HTTP GET",
+  "request": {
+   "url": "<function-url>"
+  },
+  "response": {
+   "chunks": [
+    {
+     "t": 0.5,
+     "bytes": "chunk0 t=19\n"
+    },
+    {
+     "t": 1.46,
+     "bytes": "chunk1 t=1022\n"
+    },
+    {
+     "t": 2.46,
+     "bytes": "chunk2 t=2024\n"
+    }
+   ]
+  },
+  "http": {
+   "status": 201,
+   "headers": {
+    "Date": "Mon, 14 Dec 2026 20:06:47 GMT",
+    "Content-Type": "text/plain",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "x-amzn-RequestId": "<redacted>",
+    "X-Amzn-Trace-Id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>",
+    "x-probe": "one"
+   }
+  },
+  "seconds": 3.47
+ },
+ {
+  "label": "function URL RESPONSE_STREAM, no prelude, 2 chunks",
+  "op": "HTTP GET",
+  "request": {
+   "url": "<function-url>?mode=noprelude"
+  },
+  "response": {
+   "chunks": [
+    {
+     "t": 0.05,
+     "bytes": "a\n"
+    },
+    {
+     "t": 1.05,
+     "bytes": "b\n"
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "Date": "Mon, 14 Dec 2026 20:06:50 GMT",
+    "Content-Type": "application/octet-stream",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "x-amzn-RequestId": "<redacted>",
+    "X-Amzn-Trace-Id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>"
+   }
+  },
+  "seconds": 1.05
+ },
+ {
+  "label": "function URL RESPONSE_STREAM, failure after writing",
+  "op": "HTTP GET",
+  "request": {
+   "url": "<function-url>?mode=fail"
+  },
+  "response": {
+   "chunks": [
+    {
+     "t": 0.06,
+     "bytes": "chunk0 t=0\n"
+    },
+    {
+     "t": 1.06,
+     "bytes": "chunk1 t=1001\n"
+    },
+    {
+     "t": 2.06,
+     "bytes": "chunk2 t=2002\n"
+    }
+   ]
+  },
+  "http": {
+   "status": 201,
+   "headers": {
+    "Date": "Mon, 14 Dec 2026 20:06:51 GMT",
+    "Content-Type": "text/plain",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "x-amzn-RequestId": "<redacted>",
+    "X-Amzn-Trace-Id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>",
+    "x-probe": "one"
+   }
+  },
+  "seconds": 3.08
+ },
+ {
+  "label": "function URL RESPONSE_STREAM, echo of the event (request side)",
+  "op": "HTTP GET",
+  "request": {
+   "url": "<function-url>foo/bar?mode=echo&x=1"
+  },
+  "response": {
+   "chunks": [
+    {
+     "t": 0.05,
+     "bytes": "{\"version\":\"2.0\",\"routeKey\":\"$default\",\"rawPath\":\"/foo/bar\",\"rawQueryString\":\"mode=echo&x=1\",\"headers\":{\"x-amzn-tls-cipher-suite\":\"TLS_AES_128_GCM_SHA256\",\"x-amzn-tls-version\":\"TLSv1.3\",\"x-amzn-trace-id\":\"Root=1-<trace>\",\"x-forwarded-proto\":\"https\",\"host\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"x-forwarded-port\":\"443\",\"x-forwarded-for\":\"<client-ip>\",\"accept-encoding\":\"identity\",\"user-agent\":\"python-urllib3/2.6.3\"},\"queryStringParameters\":{\"mode\":\"echo\",\"x\":\"1\"},\"requestContext\":{\"accountId\":\"anonymous\",\"apiId\":\"<url-id>\",\"domainName\":\"<url-id>.lambda-url.us-east-1.on.aws\",\"domainPrefix\":\"<url-id>\",\"http\":{\"method\":\"GET\",\"path\":\"/foo/bar\",\"protocol\":\"HTTP/1.1\",\"sourceIp\":\"<client-ip>\",\"userAgent\":\"python-urllib3/2.6.3\"},\"requestId\":\"<uuid>\",\"routeKey\":\"$default\",\"stage\":\"$default\",\"time\":\"14/Dec/2026:20:06:54 +0000\",\"timeEpoch\":1797278814186},\"isBase64Encoded\":false}"
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "Date": "Mon, 14 Dec 2026 20:06:54 GMT",
+    "Content-Type": "application/json",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "x-amzn-RequestId": "<redacted>",
+    "X-Amzn-Trace-Id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>"
+   }
+  },
+  "seconds": 0.05
+ },
+ {
+  "label": "Invoke (buffered API) of the streaming function",
+  "op": "Invoke",
+  "request": {
+   "FunctionName": "ms-parity-rec-stream",
+   "Payload": {
+    "_bytes_b64": "eyJtb2RlIjoiY2h1bmtzIn0="
+   }
+  },
+  "response": {
+   "StatusCode": 200,
+   "ExecutedVersion": "$LATEST",
+   "Payload": {
+    "_stream": "{\"statusCode\":201,\"headers\":{\"Content-Type\":\"text/plain\",\"X-Probe\":\"one\"}}\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000chunk0 t=0\nchunk1 t=1000\nchunk2 t=2001\n"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:07:10 GMT",
+    "content-type": "application/json",
+    "content-length": "121",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>",
+    "x-amzn-remapped-content-length": "0",
+    "x-amz-executed-version": "$LATEST",
+    "x-amzn-trace-id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>"
+   }
+  },
+  "seconds": 3.12
+ },
+ {
+  "label": "Invoke (buffered API) of the streaming function, fail after write",
+  "op": "Invoke",
+  "request": {
+   "FunctionName": "ms-parity-rec-stream",
+   "Payload": {
+    "_bytes_b64": "eyJtb2RlIjoiZmFpbCJ9"
+   }
+  },
+  "response": {
+   "StatusCode": 200,
+   "ExecutedVersion": "$LATEST",
+   "Payload": {
+    "_stream": "{\"statusCode\":201,\"headers\":{\"Content-Type\":\"text/plain\",\"X-Probe\":\"one\"}}\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000chunk0 t=0\nchunk1 t=1000\nchunk2 t=2001\n"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:07:13 GMT",
+    "content-type": "application/json",
+    "content-length": "121",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>",
+    "x-amzn-remapped-content-length": "0",
+    "x-amz-executed-version": "$LATEST",
+    "x-amzn-trace-id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>"
+   }
+  },
+  "seconds": 3.07
+ },
+ {
+  "label": "InvokeWithResponseStream, 3 chunks",
+  "op": "InvokeWithResponseStream",
+  "request": {
+   "FunctionName": "ms-parity-rec-stream",
+   "Payload": "{\"mode\":\"chunks\"}"
+  },
+  "response": {
+   "StatusCode": 200,
+   "ExecutedVersion": "$LATEST",
+   "ResponseStreamContentType": "application/vnd.amazon.eventstream",
+   "events": [
+    {
+     "t": 0.05,
+     "event": "PayloadChunk",
+     "value": {
+      "Payload": "{\"statusCode\":201,\"headers\":{\"Content-Type\":\"text/plain\",\"X-Probe\":\"one\"}}\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000chunk0 t=0\n"
+     }
+    },
+    {
+     "t": 1.05,
+     "event": "PayloadChunk",
+     "value": {
+      "Payload": "chunk1 t=1001\n"
+     }
+    },
+    {
+     "t": 2.06,
+     "event": "PayloadChunk",
+     "value": {
+      "Payload": "chunk2 t=2002\n"
+     }
+    },
+    {
+     "t": 3.06,
+     "event": "InvokeComplete",
+     "value": {}
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:07:13 GMT",
+    "content-type": "application/vnd.amazon.eventstream",
+    "transfer-encoding": "chunked",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-executed-version": "$LATEST",
+    "x-amzn-trace-id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>",
+    "x-amzn-remapped-content-type": "application/vnd.awslambda.http-integration-response"
+   }
+  },
+  "seconds": 3.06
+ },
+ {
+  "label": "InvokeWithResponseStream, fail after write",
+  "op": "InvokeWithResponseStream",
+  "request": {
+   "FunctionName": "ms-parity-rec-stream",
+   "Payload": "{\"mode\":\"fail\"}"
+  },
+  "response": {
+   "StatusCode": 200,
+   "ExecutedVersion": "$LATEST",
+   "ResponseStreamContentType": "application/vnd.amazon.eventstream",
+   "events": [
+    {
+     "t": 0.05,
+     "event": "PayloadChunk",
+     "value": {
+      "Payload": "{\"statusCode\":201,\"headers\":{\"Content-Type\":\"text/plain\",\"X-Probe\":\"one\"}}\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000chunk0 t=0\n"
+     }
+    },
+    {
+     "t": 1.05,
+     "event": "PayloadChunk",
+     "value": {
+      "Payload": "chunk1 t=1001\n"
+     }
+    },
+    {
+     "t": 2.05,
+     "event": "PayloadChunk",
+     "value": {
+      "Payload": "chunk2 t=2003\n"
+     }
+    },
+    {
+     "t": 3.05,
+     "event": "InvokeComplete",
+     "value": {
+      "ErrorCode": "Error",
+      "ErrorDetails": "{\"errorType\":\"Error\",\"errorMessage\":\"boom after write\",\"trace\":[\"Error: boom after write\",\"    at Runtime.handler (/var/task/index.js:16:30)\",\"    at async Runtime.handleOnceStreaming (file:///var/runtime/index.mjs:1240:26)\"]}"
+     }
+    }
+   ]
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:07:16 GMT",
+    "content-type": "application/vnd.amazon.eventstream",
+    "transfer-encoding": "chunked",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>",
+    "x-amz-executed-version": "$LATEST",
+    "x-amzn-trace-id": "Root=1-<trace>;Parent=<parent>;Sampled=0;Lineage=<lineage>",
+    "x-amzn-remapped-content-type": "application/vnd.awslambda.http-integration-response"
+   }
+  },
+  "seconds": 3.06
+ },
+ {
+  "label": "InvokeWithResponseStream, stream function",
+  "op": "GetFunctionConfiguration",
+  "request": {
+   "FunctionName": "ms-parity-rec-stream"
+  },
+  "response": {
+   "FunctionName": "ms-parity-rec-stream",
+   "FunctionArn": "arn:aws:lambda:us-east-1:111111111111:function:ms-parity-rec-stream",
+   "Runtime": "nodejs22.x",
+   "Role": "arn:aws:iam::111111111111:role/ms-parity-rec-role",
+   "Handler": "index.handler",
+   "CodeSize": 1037,
+   "Description": "",
+   "Timeout": 30,
+   "MemorySize": 128,
+   "LastModified": "2026-12-14T20:06:25.625+0000",
+   "CodeSha256": "UyneWiq7KqGUPgxcwx9JqT/2AFCN/NEclY77VuqaVIc=",
+   "Version": "$LATEST",
+   "TracingConfig": {
+    "Mode": "PassThrough"
+   },
+   "RevisionId": "<uuid>",
+   "State": "Active",
+   "LastUpdateStatus": "Successful",
+   "PackageType": "Zip",
+   "Architectures": [
+    "x86_64"
+   ],
+   "EphemeralStorage": {
+    "Size": 512
+   },
+   "SnapStart": {
+    "ApplyOn": "None",
+    "OptimizationStatus": "Off"
+   },
+   "RuntimeVersionConfig": {
+    "RuntimeVersionArn": "arn:aws:lambda:us-east-1::runtime:f68bda84dcd0418d48747f0e789ab9f3930ed72858fdfbf058ff74ab270d8c52"
+   },
+   "LoggingConfig": {
+    "LogFormat": "Text",
+    "LogGroup": "/aws/lambda/ms-parity-rec-stream"
+   }
+  },
+  "http": {
+   "status": 200,
+   "headers": {
+    "date": "Mon, 14 Dec 2026 20:07:19 GMT",
+    "content-type": "application/json",
+    "content-length": "1420",
+    "connection": "keep-alive",
+    "x-amzn-requestid": "<redacted>"
+   }
+  },
+  "seconds": 0.16
+ }
+]

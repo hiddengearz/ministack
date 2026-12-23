@@ -26,6 +26,7 @@ with the event piped through stdin (safe from injection).
 SQS event source mappings poll the queue in a background thread.
 """
 
+import asyncio
 import base64
 import contextvars
 import copy
@@ -64,6 +65,7 @@ from ministack.core.lambda_runtime import (
     MISSING_BOOTSTRAP_MESSAGE,
     RESPONSE_FD_ENV,
     LambdaServiceError,
+    ResponseStreamRelay,
     RuntimeExitError,
     acquire_worker,
     ensure_spawned,
@@ -81,6 +83,7 @@ from ministack.core.responses import (
     _12_DIGIT_RE,
     AccountRegionScopedDict,
     AccountScopedDict,
+    StreamingResponse,
     _request_account_id,
     _request_region,
     apply_image_prefix,
@@ -2910,76 +2913,109 @@ def _es_encode_message(headers: dict[str, str], payload: bytes) -> bytes:
     return msg_head + message_crc
 
 
-def _build_response_stream(payload: bytes, error: dict | None) -> bytes:
-    """Build the full vnd.amazon.eventstream body for InvokeWithResponseStream.
+def _eventstream_payload(payload):
+    return _es_encode_message({
+        ":message-type": "event",
+        ":event-type": "PayloadChunk",
+        ":content-type": "application/octet-stream",
+    }, payload)
 
-    Real AWS emits the response as PayloadChunk events followed by one
-    InvokeComplete. A failed invocation is reported on InvokeComplete, whose
-    members (botocore model: ErrorCode, ErrorDetails, LogResult) are the
-    event's JSON body; absent when the invocation succeeded.
-    """
-    stream = b""
-    if payload:
-        stream += _es_encode_message({
-            ":message-type": "event",
-            ":event-type": "PayloadChunk",
-            ":content-type": "application/octet-stream",
-        }, payload)
-    stream += _es_encode_message({
+
+def _eventstream_complete(result, fallback_payload=b"", function_error=None):
+    error = {}
+    if result.get("error") or function_error:
+        body = result.get("body")
+        error = {
+            "ErrorCode": (body.get("errorType") if isinstance(body, dict) else None)
+            or function_error or result.get("function_error") or "Unhandled",
+            "ErrorDetails": (json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+                             if isinstance(body, dict) else fallback_payload.decode("utf-8", "replace")),
+        }
+    return _es_encode_message({
         ":message-type": "event",
         ":event-type": "InvokeComplete",
         ":content-type": "application/json",
-    }, json.dumps(error or {}).encode())
-    return stream
+    }, json.dumps(error, separators=(",", ":")).encode())
+
+
+_response_chunk_sink = contextvars.ContextVar("lambda_response_chunk_sink", default=None)
+
+
+class _LiveResponse:
+    """Bridge streaming runtime writes from the worker thread to the ASGI response."""
+
+    def __init__(self):
+        self.loop = asyncio.get_running_loop()
+        self.chunks = asyncio.Queue()
+        self.executed_version = "$LATEST"
+        self.disconnected = False
+
+    def _deliver(self, chunk):
+        if not self.disconnected:
+            self.chunks.put_nowait(chunk)
+
+    def publish(self, chunk):
+        self.loop.call_soon_threadsafe(self._deliver, chunk)
+
+    async def start(self, invoke):
+        async def run():
+            try:
+                return await invoke
+            finally:
+                self.chunks.put_nowait(None)
+
+        self.task = asyncio.create_task(run())
+        self.task.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+        try:
+            return await self.chunks.get()
+        except asyncio.CancelledError:
+            self.disconnected = True
+            raise
+
+    def body(self, first, encode, complete=None):
+        async def run(send, receive):
+            try:
+                chunk = first
+                while chunk is not None:
+                    if chunk:
+                        await send({"type": "http.response.body", "body": encode(chunk), "more_body": True})
+                    chunk = await self.chunks.get()
+                result = await self.task
+                final = complete(result) if complete else b""
+                await send({"type": "http.response.body", "body": final, "more_body": False})
+            finally:
+                self.disconnected = True
+
+        return StreamingResponse(run)
 
 
 async def _invoke_with_response_stream(name: str, event: dict, headers: dict,
                                         path_qualifier: str | None = None,
                                         query_params: dict | None = None):
-    """AWS `InvokeWithResponseStream` — streaming invocation.
-
-    Real AWS frames the response using vnd.amazon.eventstream: a sequence of
-    binary messages (`PayloadChunk`, then `InvokeComplete`), each with a
-    prelude CRC and a message CRC. SDK clients (boto3's EventStream parser,
-    AWS SDK for Java v2, etc.) validate both CRCs and will raise on a single
-    flipped bit.
-
-    A response-streaming handler's bytes are what it wrote to its response
-    stream. If it fails after writing, the runtime reports the failure in the
-    Lambda-Runtime-Function-Error-Type / -Body trailers, and Lambda forwards
-    that metadata to the client: the bytes already written still arrive, and
-    InvokeComplete carries the error type as ErrorCode and the runtime's error
-    document as ErrorDetails. The bytes are sent once the invocation ends,
-    not as the handler writes them.
-    """
+    """Frame payload writes as AWS eventstream messages followed by InvokeComplete."""
     sink: list = []
-    status, resp_headers, resp_body = await _invoke(name, event, headers, path_qualifier, query_params,
-                                                    result_sink=sink)
-    # An HTTP-level failure (ResourceNotFoundException 404, throttles, ...)
-    # never streams on AWS: the error is a plain JSON response, and wrapping
-    # it in an eventstream envelope crashes SDK parsers. Only a 200 —
-    # including a handler error, which rides InvokeComplete — is framed.
+    live = _LiveResponse()
+    first = await live.start(_invoke(name, event, headers, path_qualifier, query_params, result_sink=sink, live=live))
+    out_headers = {
+        "Content-Type": "application/vnd.amazon.eventstream",
+        "X-Amzn-Lambda-Response-Streamed": "true",
+        "X-Amz-Executed-Version": live.executed_version,
+    }
+    if first is not None:
+        if _split_stream_prelude(first)[0] is not None:
+            out_headers["X-Amzn-Remapped-Content-Type"] = "application/vnd.awslambda.http-integration-response"
+        return 200, out_headers, live.body(first, _eventstream_payload, lambda _: _eventstream_complete(sink[0]))
+
+    status, resp_headers, resp_body = await live.task
     if status != 200:
         return status, resp_headers, resp_body
     result = sink[0] if sink else {}
     function_error = (resp_headers or {}).get("X-Amz-Function-Error")
-    payload = result["stream"] if "stream" in result else (resp_body or b"")
-    error = None
-    if function_error:
-        body = result.get("body")
-        error_type = body.get("errorType") if isinstance(body, dict) else None
-        error = {
-            "ErrorCode": error_type or function_error,
-            "ErrorDetails": json.dumps(body) if isinstance(body, dict) else (resp_body or b"").decode("utf-8", "replace"),
-        }
-    stream_bytes = _build_response_stream(payload, error)
-    out_headers = {
-        "Content-Type": "application/vnd.amazon.eventstream",
-        "X-Amzn-Lambda-Response-Streamed": "true",
-    }
+    payload = result.get("stream", resp_body or b"")
     if function_error:
         out_headers["X-Amz-Function-Error"] = function_error
-    return status, out_headers, stream_bytes
+    frame = _eventstream_payload(payload) if payload else b""
+    return status, out_headers, frame + _eventstream_complete(result, resp_body or b"", function_error)
 
 
 def _list_functions(query_params: dict):
@@ -3307,7 +3343,7 @@ def _update_config(name: str, data: dict):
 
 
 async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | None = None,
-                  query_params: dict | None = None, result_sink: list | None = None):
+                  query_params: dict | None = None, result_sink: list | None = None, live: _LiveResponse | None = None):
     if name not in _functions:
         return error_response_json(
             "ResourceNotFoundException",
@@ -3446,8 +3482,9 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
     # RequestResponse — execute in worker thread so nested SDK calls
     # from the Lambda process can still reach this ASGI server.
     _t_start = time.time()
-    result = await run_reentrant(_execute_function_with_config_scope, exec_record, event, invocation_id,
-                                 thread_name="ministack-lambda-invoke")
+    if live is not None:
+        live.executed_version = executed_version
+    result = await _execute_lambda_request(exec_record, event, invocation_id, live, "ministack-lambda-invoke")
     if result_sink is not None:
         result_sink.append(result)
     _duration_ms = (time.time() - _t_start) * 1000.0
@@ -3503,6 +3540,10 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
     if result.get("service_error"):
         return error_response_json("ServiceException", (result.get("body") or {}).get("message", ""), 500,
                                    content_type="application/json")
+
+    if result.get("stream") and live is None:
+        resp_headers["X-Amzn-Remapped-Content-Length"] = "0"
+        return 200, resp_headers, result["stream"]
 
     if result.get("error"):
         # AWS distinguishes Handled (user returned error-shaped payload) from
@@ -3709,6 +3750,9 @@ def _kill_pool_entry(entry: dict) -> None:
     """Stop + remove the container, clean its tmpdir."""
     container = entry.get("container")
     if container is not None:
+        relay = getattr(container, "_ms_stream_relay", None)
+        if relay is not None:
+            relay.close()
         try:
             container.stop(timeout=2)
         except Exception:
@@ -4425,7 +4469,7 @@ def _rie_terminal_result(exc: BaseException, timeout: int, logs: str, request_id
     }
 
 
-def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
+def _invoke_rie(container, event: dict, timeout: int, request_id: str, *, relay=None) -> dict:
     """POST event to a running RIE container's HTTP endpoint."""
     import urllib.request
     # A CloudFormation custom-resource ResponseURL points at ministack on the
@@ -4487,6 +4531,13 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
                     stdout=True, stderr=True, since=invoke_time).decode("utf-8", errors="replace").strip())
                    and time.monotonic() < deadline):
                 time.sleep(0.05)
+            # The two POSTs can finish in either order. Only the relay
+            # acknowledges RIE with the raw invocation path (not JSON).
+            if relay and raw == f"/2018-06-01/runtime/invocation/{request_id}/response".encode():
+                outcome = relay.wait(max(0, invoke_time + timeout - time.time()))
+                if not outcome or outcome[0] != "stream":
+                    return _rie_terminal_result(TimeoutError(), timeout, logs, request_id)
+                return {**_runtime_stream_result(outcome, logs), "log_source": "rie"}
             err_header = (resp.headers.get("X-Amz-Function-Error")
                           or resp.headers.get("Lambda-Runtime-Function-Error-Type") or "")
             # RIE owns the platform lines, including handler errors returned as HTTP 200.
@@ -4495,7 +4546,9 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
             if raw_payload:
                 result["raw_payload"] = True
             function_error = _classify_function_error(parsed, err_header)
-            streamed_error = _rie_streamed_invoke_error(logs, request_id) if function_error is None else None
+            # Retain the log fallback only for runtimes without our relay.
+            streamed_error = (_rie_streamed_invoke_error(logs, request_id)
+                              if relay is None and function_error is None else None)
             if streamed_error is not None:
                 # What the handler wrote before it failed is the stream's body.
                 result.update(body=streamed_error, error=True, function_error="Unhandled", stream=raw)
@@ -4548,6 +4601,14 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
         "body": {"errorMessage": f"Lambda RIE failed: {stdout[:500]}", "errorType": "Runtime.ExitError"},
         "error": True, "log": stdout,
     }
+
+
+def _runtime_stream_result(outcome, logs):
+    _, payload, error = outcome
+    result = {"body": payload, "stream": payload, "log": logs}
+    if error:
+        result.update(body=error, error=True, function_error="Unhandled")
+    return result
 
 
 def _parse_docker_flags(flags: str) -> dict:
@@ -4751,6 +4812,41 @@ def handler(event, context):
         except Exception:
             pass
     return _target(event, context)
+'''
+
+# Preload before the runtime initializes. Node.js 24's client captures
+# http.request before loading the handler, unlike the Node.js 22 client.
+_JS_STREAM_RELAY = '''\
+const http = require("http");
+// RIE buffers /response and drops HTTP trailers. Send just the runtime's
+// streaming POST to the environment's MiniStack listener.
+const relay = process.env._MS_STREAM_API;
+if (relay) {
+  const [hostname, port] = relay.split(":");
+  const request = http.request;
+  http.request = function(options, callback) {
+    if (options?.headers?.["Lambda-Runtime-Function-Response-Mode"] !== "streaming" ||
+        options.hostname + ":" + options.port !== process.env.AWS_LAMBDA_RUNTIME_API ||
+        !options.path?.startsWith("/2018-06-01/runtime/invocation/")) {
+      return request.apply(this, arguments);
+    }
+    // Node 24 polls /next immediately on failure, without waiting for
+    // the response callback. Open the RIE request now and finish it in
+    // the same turn as the stream so /next cannot overtake the response.
+    const ack = request({...options, headers: {"Content-Length": Buffer.byteLength(options.path)}}, callback);
+    const stream = request({...options, hostname, port, agent: false}, res => res.resume());
+    ack.on("error", err => stream.destroy(err));
+    stream.on("error", () => ack.destroy());
+    ack.flushHeaders();
+    const end = stream.end;
+    stream.end = function(...args) {
+      const result = end.apply(this, args);
+      ack.end(options.path);
+      return result;
+    };
+    return stream;
+  };
+}
 '''
 
 _JS_CTX_ARN_SHIM = '''\
@@ -5213,6 +5309,7 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     # The function's MemorySize is the container's memory, with no swap on top (AWS's sandbox has none).
     memory = f"{int(config.get('MemorySize') or 128)}m"
     run_kwargs["mem_limit"] = run_kwargs["memswap_limit"] = memory
+    relay = False
     if package_type == "Image":
         # User image brings its own entrypoint. ImageConfig can override.
         if image_config.get("EntryPoint"):
@@ -5234,6 +5331,11 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         # control-plane FunctionArn (already in ``_LAMBDA_FUNCTION_ARN``)
         # before user code sees it. ``provided`` bootstraps and Image-type
         # functions own their code path end-to-end and cannot be shimmed.
+        if runtime.startswith("nodejs"):
+            relay = _write_shim_file(code_dir, "_ms_stream.cjs", _JS_STREAM_RELAY)
+            if relay:
+                options = container_env.get("NODE_OPTIONS", "")
+                container_env["NODE_OPTIONS"] = f"--require=/var/task/_ms_stream.cjs {options}".rstrip()
         shim_cmd = _write_context_arn_shim(code_dir, runtime, handler)
         if shim_cmd:
             container_env["_MS_REAL_HANDLER"] = handler
@@ -5355,6 +5457,21 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
                 return _platform_fallback(f"pull failed: {exc}")
             raise RuntimeError(f"Failed to pull image {image}: {exc}")
 
+    stream_relay = None
+    if relay:
+        bind_host = runtime_api_bind_host()
+        relay_host = "host.docker.internal"
+        if _running_in_container():
+            me = client.containers.get(os.environ.get("HOSTNAME", ""))
+            networks = me.attrs["NetworkSettings"]["Networks"]
+            bind_host = relay_host = networks[network or "bridge"]["IPAddress"]
+        else:
+            if not isinstance(bind_host, str) or not bind_host or bind_host == "0.0.0.0":
+                bind_host = "127.0.0.1"
+            run_kwargs.setdefault("extra_hosts", {}).setdefault(relay_host, "host-gateway")
+        stream_relay = ResponseStreamRelay(bind_host)
+        container_env["_MS_STREAM_API"] = f"{relay_host}:{stream_relay.port}"
+
     # Always create then start, never containers.run(): run() creates the
     # container before starting it and drops the handle when start raises, so
     # a failed start (a daemon read timeout, say) would leave it behind.
@@ -5371,6 +5488,8 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
             _use_docker_cp = True
             container = client.containers.create(**create_kwargs)
     except Exception as exc:
+        if stream_relay:
+            stream_relay.close()
         if docker_platform and not _is_docker_transport_error(exc):
             return _platform_fallback(f"container create failed: {exc}")
         raise
@@ -5392,6 +5511,14 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
             for target, source in trust_copies or ():
                 _docker_cp_file(container, source, target)
         container.start()
+        if stream_relay:
+            if bind_host == "127.0.0.1":
+                stream_relay.allowed = {"127.0.0.1"}
+            else:
+                container.reload()
+                networks = container.attrs["NetworkSettings"]["Networks"]
+                stream_relay.allowed = {n["IPAddress"] for n in networks.values() if n.get("IPAddress")}
+            container._ms_stream_relay = stream_relay
         if s3_host:
             _register_s3_hosts_container(container, s3_host, s3_buckets)
     except Exception as exc:
@@ -5400,6 +5527,8 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         except Exception as rm_exc:
             logger.warning("Lambda %s: could not remove container %s after a failed start: %s",
                            config.get("FunctionName"), getattr(container, "id", "?"), rm_exc)
+        if stream_relay:
+            stream_relay.close()
         if docker_platform and not _is_docker_transport_error(exc):
             return _platform_fallback(f"container start failed: {exc}")
         raise
@@ -5425,6 +5554,8 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
                 container.remove(force=True, v=True)
             except Exception:
                 pass
+            if stream_relay:
+                stream_relay.close()
             return _platform_fallback(
                 f"container exited immediately: {tail or 'no output'}")
 
@@ -5520,7 +5651,15 @@ def _execute_function_docker(func: dict, event: dict, request_id: str) -> dict:
         time.sleep(0.05)
 
     try:
-        result = _invoke_rie(entry["container"], event, timeout, request_id)
+        relay = getattr(entry["container"], "_ms_stream_relay", None)
+        if relay is None:
+            result = _invoke_rie(entry["container"], event, timeout, request_id)
+        else:
+            relay.expect_stream(request_id, _response_chunk_sink.get())
+            try:
+                result = _invoke_rie(entry["container"], event, timeout, request_id, relay=relay)
+            finally:
+                relay.expect_stream(None, None)
         # `timeout` is _invoke_rie's internal signal to this function; pop it so
         # only the caller-facing keys survive into the invoke response.
         if result.pop("timeout", False):
@@ -6032,6 +6171,7 @@ def _execute_function_warm(func: dict, event: dict, request_id: str) -> dict:
             invoked_function_arn=config.get("FunctionArn", ""),
             depth=_invoke_depth.get(),
             durable=_durable_env_overlay(),
+            **({"on_chunk": sink} if (sink := _response_chunk_sink.get()) is not None else {}),
         )
         # A response-streaming handler's bytes, whether it finished or failed part way.
         streamed = {"stream": base64.b64decode(result["stream"])} if "stream" in result else {}
@@ -9370,12 +9510,20 @@ async def handle_function_url_request(
                                       anonymous=cfg.get("AuthType") == "NONE", trace_root=trace_root)
     event["requestContext"]["requestId"] = request_id
     exec_record = _execution_record_for_config(func_data, func_config)
-    result = await run_reentrant(_execute_function_with_config_scope, exec_record, event, request_id,
-                                 thread_name="ministack-lambda-url")
-
     lineage = "%08x" % zlib.crc32(func_config.get("FunctionArn", func_name).encode())
     invoke_headers = {"x-amzn-RequestId": request_id,
                       "X-Amzn-Trace-Id": f"{trace_root};Parent={secrets.token_hex(8)};Sampled=0;Lineage=1:{lineage}:0"}
+    if cfg.get("InvokeMode") == "RESPONSE_STREAM":
+        live = _LiveResponse()
+        first = await live.start(_execute_lambda_request(exec_record, event, request_id, live, "ministack-lambda-url"))
+        if first is not None:
+            status, resp_headers, data = _function_url_stream_response({"stream": first}, cors_headers)
+            _apply_headers_case_insensitively(resp_headers, invoke_headers)
+            return status, resp_headers, live.body(data, lambda chunk: chunk)
+        result = await live.task
+    else:
+        result = await _execute_lambda_request(exec_record, event, request_id, None, "ministack-lambda-url")
+
     # A stream that failed after it was written to has already sent its prelude, so what was written stands.
     if (cfg.get("InvokeMode") == "RESPONSE_STREAM" and not result.get("throttle")
             and (not result.get("error") or result.get("stream"))):
@@ -9385,6 +9533,15 @@ async def handle_function_url_request(
         status, resp_headers, data = _function_url_proxy_response(proxy_response, cors_headers)
     _apply_headers_case_insensitively(resp_headers, invoke_headers)
     return status, resp_headers, data
+
+
+async def _execute_lambda_request(exec_record, event, request_id, live, thread_name):
+    token = _response_chunk_sink.set(live.publish if live is not None else None)
+    try:
+        return await run_reentrant(_execute_function_with_config_scope, exec_record, event, request_id,
+                                   thread_name=thread_name)
+    finally:
+        _response_chunk_sink.reset(token)
 
 
 def _apply_headers_case_insensitively(base: dict, overrides: dict) -> None:
