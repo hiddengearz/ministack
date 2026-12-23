@@ -388,6 +388,7 @@ def _restore_state(data):
     _restore_regional_store(_internet_gateways, data.get("internet_gateways", {}))
     _restore_regional_store(_addresses, data.get("addresses", {}))
     _restore_regional_store(_tags, data.get("tags", {}))
+    _split_stored_sg_permissions()
     _restore_regional_store(_route_tables, data.get("route_tables", {}))
     _restore_regional_store(_network_interfaces, data.get("network_interfaces", {}))
     _restore_regional_store(_vpc_endpoints, data.get("vpc_endpoints", {}))
@@ -1759,6 +1760,39 @@ def _sg_rule_id(sg_id, is_egress, rule):
     return f"sgr-{digest}"
 
 
+_SG_SOURCES = ("IpRanges", "Ipv6Ranges", "PrefixListIds", "UserIdGroupPairs")
+
+
+def _sg_permission_rules(perm):
+    sources = [(key, entry) for key in _SG_SOURCES for entry in perm.get(key, [])]
+    if len(sources) <= 1:
+        return [perm]
+    base = {k: v for k, v in perm.items() if k != "SecurityGroupRuleId"}
+    base["_permission_id"] = new_uuid()  # Preserve the original grouping in DescribeSecurityGroups.
+    base.update({key: [] for key in _SG_SOURCES})
+    return [{**base, key: [entry]} for key, entry in sources]
+
+
+def _split_stored_sg_permissions():
+    # Older snapshots assigned one id and tag set to every source in a permission.
+    for (account, region, sg_id), sg in _security_groups.all_items():
+        for egress, key in ((False, "IpPermissions"), (True, "IpPermissionsEgress")):
+            rules = []
+            for perm in sg.get(key, []):
+                parts = _sg_permission_rules(perm)
+                if len(parts) > 1:
+                    old_id = _sg_rule_id(sg_id, egress, perm)
+                    parts[0]["SecurityGroupRuleId"] = old_id
+                    tags = _tags.get_scoped(account, region, old_id)
+                    for i, rule in enumerate(parts[1:], 1):
+                        digest = hashlib.sha1(f"{old_id}:{i}".encode()).hexdigest()[:17]
+                        rule["SecurityGroupRuleId"] = f"sgr-{digest}"
+                        if tags:
+                            _tags.set_scoped(account, region, rule["SecurityGroupRuleId"], list(tags))
+                rules.extend(parts)
+            sg[key] = rules
+
+
 def _sg_rule_arn(rule_id):
     return f"arn:aws:ec2:{get_region()}:{get_account_id()}:security-group-rule/{rule_id}"
 
@@ -1840,6 +1874,7 @@ def _sg_rule_xml(sg_id, rule, is_egress=False):
                   f"</item>")
     for pair in rule.get("UserIdGroupPairs", []):
         ref_gid = pair.get("GroupId", "") if isinstance(pair, dict) else str(pair)
+        owner = pair.get("UserId") if isinstance(pair, dict) else None
         items += (f"<item>"
                   f"<securityGroupRuleId>{_esc(str(rule_id))}</securityGroupRuleId>"
                   f"<groupId>{_esc(str(sg_id))}</groupId>"
@@ -1850,7 +1885,7 @@ def _sg_rule_xml(sg_id, rule, is_egress=False):
                   f"<toPort>{_esc(str(rule.get('ToPort', -1)))}</toPort>"
                   f"<referencedGroupInfo>"
                   f"<groupId>{_esc(str(ref_gid))}</groupId>"
-                  f"<userId>{get_account_id()}</userId>"
+                  f"<userId>{_esc(owner or get_account_id())}</userId>"
                   f"</referencedGroupInfo>"
                   f"{desc_xml}"
                   f"{suffix}"
@@ -1915,9 +1950,9 @@ def _strip_descriptions(rule):
     """Return a copy of rule with Description stripped from all range entries for comparison."""
     r = {
         k: v for k, v in dict(rule).items()
-        if k not in ("SecurityGroupRuleId", "Description")
+        if k not in ("SecurityGroupRuleId", "_permission_id", "Description")
     }
-    for key in ("IpRanges", "Ipv6Ranges", "PrefixListIds"):
+    for key in _SG_SOURCES:
         r[key] = [{k: v for k, v in entry.items() if k != "Description"} if isinstance(entry, dict) else entry
                   for entry in r.get(key, [])]
     return r
@@ -1935,6 +1970,9 @@ def _ignores_ports(protocol):
 def _rule_match_form(rule):
     """A copy of rule as SG rules are compared: no descriptions, no ports where the protocol ignores them."""
     r = _strip_descriptions(rule)
+    for pair in r["UserIdGroupPairs"]:
+        if isinstance(pair, dict):
+            pair.setdefault("UserId", get_account_id())
     if _ignores_ports(r.get("IpProtocol", "")):
         r.pop("FromPort", None)
         r.pop("ToPort", None)
@@ -1974,30 +2012,40 @@ def _sg_rule_tag_specifications(p):
 
 
 def _authorize_sg_ingress(p):
+    return _authorize_sg(p, is_egress=False)
+
+
+def _authorize_sg_egress(p):
+    return _authorize_sg(p, is_egress=True)
+
+
+def _authorize_sg(p, is_egress):
     sg_id = _p(p, "GroupId")
     sg = _security_groups.get(sg_id)
     if not sg:
         return _error("InvalidGroup.NotFound", f"Security group {sg_id} not found", 400)
-    rules = _parse_ip_permissions(p, "IpPermissions")
+    stored = sg["IpPermissionsEgress" if is_egress else "IpPermissions"]
+    used_ids = {_sg_rule_id(sg_id, is_egress, rule) for rule in stored}
     rule_tags = _sg_rule_tag_specifications(p)
     rule_items = ""
-    for r in rules:
-        r.setdefault("SecurityGroupRuleId", _sg_rule_id(sg_id, False, r))
-        # Idempotent: skip rules that already exist (matches egress behavior and avoids
-        # Terraform InvalidPermission.Duplicate when the provider re-authorizes unchanged rules).
-        # An already-present rule is not re-appended, but it must still be echoed in
-        # securityGroupRuleSet: the AWS provider reads SecurityGroupRules[0] with no
-        # length check, so an empty set panics it. Echo the stored rule so the caller
-        # gets the id that DescribeSecurityGroupRules will report.
-        existing = next((e for e in sg["IpPermissions"] if _rules_match(r, e)), None)
-        if existing is None:
-            sg["IpPermissions"].append(r)
-            if rule_tags:
-                _tags[_sg_rule_id(sg_id, False, r)] = list(rule_tags)
-            rule_items += _sg_rule_xml(sg_id, r, is_egress=False)
-        else:
-            rule_items += _sg_rule_xml(sg_id, existing, is_egress=False)
-    return _xml(200, "AuthorizeSecurityGroupIngressResponse",
+    for perm in _parse_ip_permissions(p, "IpPermissions"):
+        for rule in _sg_permission_rules(perm):
+            # Terraform re-authorizes unchanged rules and reads SecurityGroupRules[0].
+            # Echo the stored rule instead of returning InvalidPermission.Duplicate.
+            existing = next((e for e in stored if _rules_match(rule, e)), None)
+            if existing is None:
+                rule_id = _sg_rule_id(sg_id, is_egress, rule)
+                if rule_id in used_ids:  # A modified rule retains its original id.
+                    rule_id = "sgr-" + new_uuid().replace("-", "")[:17]
+                used_ids.add(rule_id)
+                rule["SecurityGroupRuleId"] = rule_id
+                stored.append(rule)
+                if rule_tags:
+                    _tags[rule_id] = list(rule_tags)
+                existing = rule
+            rule_items += _sg_rule_xml(sg_id, existing, is_egress)
+    direction = "Egress" if is_egress else "Ingress"
+    return _xml(200, f"AuthorizeSecurityGroup{direction}Response",
                 f"<return>true</return><securityGroupRuleSet>{rule_items}</securityGroupRuleSet>")
 
 
@@ -2029,79 +2077,40 @@ def _revoke_sg_rules_by_id(sg, sg_id, rule_ids, is_egress):
 
 
 def _revoke_sg_ingress(p):
-    sg_id = _p(p, "GroupId")
-    sg = _security_groups.get(sg_id)
-    if not sg:
-        return _error("InvalidGroup.NotFound", f"Security group {sg_id} not found", 400)
-    rule_ids = _parse_member_list(p, "SecurityGroupRuleId")
-    if rule_ids:
-        revoked, err = _revoke_sg_rules_by_id(sg, sg_id, rule_ids, is_egress=False)
-        if err:
-            return err
-        revoked_items = "".join(
-            _revoked_sg_rule_xml(sg_id, r, is_egress=False) for r in revoked)
-        return _xml(200, "RevokeSecurityGroupIngressResponse",
-                    f"<return>true</return><revokedSecurityGroupRuleSet>{revoked_items}</revokedSecurityGroupRuleSet>")
-    rules = _parse_ip_permissions(p, "IpPermissions")
-    for r in rules:
-        for existing in sg["IpPermissions"]:
-            if _rules_match(r, existing):
-                _tags.pop(_sg_rule_id(sg_id, False, existing), None)
-        sg["IpPermissions"] = [e for e in sg["IpPermissions"] if not _rules_match(r, e)]
-    return _xml(200, "RevokeSecurityGroupIngressResponse", "<return>true</return>")
-
-
-def _authorize_sg_egress(p):
-    sg_id = _p(p, "GroupId")
-    sg = _security_groups.get(sg_id)
-    if not sg:
-        return _error("InvalidGroup.NotFound", f"Security group {sg_id} not found", 400)
-    rules = _parse_ip_permissions(p, "IpPermissions")
-    rule_tags = _sg_rule_tag_specifications(p)
-    rule_items = ""
-    for r in rules:
-        r.setdefault("SecurityGroupRuleId", _sg_rule_id(sg_id, True, r))
-        # See _authorize_sg_ingress: an already-present rule is skipped but still echoed.
-        # This is the common case for egress, because CreateSecurityGroup seeds the AWS
-        # default allow-all rule that Terraform then re-declares.
-        existing = next((e for e in sg["IpPermissionsEgress"] if _rules_match(r, e)), None)
-        if existing is None:
-            sg["IpPermissionsEgress"].append(r)
-            if rule_tags:
-                _tags[_sg_rule_id(sg_id, True, r)] = list(rule_tags)
-            rule_items += _sg_rule_xml(sg_id, r, is_egress=True)
-        else:
-            rule_items += _sg_rule_xml(sg_id, existing, is_egress=True)
-    return _xml(200, "AuthorizeSecurityGroupEgressResponse",
-                f"<return>true</return><securityGroupRuleSet>{rule_items}</securityGroupRuleSet>")
+    return _revoke_sg(p, is_egress=False)
 
 
 def _revoke_sg_egress(p):
+    return _revoke_sg(p, is_egress=True)
+
+
+def _revoke_sg(p, is_egress):
     sg_id = _p(p, "GroupId")
     sg = _security_groups.get(sg_id)
     if not sg:
         return _error("InvalidGroup.NotFound", f"Security group {sg_id} not found", 400)
     rule_ids = _parse_member_list(p, "SecurityGroupRuleId")
-    if rule_ids:
-        revoked, err = _revoke_sg_rules_by_id(sg, sg_id, rule_ids, is_egress=True)
-        if err:
-            return err
-        revoked_items = "".join(
-            _revoked_sg_rule_xml(sg_id, r, is_egress=True) for r in revoked)
-        return _xml(200, "RevokeSecurityGroupEgressResponse",
-                    f"<return>true</return><revokedSecurityGroupRuleSet>{revoked_items}</revokedSecurityGroupRuleSet>")
-    rules = _parse_ip_permissions(p, "IpPermissions")
-    revoked_items = ""
-    remaining = []
-    for existing in sg["IpPermissionsEgress"]:
-        if any(_rules_match(r, existing) for r in rules):
-            revoked_items += _revoked_sg_rule_xml(sg_id, existing, is_egress=True)
-            _tags.pop(_sg_rule_id(sg_id, True, existing), None)
-        else:
-            remaining.append(existing)
-    sg["IpPermissionsEgress"] = remaining
-    return _xml(200, "RevokeSecurityGroupEgressResponse",
-                f"<return>true</return><revokedSecurityGroupRuleSet>{revoked_items}</revokedSecurityGroupRuleSet>")
+    unknown = []
+    if not rule_ids:
+        stored = sg["IpPermissionsEgress" if is_egress else "IpPermissions"]
+        for perm in _parse_ip_permissions(p, "IpPermissions"):
+            for rule in _sg_permission_rules(perm):
+                matches = [_sg_rule_id(sg_id, is_egress, e) for e in stored if _rules_match(rule, e)]
+                if not matches:
+                    unknown.append(rule)
+                rule_ids.extend(matches)
+        if unknown and not _vpcs.get(sg["VpcId"], {}).get("IsDefault"):
+            return _error("InvalidPermission.NotFound",
+                          "The specified rule does not exist in this security group.", 400)
+
+    revoked, err = _revoke_sg_rules_by_id(sg, sg_id, rule_ids, is_egress)
+    if err:
+        return err
+    items = "".join(_revoked_sg_rule_xml(sg_id, r, is_egress) for r in revoked)
+    missing = f"<unknownIpPermissionSet>{_permissions_xml(unknown)}</unknownIpPermissionSet>" if unknown else ""
+    direction = "Egress" if is_egress else "Ingress"
+    return _xml(200, f"RevokeSecurityGroup{direction}Response",
+                f"<return>true</return><revokedSecurityGroupRuleSet>{items}</revokedSecurityGroupRuleSet>{missing}")
 
 
 # ---------------------------------------------------------------------------
@@ -4986,9 +4995,20 @@ def _inst_bdm_xml(inst):
     return out
 
 
+def _permissions_xml(rules):
+    grouped = {}
+    for i, rule in enumerate(rules):
+        key = (rule.get("_permission_id", i), rule["IpProtocol"], rule.get("FromPort"), rule.get("ToPort"))
+        if key not in grouped:
+            grouped[key] = {**rule, **{k: [] for k in _SG_SOURCES}}
+        for k in _SG_SOURCES:
+            grouped[key][k].extend(rule.get(k, []))
+    return "".join(_perm_xml(perm) for perm in grouped.values())
+
+
 def _sg_xml(sg):
-    ingress = "".join(_perm_xml(r) for r in sg.get("IpPermissions", []))
-    egress = "".join(_perm_xml(r) for r in sg.get("IpPermissionsEgress", []))
+    ingress = _permissions_xml(sg.get("IpPermissions", []))
+    egress = _permissions_xml(sg.get("IpPermissionsEgress", []))
     return f"""<item>
         <ownerId>{_esc(str(sg['OwnerId']))}</ownerId>
         <groupId>{_esc(str(sg['GroupId']))}</groupId>

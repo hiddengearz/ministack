@@ -739,6 +739,146 @@ def test_ec2_revoke_security_group_egress_returns_revoked_rules(ec2):
     ec2.delete_security_group(GroupId=sg_id)
 
 
+@pytest.mark.parametrize("direction", ["ingress", "egress"])
+def test_ec2_sg_sources_partial_revoke(ec2, direction):
+    sg = ec2.create_security_group(GroupName=f"partial-{_uuid_mod.uuid4().hex[:8]}", Description="test")["GroupId"]
+    authorize = getattr(ec2, f"authorize_security_group_{direction}")
+    revoke = getattr(ec2, f"revoke_security_group_{direction}")
+    key = "IpPermissionsEgress" if direction == "egress" else "IpPermissions"
+    ports = {"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443}
+    tags = [{"Key": "Name", "Value": "original"}]
+    sources = {
+        "IpRanges": [{"CidrIp": "10.0.0.0/8"}, {"CidrIp": "192.0.2.0/24"}],
+        "Ipv6Ranges": [{"CidrIpv6": "2001:db8::/64"}, {"CidrIpv6": "2001:db8:1::/64"}],
+        "PrefixListIds": [{"PrefixListId": "pl-12345678"}, {"PrefixListId": "pl-87654321"}],
+        "UserIdGroupPairs": [{"GroupId": sg}, {"GroupId": "sg-12345678"}],
+    }
+    for entries in sources.values():
+        entries[0]["Description"] = "remove"
+        entries[1]["Description"] = "keep"
+
+    def describe():
+        return ec2.describe_security_groups(GroupIds=[sg])["SecurityGroups"][0][key]
+
+    try:
+        created = authorize(GroupId=sg, IpPermissions=[{**ports, **sources}], TagSpecifications=[
+            {"ResourceType": "security-group-rule", "Tags": tags}])["SecurityGroupRules"]
+        perm = next(p for p in describe() if p.get("FromPort") == 443)
+        assert perm["UserIdGroupPairs"][0]["UserId"]
+        subset = {k: [dict(perm[k][0], Description="changed")] for k in sources}
+        result = revoke(GroupId=sg, IpPermissions=[{**ports, **subset}])
+        remaining = next(p for p in describe() if p.get("FromPort") == 443)
+        for k in sources:
+            assert remaining[k] == perm[k][1:]
+
+        ids = {r["SecurityGroupRuleId"] for r in created}
+        assert len(ids) == 8
+        removed = {r["SecurityGroupRuleId"] for r in result["RevokedSecurityGroupRules"]}
+        assert removed == {r["SecurityGroupRuleId"] for r in created if r["Description"] == "remove"}
+        assert not ec2.describe_tags(Filters=[{"Name": "resource-id", "Values": list(removed)}])["Tags"]
+        kept = ec2.describe_security_group_rules(SecurityGroupRuleIds=list(ids))["SecurityGroupRules"]
+        assert len(kept) == 4
+        assert all(r["Tags"] == tags and r["Description"] == "keep" for r in kept)
+        assert {r["SecurityGroupRuleId"] for r in kept} == ids - removed
+        one = kept[0]["SecurityGroupRuleId"]
+        revoke(GroupId=sg, SecurityGroupRuleIds=[one])
+        assert len(ec2.describe_security_group_rules(SecurityGroupRuleIds=list(ids))["SecurityGroupRules"]) == 3
+    finally:
+        ec2.delete_security_group(GroupId=sg)
+
+
+@pytest.mark.parametrize("direction", ["ingress", "egress"])
+def test_ec2_sg_sources_overlap(ec2, direction):
+    sg = ec2.create_security_group(GroupName=f"overlap-{_uuid_mod.uuid4().hex[:8]}", Description="test")["GroupId"]
+    authorize = getattr(ec2, f"authorize_security_group_{direction}")
+    revoke = getattr(ec2, f"revoke_security_group_{direction}")
+    a, b, c = [{"CidrIp": f"10.{i}.0.0/16"} for i in range(3)]
+
+    def permission(*ranges):
+        return {"IpProtocol": "50", "IpRanges": list(ranges)}
+
+    try:
+        first = authorize(GroupId=sg, IpPermissions=[permission(a, b)])["SecurityGroupRules"]
+        second = authorize(GroupId=sg, IpPermissions=[permission(b, c)])["SecurityGroupRules"]
+        assert len({r["SecurityGroupRuleId"] for r in first}) == 2
+        assert first[1] == second[0]
+        result = revoke(GroupId=sg, IpPermissions=[dict(permission(a, c), FromPort=1, ToPort=2)])
+        assert {r["CidrIpv4"] for r in result["RevokedSecurityGroupRules"]} == {a["CidrIp"], c["CidrIp"]}
+        rules = ec2.describe_security_group_rules(Filters=[{"Name": "group-id", "Values": [sg]}])
+        assert [r for r in rules["SecurityGroupRules"] if r["IpProtocol"] == "50"] == [first[1]]
+    finally:
+        ec2.delete_security_group(GroupId=sg)
+
+
+@pytest.mark.parametrize("direction", ["ingress", "egress"])
+@pytest.mark.parametrize("default", [True, False])
+def test_ec2_sg_sources_unknown(ec2, direction, default):
+    vpc = {} if default else {"VpcId": ec2.create_vpc(CidrBlock="10.0.0.0/16")["Vpc"]["VpcId"]}
+    sg = ec2.create_security_group(GroupName=f"missing-{_uuid_mod.uuid4().hex[:8]}", Description="t", **vpc)["GroupId"]
+    authorize = getattr(ec2, f"authorize_security_group_{direction}")
+    revoke = getattr(ec2, f"revoke_security_group_{direction}")
+    ports = {"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80}
+    known = {**ports, "IpRanges": [{"CidrIp": "192.0.2.0/24"}]}
+    pair = {"GroupId": sg, "UserId": "111122223333"}
+    try:
+        created = authorize(GroupId=sg, IpPermissions=[known, {**ports, "UserIdGroupPairs": [{"GroupId": sg}]}],
+                            TagSpecifications=[{"ResourceType": "security-group-rule",
+                                                "Tags": [{"Key": "Name", "Value": "test"}]}])["SecurityGroupRules"]
+        ids = [r["SecurityGroupRuleId"] for r in created]
+        request = [{**known, "UserIdGroupPairs": [pair]}]
+        if default:
+            result = revoke(GroupId=sg, IpPermissions=request)
+            assert result["Return"] is True
+            unknown, = result["UnknownIpPermissions"]
+            assert unknown["UserIdGroupPairs"] == [pair] and not unknown["IpRanges"]
+            assert [r["CidrIpv4"] for r in result["RevokedSecurityGroupRules"]] == ["192.0.2.0/24"]
+            assert ec2.describe_security_group_rules(SecurityGroupRuleIds=ids)["SecurityGroupRules"] == created[1:]
+        else:
+            with pytest.raises(ClientError) as exc:
+                revoke(GroupId=sg, IpPermissions=request)
+            assert exc.value.response["Error"]["Code"] == "InvalidPermission.NotFound"
+            assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+            assert ec2.describe_security_group_rules(SecurityGroupRuleIds=ids)["SecurityGroupRules"] == created
+    finally:
+        ec2.delete_security_group(GroupId=sg)
+        if vpc:
+            ec2.delete_vpc(**vpc)
+
+
+def test_ec2_sg_sources_overlapping_saved_permissions():
+    sg = "sg-12345678"
+    shared = {"CidrIp": "10.0.0.0/16"}
+    permissions = [
+        {"IpProtocol": "-1", "IpRanges": [shared, {"CidrIp": f"10.{i}.0.0/16"}]}
+        for i in (1, 2)
+    ]
+    tags = {}
+    for perm in permissions:
+        rule_id = ec2mod._sg_rule_id(sg, False, perm)
+        perm["SecurityGroupRuleId"] = rule_id
+        tags[rule_id] = [{"Key": "Name", "Value": rule_id}]
+    previous = ec2mod.get_state()
+    try:
+        group = {"GroupId": sg, "VpcId": "vpc-12345678", "IpPermissions": permissions, "IpPermissionsEgress": []}
+        ec2mod.load_persisted_state({"security_groups": {sg: group}, "tags": tags})
+        stored = ec2mod._security_groups[sg]
+        before = {r["IpRanges"][0]["CidrIp"]: ec2mod._sg_rule_id(sg, False, r)
+                  for r in stored["IpPermissions"]}
+        status, _, _ = ec2mod._revoke_sg_ingress({
+            "GroupId": [sg], "IpPermissions.1.IpProtocol": ["-1"],
+            "IpPermissions.1.IpRanges.1.CidrIp": [shared["CidrIp"]]})
+        assert status == 200
+        remaining = stored["IpPermissions"]
+        assert [r["IpRanges"] for r in remaining] == [[{"CidrIp": "10.1.0.0/16"}], [{"CidrIp": "10.2.0.0/16"}]]
+        for rule, expected in zip(remaining, tags.values()):
+            rule_id = ec2mod._sg_rule_id(sg, False, rule)
+            assert rule_id == before[rule["IpRanges"][0]["CidrIp"]]
+            assert ec2mod._tags[rule_id] == expected
+        assert len(ec2mod._tags) == 2
+    finally:
+        ec2mod.load_persisted_state(previous)
+
+
 def test_ec2_revoke_sg_ingress_by_rule_id(ec2):
     """RevokeSecurityGroupIngress(SecurityGroupRuleIds=[...]) must remove exactly
     the addressed rules — previously the ids were ignored and the call returned
