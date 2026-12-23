@@ -50,6 +50,7 @@ def reset():
     _schedules.clear()
     _schedule_groups.clear()
     _tags.clear()
+    _schedule_last_fired.clear()
 
 
 def get_state():
@@ -60,7 +61,19 @@ def get_state():
         "schedules": copy.deepcopy(_schedules),
         "schedule_groups": copy.deepcopy(_schedule_groups),
         "tags": copy.deepcopy(_tags),
+        "last_fired": _last_fired_state(),
     }
+
+
+def _last_fired_state():
+    """The last runs that must survive a restart: without them a completed at() schedule runs again and a
+    rate() schedule runs early. A cron() schedule starts over, so it does not make up for missed runs."""
+    last_fired = AccountRegionScopedDict()
+    for state_key, fired_at in list(_schedule_last_fired.items()):
+        schedule = _schedules._data.get(state_key)
+        if schedule and not schedule.get("ScheduleExpression", "").startswith("cron("):
+            last_fired._data[state_key] = fired_at
+    return last_fired
 
 
 def load_persisted_state(data):
@@ -71,8 +84,8 @@ def _restore_state(data):
     _schedules.update(data.get("schedules", {}))
     _schedule_groups.update(data.get("schedule_groups", {}))
     _tags.update(data.get("tags", {}))
-
-
+    if "last_fired" in data:
+        _schedule_last_fired.update(data["last_fired"]._data)
 
 
 # ---------------------------------------------------------------------------
@@ -246,6 +259,8 @@ def _create_schedule(name, body):
     now = _now()
     arn = _schedule_arn(group, name)
 
+    # A deleted schedule may have left its last run behind under the same name.
+    _schedule_last_fired.pop((get_account_id(), get_region(), key), None)
     _schedules[key] = {
         "Arn": arn,
         "Name": name,
@@ -265,6 +280,18 @@ def _create_schedule(name, body):
     }
 
     return _json_resp(200, {"ScheduleArn": arn})
+
+
+def _forget_last_run_if_moved(key, old_expr, new_expr):
+    """A schedule updated to another expression starts over, as a new one does. A cron() schedule counts
+    from the update, so that a run due before the next tick is not missed."""
+    if new_expr == old_expr:
+        return
+    state_key = (get_account_id(), get_region(), key)
+    if new_expr.startswith("cron("):
+        _schedule_last_fired[state_key] = _now()
+    else:
+        _schedule_last_fired.pop(state_key, None)
 
 
 def _update_schedule(name, body):
@@ -289,6 +316,7 @@ def _update_schedule(name, body):
     existing = _schedules[key]
     arn = existing["Arn"]
 
+    _forget_last_run_if_moved(key, existing["ScheduleExpression"], body["ScheduleExpression"])
     _schedules[key] = {
         "Arn": arn,
         "Name": name,
@@ -570,7 +598,7 @@ async def handle_request(method, path, headers, body_bytes, query_params):
 # ``ActionAfterCompletion`` one-shot delete, ``State`` and ``StartDate``/``EndDate``.
 
 _SCHEDULE_TICK_INTERVAL = 10  # seconds between sweeps
-_schedule_last_fired: dict = {}  # (account_id, region, "group/name") -> epoch; not persisted
+_schedule_last_fired: dict = {}  # (account_id, region, "group/name") -> epoch
 _ticker_thread: "threading.Thread | None" = None
 
 
@@ -647,10 +675,10 @@ def _tick_schedules():
             else:
                 interval = _eb._parse_rate_seconds(expr)
                 if interval is not None:
-                    # rate(): countdown anchored to creation, then every interval.
-                    if state_key not in _schedule_last_fired:
-                        _schedule_last_fired[state_key] = sched.get("CreationDate", now)
-                    if now - _schedule_last_fired[state_key] < interval:
+                    # rate(): first run at the StartDate, or right away without one,
+                    # then one interval after the last run.
+                    last_fired = _schedule_last_fired.get(state_key)
+                    if last_fired is not None and now - last_fired < interval:
                         continue
                 else:
                     fields = _eb._parse_cron_fields(expr)

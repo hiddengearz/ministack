@@ -21,7 +21,7 @@ def _write_atomic(path: str, data: bytes) -> "str | None":
         handle, staging = tempfile.mkstemp(dir=os.path.dirname(path))
         with os.fdopen(handle, "wb") as out:
             out.write(data)
-        os.chmod(staging, 0o644)
+        os.chmod(staging, 0o644)  # Public certificates: other users' containers mount and trust them.
         os.replace(staging, path)
     except OSError:
         return None
@@ -316,15 +316,15 @@ def private_tls_dir() -> str:
     return tls_dir
 
 
-def _private_file(path: str) -> bool:
-    """A regular file (not a symlink) owned by this user with mode 0600."""
+def _owned_file(path: str, *modes: int) -> bool:
+    """A regular file (not a symlink) owned by this user with an allowed mode."""
     import stat
 
     try:
         info = os.lstat(path)
     except OSError:
         return False
-    return stat.S_ISREG(info.st_mode) and info.st_uid == _uid(info) and stat.S_IMODE(info.st_mode) == 0o600
+    return stat.S_ISREG(info.st_mode) and info.st_uid == _uid(info) and stat.S_IMODE(info.st_mode) in modes
 
 
 def resolve_tls_material() -> "tuple[str, str]":
@@ -350,9 +350,9 @@ def resolve_tls_material() -> "tuple[str, str]":
     tls_dir = private_tls_dir()
     cert_path = os.path.join(tls_dir, "server.crt")
     key_path = os.path.join(tls_dir, "server.key")
-    if not (_private_file(cert_path) and _private_file(key_path)
+    if not (_owned_file(cert_path, 0o600, 0o644) and _owned_file(key_path, 0o600)
             and _cert_names(cert_path, _generated_cert_names(), _generated_cert_ips())):
-        # A symlink, a file another user owns or one readable by others is not trusted; a cert cached by
+        # Reject symlinks, foreign owners and unsafe modes. A certificate cached by
         # an older build or for another MINISTACK_HOST lacks names. Regenerate both.
         for path in (cert_path, key_path):
             if os.path.lexists(path):
@@ -372,6 +372,9 @@ def resolve_tls_material() -> "tuple[str, str]":
             + "".join(f"IP:{ip}," for ip in _generated_cert_ips())
             + "IP:127.0.0.1,IP:0:0:0:0:0:0:0:1",
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        os.chmod(cert_path, 0o600)
         os.chmod(key_path, 0o600)
+    try:
+        os.chmod(cert_path, 0o644)  # The certificate is public, so a cached 0600 one is opened up too.
+    except OSError:
+        pass
     return cert_path, key_path
