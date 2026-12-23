@@ -12,6 +12,7 @@ Supports:
   Tags:       TagResource, UntagResource, ListTagsForResource
 """
 
+import contextvars
 import copy
 import json
 import logging
@@ -769,6 +770,29 @@ def _invoke_universal(sched, scheduled, started, attempt=1):
             logger.warning("Scheduler delivery to dead-letter queue %s failed", dlq)
 
 
+def _delete_completed(state_key, sched):
+    if _schedules._data.get(state_key) is sched:
+        _schedules._data.pop(state_key, None)
+        _schedule_last_fired.pop(state_key, None)
+
+
+def _run_universal(sched, scheduled, started, attempt, delete_key):
+    try:
+        _invoke_universal(sched, scheduled, started, attempt)
+    except Exception:
+        logger.exception("Scheduler dispatch error for %s", sched["Arn"])
+    if delete_key:
+        _delete_completed(delete_key, sched)
+
+
+def _start_universal(sched, scheduled, started, attempt=1, delete_key=None):
+    """Call the target on its own thread, so that a slow one doesn't hold up the other schedules.
+    With *delete_key*, the schedule is deleted once the call returns."""
+    threading.Thread(target=contextvars.copy_context().run,
+                     args=(_run_universal, sched, scheduled, started, attempt, delete_key),
+                     daemon=True, name="ministack-scheduler-target").start()
+
+
 def _tick_schedules():
     """Fire every ENABLED schedule that is due, honoring State, Start/EndDate,
     at()/rate()/cron() expressions and ActionAfterCompletion one-shot delete."""
@@ -781,12 +805,9 @@ def _tick_schedules():
     try:
         for execution_id, (due, sched, scheduled, started, attempt) in list(_pending_retries.items()):
             if due <= now and _pending_retries.pop(execution_id, None):
-                try:
-                    scope = parse_arn(sched["Arn"])
-                    with request_scope(scope.account_id, scope.region):
-                        _invoke_universal(sched, scheduled, started, attempt)
-                except Exception:
-                    logger.exception("Scheduler retry failed for %s", sched["Arn"])
+                scope = parse_arn(sched["Arn"])
+                with request_scope(scope.account_id, scope.region):
+                    _start_universal(sched, scheduled, started, attempt)
         for state_key, sched in list(_schedules._data.items()):
             account_id, region, key = state_key
             if sched.get("State") != "ENABLED":
@@ -816,11 +837,19 @@ def _tick_schedules():
             else:
                 interval = _eb._parse_rate_seconds(expr)
                 if interval is not None:
+                    if not 0 < interval < 1e11:
+                        continue  # zero, or longer than a clock can hold: one bad rate must not stop the sweep
                     # rate(): first run at the StartDate, or right away without one,
-                    # then one interval after the last run.
+                    # then one interval after the last run was due.
                     last_fired = _schedule_last_fired.get(state_key)
                     if last_fired is not None and now - last_fired < interval:
                         continue
+                    origin = last_fired
+                    # AWS runs a schedule saved after its StartDate as if it had none.
+                    if origin is None and start is not None and start > sched.get("LastModificationDate", 0):
+                        origin = start
+                    if origin is not None:
+                        scheduled = now - (now - origin) % interval
                 else:
                     fields = _eb._parse_cron_fields(expr)
                     if fields is None:
@@ -835,7 +864,7 @@ def _tick_schedules():
                         continue
                     scheduled = next_fire.timestamp()
 
-            _schedule_last_fired[state_key] = now
+            _schedule_last_fired[state_key] = scheduled if expr.startswith("rate(") else now
             target = sched.get("Target") or {}
             if not target.get("Arn"):
                 continue
@@ -864,9 +893,11 @@ def _tick_schedules():
                 event["Source"] = eb_params["Source"]
             if eb_params.get("DetailType"):
                 event["DetailType"] = eb_params["DetailType"]
+            universal = str(target["Arn"]).startswith(_UNIVERSAL_PREFIX)
+            delete = one_shot and sched.get("ActionAfterCompletion") == "DELETE"
             try:
-                if target["Arn"].startswith(_UNIVERSAL_PREFIX):
-                    _invoke_universal(sched, scheduled, now)
+                if universal:
+                    _start_universal(sched, scheduled, now, delete_key=state_key if delete else None)
                 elif publish:
                     if target.get("Input"):
                         execution_id = new_uuid().replace("-", "")[:16]
@@ -883,9 +914,9 @@ def _tick_schedules():
             # ActionAfterCompletion=DELETE on a one-time at() schedule: remove after
             # firing. Recurring DELETE schedules "complete" at EndDate (handled above);
             # at() with NONE stays but never refires (guarded by _schedule_last_fired).
-            if one_shot and sched.get("ActionAfterCompletion") == "DELETE":
-                _schedules._data.pop(state_key, None)
-                _schedule_last_fired.pop(state_key, None)
+            # A universal target's schedule is deleted by the thread that calls it.
+            if delete and not universal:
+                _delete_completed(state_key, sched)
     finally:
         set_request_account_id(previous_account)
         set_request_region(previous_region)

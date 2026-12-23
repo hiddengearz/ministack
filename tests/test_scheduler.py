@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import threading
 import time
 
 import boto3
@@ -1489,6 +1490,13 @@ def test_scheduler_update_eventbridge_parameters_raw_json(scheduler, scheduler_r
         scheduler.delete_schedule(Name=name)
 
 
+def _tick_and_wait():
+    scheduler_mod._tick_schedules()
+    for thread in threading.enumerate():
+        if thread.name == "ministack-scheduler-target":
+            thread.join(10)
+
+
 def _universal_schedule(api, params, **target):
     props = _schedule_props("at(2020-01-01T00:00:00)", json.dumps(params))
     props["Target"].update(Arn=f"arn:aws:scheduler:::aws-sdk:{api}", **target)
@@ -1528,7 +1536,7 @@ def test_scheduler_universal_stop_task(monkeypatch):
     monkeypatch.setitem(ecs._tasks, arn, task)
     props = _universal_schedule("ecs:stopTask", {"cluster": "jobs", "task": arn, "reason": "deadline"})
     assert _request("POST", "/schedules/stop", props)[0] == 200
-    scheduler_mod._tick_schedules()
+    _tick_and_wait()
     assert task["lastStatus"] == "STOPPED"
     assert task["stoppedReason"] == "deadline"
 
@@ -1575,7 +1583,7 @@ def test_scheduler_universal_invoke(monkeypatch):
         "Payload": json.dumps({"nested": [1, 2]}),
     })
     assert _request("POST", "/schedules/invoke", props)[0] == 200
-    scheduler_mod._tick_schedules()
+    _tick_and_wait()
     assert calls == [("job", {"nested": [1, 2]}, "Event", "live")]
 
 
@@ -1601,7 +1609,7 @@ def test_scheduler_universal_unsupported_service(caplog):
         props = _universal_schedule("unknownservice:doWork", {"id": 42},
                                     DeadLetterConfig={"Arn": arn}, RetryPolicy={"MaximumRetryAttempts": 0})
         assert _request("POST", "/schedules/failure", props)[0] == 200
-        scheduler_mod._tick_schedules()
+        _tick_and_wait()
         assert "unknownservice" in caplog.text and "failed" in caplog.text.lower()
         assert "cross-region" not in caplog.text
         message, = sqs._queues[url]["messages"]
@@ -1678,5 +1686,50 @@ def test_scheduler_universal_retry(monkeypatch):
     now = time.time()
     for offset in (0, 10, 20):
         monkeypatch.setattr(time, "time", lambda: now + offset)
-        scheduler_mod._tick_schedules()
+        _tick_and_wait()
     assert attempts == ["1 2020-01-01T00:00:00Z", "2 2020-01-01T00:00:00Z"]
+
+
+def test_scheduler_slow_universal_target_does_not_hold_up_others(monkeypatch, tick):
+    from ministack.services import lambda_svc
+
+    release, calls = threading.Event(), []
+
+    async def invoke(name, event, headers, qualifier, query):
+        release.wait(10)
+        calls.append(name)
+        return 200, {}, b"null"
+
+    monkeypatch.setattr(lambda_svc, "_invoke", invoke)
+    slow = _universal_schedule("lambda:invoke", {"FunctionName": "slow"})
+    slow["ScheduleExpression"] = "at(1970-01-01T00:00:01)"
+    assert _request("POST", "/schedules/a-slow", slow)[0] == 200
+    assert _request("POST", "/schedules/b-next", _schedule_props("at(1970-01-01T00:00:01)", "next"))[0] == 200
+    try:
+        assert tick(2) == ["next"]
+        assert calls == []
+    finally:
+        release.set()
+    _tick_and_wait()
+    assert calls == ["slow"]
+
+
+def test_scheduler_rate_scheduled_time_is_when_it_was_due(tick):
+    assert tick(50) == []
+    props = {**_schedule_props("rate(1 minute)", "<aws.scheduler.scheduled-time>"), "StartDate": 100}
+    assert _request("POST", "/schedules/rate", props)[0] == 200
+    assert tick(99) == []
+    assert tick(107) == ["1970-01-01T00:01:40Z"]
+    assert tick(159) == []
+    assert tick(163) == ["1970-01-01T00:02:40Z"]
+    # Two runs were missed, and only the latest is made up.
+    assert tick(345) == ["1970-01-01T00:05:40Z"]
+
+
+@pytest.mark.parametrize("bad", ["rate(0 minutes)", f"rate({10 ** 400} days)"])
+def test_scheduler_impossible_rate_does_not_stop_the_other_schedules(tick, bad):
+    assert tick(50) == []
+    for name, expression in (("a-bad", bad), ("b-next", "rate(1 minute)")):
+        _request("POST", f"/schedules/{name}", {**_schedule_props(expression, name), "StartDate": 55})
+    assert tick(60) == ["b-next"]
+    assert tick(120) == ["b-next"]
