@@ -3364,7 +3364,7 @@ async def _dispatch_service_request(
     if endpoint_service:
         from ministack.core.vpc_gateway import service_allowed
         policy_params = query_params if service in ("s3", "codeartifact") else routing_params
-        if not service_allowed(service, method, path, headers, body, policy_params):
+        if not service_allowed(service, method, path, headers, body, policy_params, query_params):
             return 403, {}, b"Forbidden"
 
     athena_rest = False

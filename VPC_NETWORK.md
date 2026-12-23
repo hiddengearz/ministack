@@ -115,6 +115,10 @@ An unsigned request has `aws:PrincipalAccount` set to `anonymous`.
   A REST policy restricting `aws:SourceVpce` must allow the actual endpoint
   even with AUTH off. The `execute-api:/*` shorthand is supported. This
   does not change the public gateway path.
+* A request signed for another region is refused, as is a query-protocol
+  request with the same parameter in the query string and the body. An S3
+  access point needs a policy that allows both the access point and its
+  bucket. With a policy, address an access point by its alias.
 * ECR manifest reads use `BatchGetImage`, blob GET uses
   `GetDownloadUrlForLayer` and blob HEAD uses `BatchCheckLayerAvailability`.
   Uploads use the corresponding layer upload and `PutImage` actions.

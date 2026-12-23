@@ -30,6 +30,33 @@ def _host_ok(host, ep, service):
     return any(vpc_dns.matches(pattern, host) for pattern in names)
 
 
+def _s3_checks(checks):
+    """Each S3 check on every resource it reaches: an access point and the bucket behind it both have to be allowed."""
+    from ministack.core.iam_actions import S3_FOREIGN_STEP, s3_access_point_resources
+    for action, resource in checks:
+        for arn, keys in s3_access_point_resources(resource, action) if isinstance(resource, str) else [(resource, {})]:
+            yield action, arn, {k: v for k, v in keys.items() if k != S3_FOREIGN_STEP}
+
+
+def _in_region(headers, params):
+    """Handlers use the region a request is signed for, so it has to be the endpoint's own."""
+    from ministack.core.router import extract_signed_region
+    signed = headers.get("authorization", "").startswith("AWS4-") or any(
+        k.lower() == "x-amz-credential" for k in params)
+    return not signed or extract_signed_region(headers, params) == get_region()
+
+
+def _one_reading(headers, body, query, params):
+    """Whether a query-protocol request has one meaning. Handlers merge the query string and the body in
+    different orders, so a parameter in both, or a body the policy check did not read, is refused."""
+    if headers.get("x-amz-target"):
+        return True
+    form = parse_qs(body.decode("utf-8", errors="replace"), keep_blank_values=True) if body else {}
+    if "Action" not in query and "Action" not in form:
+        return True
+    return not form.keys() & query.keys() and {**form, **query} == params
+
+
 def allows(doc, key, checks, *, verify=False):
     """An endpoint allow is necessary, never sufficient for IAM authorization."""
     from ministack import app
@@ -57,13 +84,13 @@ def allows(doc, key, checks, *, verify=False):
                 arn, kind = f"arn:aws:iam::{account}:root", "Root"
             else:
                 arn, kind, keys = principal.arn, principal.type, principal.keys
-    for action, resource in checks:
+    for action, resource, context in _s3_checks(checks):
         if not action or not isinstance(resource, str) or not resource:
             return False
-        owner = get_account_id()
+        owner = context.get("s3:DataAccessPointAccount") or get_account_id()
         if resource.startswith("arn:aws:s3:::"):
             owner = s3._bucket_owner_account(resource.split(":::")[1].split("/")[0]) or owner
-        context = {"aws:resourceaccount": owner}
+        context = {**{k.lower(): v for k, v in context.items()}, "aws:resourceaccount": owner}
         if action == "sts:GetServiceBearerToken":
             context["sts:awsservicename"] = "codeartifact.amazonaws.com"
         ctx = iam_evaluator.EvalContext(arn, kind, account, action, resource, get_region(),
@@ -92,7 +119,7 @@ def _operations(service):
     return frozenset((model or {}).get("operations", {}))
 
 
-def service_allowed(service, method, path, headers, body, params):
+def service_allowed(service, method, path, headers, body, params, query=None):
     from ministack.core import iam_actions as actions
     from ministack.services import s3
 
@@ -100,6 +127,8 @@ def service_allowed(service, method, path, headers, body, params):
     if doc is None or doc == "":
         return True
     if headers.get("x-amz-target") and "Action" in params:
+        return False
+    if service not in ("s3", "lambda", "codeartifact") and not _one_reading(headers, body, query or {}, params):
         return False
     action = actions.extract_iam_action(service, method, path, headers, body, params)
     # Query and JSON operation names originate on the wire. REST actions
@@ -167,6 +196,8 @@ async def _route(ep, method, path, headers, body, params, request_id, raw_path, 
     signed = s3.signed_service(headers, params)
     if signed and signed != service.split(".")[0]:
         return DENIED
+    if not _in_region(headers, params):
+        return DENIED
     if service in ("logs", "ecr.api"):
         if path != "/" or method != "POST" or not headers.get("x-amz-target"):
             return DENIED
@@ -210,13 +241,23 @@ async def _route(ep, method, path, headers, body, params, request_id, raw_path, 
             return DENIED
         # Every Docker client starts with this version check. It names no repository, so no policy covers it.
         ping = method in ("GET", "HEAD") and path.rstrip("/") == "/v2"
-        if not ping and not allows(doc, ecr.endpoint_access_key(headers), _registry_checks(method, path, params), verify=True):
+        key, checks = ecr.endpoint_access_key(headers), _registry_checks(method, path, params)
+        if app.AUTH and not key:
+            return 401, {"WWW-Authenticate": 'Basic realm="ecr"', "Docker-Distribution-Api-Version": "registry/2.0"}, b""
+        if not ping and (not checks or not allows(doc, key, checks, verify=True)):
+            return DENIED
+        if app.AUTH and any(iam_evaluator.enforce(key, action, "ecr", get_region(), resource_arn=arn)
+                            for action, arn in checks):
             return DENIED
         return await app._handle_ecr_registry_request(method, path, headers, body, params)
     if service == "s3" and app._extract_s3_vhost_bucket(host) and ".vpce.amazonaws.com" not in host:
         if not vpc_endpoints.permits(service, "s3"):
             return DENIED
-        target = "/" + app._extract_s3_vhost_bucket(host) + path
+        bucket = app._extract_s3_vhost_bucket(host)
+        point = app._ACCESS_POINT_HOST_RE.match(bucket)
+        if doc and point and s3.access_point_regions(point["name"], point["account"]):
+            return DENIED  # The policy is checked on bucket names. Use the access point's alias.
+        target = "/" + bucket + path
         if not service_allowed("s3", method, target, headers, body, params):
             return DENIED
         return await app._handle_s3_vhost_request(host, path, method, headers, body, params)

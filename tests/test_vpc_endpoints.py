@@ -256,6 +256,8 @@ def test_private_rest_endpoint(vpc, endpoint_policy):
 
 @pytest.mark.auth_contract
 def test_registry_policy(vpc):
+    import time
+
     from ministack.core.responses import get_account_id
     from ministack.services import ecr
     ecr._create_repository({"repositoryName": "team/app"})
@@ -263,17 +265,22 @@ def test_registry_policy(vpc):
     ecr._layer_blobs["team/app"] = {digest: b"test"}
     args = (vpc, "ecr.dkr", f"{get_account_id()}.dkr.ecr.us-east-1.amazonaws.com")
     path = "/v2/team/app/blobs/" + digest
+    ecr._endpoint_tokens["registry-policy"] = get_account_id(), time.time() + 60
+
+    def call(path, doc, method="GET"):
+        return request(*args, path, doc, method, {"authorization": "Basic registry-policy"})
+
     doc = policy("ecr:GetDownloadUrlForLayer", ecr._repo_arn("team/app"))
-    assert request(*args, path, doc) == (200, b"test")
-    assert request(*args, path, doc, "HEAD")[0] == 403
-    assert request(*args, path, policy("ecr:BatchCheckLayerAvailability"), "HEAD")[0] == 200
-    assert request(*args, "/v2/team/app/blobs/uploads/", doc, "POST")[0] == 403
-    assert request(*args, "/v2/team/app/blobs/uploads/", policy("ecr:InitiateLayerUpload"), "POST")[0] == 202
-    assert request(*args, "/v2/team/app/manifests/tag", policy("ecr:BatchGetImage"))[0] == 404
-    assert request(*args, "/v2/unknown", policy("*"))[0] == 403
+    assert call(path, doc) == (200, b"test")
+    assert call(path, doc, "HEAD")[0] == 403
+    assert call(path, policy("ecr:BatchCheckLayerAvailability"), "HEAD")[0] == 200
+    assert call("/v2/team/app/blobs/uploads/", doc, "POST")[0] == 403
+    assert call("/v2/team/app/blobs/uploads/", policy("ecr:InitiateLayerUpload"), "POST")[0] == 202
+    assert call("/v2/team/app/manifests/tag", policy("ecr:BatchGetImage"))[0] == 404
+    assert call("/v2/unknown", policy("*"))[0] == 403
     # The version check every Docker client sends first names no repository.
-    assert request(*args, "/v2/", doc)[0] != 403
-    assert request(*args, "/v2/", doc, "PUT")[0] == 403
+    assert call("/v2/", doc)[0] != 403
+    assert call("/v2/", doc, "PUT")[0] == 403
 
 
 @pytest.mark.auth_contract
@@ -359,7 +366,7 @@ def test_codeartifact_catalog(vpc):
 
 
 @pytest.mark.auth_contract
-def test_ecr_token_principal(vpc):
+def test_ecr_token_principal(vpc, auth_enabled):
     import json
 
     from ministack.core.responses import get_account_id
@@ -373,7 +380,7 @@ def test_ecr_token_principal(vpc):
     args = (vpc, "ecr.dkr", f"{account}.dkr.ecr.us-east-1.amazonaws.com", "/v2/team/app/manifests/tag")
     doc = policy("ecr:BatchGetImage", **{"aws:PrincipalAccount": account})
     assert request(*args, doc, headers={"authorization": "Basic " + token})[0] == 404
-    assert request(*args, doc, headers={"authorization": "Basic invalid"})[0] == 403
+    assert request(*args, doc, headers={"authorization": "Basic invalid"})[0] == (401 if auth_enabled else 403)
 
 
 @pytest.mark.auth_contract
@@ -386,3 +393,49 @@ def test_unknown_resource_and_explicit_deny(vpc):
     target["x-amz-target"] = "Logs_20140328.DescribeLogGroups"
     assert request(*args, doc, "POST", target)[0] == 403
     assert request(vpc, "ec2", "ec2.us-east-1.amazonaws.com", "/?Action=DescribeUnknown", policy("*"))[0] == 403
+
+
+def test_one_meaning_per_request():
+    from ministack.core.vpc_gateway import _one_reading
+    form = {"content-type": "application/x-www-form-urlencoded"}
+    body = b"Action=GetQueueUrl&QueueName=a"
+    read = {"Action": ["GetQueueUrl"], "QueueName": ["a"]}
+    assert _one_reading(form, body, {}, read)
+    assert _one_reading({}, b"", read, read)
+    # In both places, or in a body that is not declared as a form and so was not read.
+    assert not _one_reading(form, body, {"QueueName": ["b"]}, {**read, "QueueName": ["b"]})
+    assert not _one_reading({}, b"QueueName=b", read, read)
+
+
+def test_signed_region_is_the_endpoints_own(vpc):
+    from ministack.core.vpc_gateway import _in_region
+
+    def signed(region):
+        return {"authorization": f"AWS4-HMAC-SHA256 Credential=test/20260101/{region}/s3/aws4_request, SignedHeaders=host"}
+    assert _in_region({}, {}) and _in_region(signed("us-east-1"), {})
+    assert not _in_region(signed("eu-west-1"), {})
+    assert not _in_region({"authorization": "AWS4-HMAC-SHA256 Credential=broken"}, {})
+    assert not _in_region({}, {"X-Amz-Credential": ["test/20260101/eu-west-1/s3/aws4_request"]})
+    host = "s3.us-east-1.amazonaws.com"
+    assert request(vpc, "s3", host, "/", headers=signed("eu-west-1"))[0] == 403
+
+
+def test_access_point_needs_both_resources(vpc, monkeypatch):
+    from ministack.core.vpc_gateway import allows
+    from ministack.services import s3
+    arn = "arn:aws:s3:us-east-1:111111111111:accesspoint/ap"
+    monkeypatch.setattr(s3, "access_point_for_alias", lambda alias, foreign=False: (
+        arn, "data", {"s3:DataAccessPointAccount": "111111111111"}) if alias == "ap-s3alias" else None)
+    checks = [("s3:GetObject", "arn:aws:s3:::ap-s3alias/key")]
+    bucket, point = "arn:aws:s3:::data/*", arn + "/object/*"
+    assert allows(policy("s3:GetObject", [bucket, point]), "", checks)
+    for only in (bucket, point, "arn:aws:s3:::ap-s3alias/*"):
+        assert not allows(policy("s3:GetObject", only), "", checks)
+
+
+@pytest.mark.auth_contract
+def test_registry_needs_a_caller_with_auth(vpc, auth_enabled):
+    from ministack.core.responses import get_account_id
+    args = (vpc, "ecr.dkr", f"{get_account_id()}.dkr.ecr.us-east-1.amazonaws.com")
+    for path in ("/v2/", "/v2/team/app/manifests/tag"):
+        assert (request(*args, path)[0] == 401) == auth_enabled
