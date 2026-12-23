@@ -3673,8 +3673,11 @@ def _docker_image_for_runtime(runtime: str) -> str | None:
 #
 # Cache key format keeps multi-tenancy isolation + forces cold start on
 # redeploy:
-#   "{account}:{fn_name}:zip:{CodeSha256}"
-#   "{account}:{fn_name}:image:{ImageUri}"
+#   "{account}:{region}:{fn_name}:zip:{CodeSha256}:{Version}"
+#   "{account}:{region}:{fn_name}:image:{ImageUri}:{Version}"
+# The version is part of it because a published version keeps its own
+# configuration: two versions can share code but differ in environment
+# variables, and a container carries the ones it was started with.
 # ---------------------------------------------------------------------------
 
 _warm_pool: dict[str, list[dict]] = {}
@@ -3774,9 +3777,10 @@ def _warm_pool_key(func_name: str, config: dict) -> str:
                               config.get("CodeSha256")], sort_keys=True)
         digest = hashlib.sha256(binding.encode()).hexdigest()
         return f"{acct}:{region}:{func_name}:vpc:{config.get('Version', '$LATEST')}:{digest}"
+    version = config.get("Version") or "$LATEST"
     if config.get("PackageType") == "Image":
-        return f"{acct}:{region}:{func_name}:image:{config.get('ImageUri', '')}"
-    return f"{acct}:{region}:{func_name}:zip:{config.get('CodeSha256', 'nosha')}"
+        return f"{acct}:{region}:{func_name}:image:{config.get('ImageUri', '')}:{version}"
+    return f"{acct}:{region}:{func_name}:zip:{config.get('CodeSha256', 'nosha')}:{version}"
 
 
 def _is_container_running(container) -> bool:
@@ -3937,8 +3941,8 @@ def _pool_clear_all() -> None:
 def _pool_kill_function(account: str, func_name: str, version=None) -> None:
     """Kill every pooled docker container for a function across all qualifiers.
 
-    The pool key is ``{account}:{region}:{func_name}:zip:{CodeSha256}`` (or
-    ``:image:{ImageUri}``). UpdateFunctionConfiguration changes attributes that
+    The pool key is ``{account}:{region}:{func_name}:zip:{CodeSha256}:{Version}``
+    (or ``:image:{ImageUri}:{Version}``). UpdateFunctionConfiguration changes attributes that
     don't show up in the key (Layers / Environment / MemorySize / VpcConfig /
     Architectures / FileSystemConfigs / Runtime / Handler), so the same key
     would otherwise hand back a stale container that was spawned before the
