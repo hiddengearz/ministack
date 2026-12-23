@@ -1622,6 +1622,26 @@ def test_scheduler_universal_execution_role(iam_user, auth_enabled, iam, sqs):
         client.create_schedule(Name=name, ActionAfterCompletion="DELETE", **props)
         _wait_for_schedule_deletion(client, name)
         assert bool(sqs.receive_message(QueueUrl=url).get("Messages")) == (not auth_enabled)
+        policy["Statement"][0]["Effect"] = "Allow"
+        iam.put_role_policy(RoleName=name, PolicyName="send", PolicyDocument=json.dumps(policy))
+        group = arn.split(":schedule/")[0] + ":schedule-group/"
+        for source, trusted in ((group + "default", True), (group + "other", False)):
+            sqs.purge_queue(QueueUrl=url)
+            trust["Statement"][0]["Condition"] = {"StringEquals": {"aws:SourceArn": source}}
+            iam.update_assume_role_policy(RoleName=name, PolicyDocument=json.dumps(trust))
+            client.create_schedule(Name=name, ActionAfterCompletion="DELETE", **props)
+            _wait_for_schedule_deletion(client, name)
+            assert bool(sqs.receive_message(QueueUrl=url).get("Messages")) == (trusted or not auth_enabled)
+        if auth_enabled:
+            limited = iam_user(policy={"Statement": [
+                {"Effect": "Allow", "Action": "scheduler:*", "Resource": "*"},
+                {"Effect": "Allow", "Action": "iam:PassRole", "Resource": "*",
+                 "Condition": {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}}}]}).client("scheduler")
+            for call in (limited.create_schedule, limited.update_schedule):
+                with pytest.raises(ClientError) as refused:
+                    call(Name=name, **props)
+                assert refused.value.response["Error"]["Code"] == "AccessDeniedException"
+                assert "iam:PassRole" in str(refused.value)
     finally:
         sqs.delete_queue(QueueUrl=url)
         iam.delete_role_policy(RoleName=name, PolicyName="send")
