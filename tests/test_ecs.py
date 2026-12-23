@@ -5743,6 +5743,7 @@ def test_ecs_lifecycle_wait(lifecycle_task, event):
     {"healthCheck": {**_CHECK, "retries": 0}},
     {"healthCheck": {**_CHECK, "startPeriod": 301}},
     {"healthCheck": {"command": ["true"]}},
+    {"startTimeout": -1},
     {"restartPolicy": {"enabled": True, "restartAttemptPeriod": 59}},
     {"restartPolicy": {"enabled": True, "ignoredExitCodes": list(range(51))}},
 ])
@@ -5776,6 +5777,67 @@ def test_ecs_lifecycle_restart(lifecycle_task, policy, finish, code):
     _wait_until(lambda: task.describe()["lastStatus"] == "STOPPED")
     assert task.describe()["containers"][0]["exitCode"] == code
     assert task.restarted == ["app"]
+
+
+def _provision(*definitions, **props):
+    from ministack.services.cloudformation import provisioners
+
+    arn, _ = provisioners._ecs_task_def_create("Task", {
+        "Family": f"lifecycle-{uuid.uuid4().hex[:8]}",
+        "ContainerDefinitions": [{"Image": "plain", **c} for c in definitions], **props}, "stack")
+    return ecs_service._task_defs[arn.split("/")[-1]]["containerDefinitions"]
+
+
+def test_ecs_lifecycle_cloudformation_definition():
+    app, side = _provision(
+        {"Name": "app", "StartTimeout": "120", "RestartPolicy": {
+            "Enabled": True, "RestartAttemptPeriod": "60", "IgnoredExitCodes": ["9"]},
+         "HealthCheck": {"Command": ["CMD", "true"], "Interval": "30", "Timeout": "5", "Retries": 3}},
+        {"Name": "side", "Essential": "false", "DependsOn": [{"ContainerName": "app", "Condition": "HEALTHY"}]},
+        RequiresCompatibilities=["FARGATE"])
+    assert (app["essential"], side["essential"], app["startTimeout"]) == (True, False, 120)
+    assert app["healthCheck"] == {"command": ["CMD", "true"], "interval": 30, "timeout": 5, "retries": 3}
+    assert app["restartPolicy"] == {"enabled": True, "restartAttemptPeriod": 60, "ignoredExitCodes": [9]}
+
+
+@pytest.mark.parametrize("update", [
+    {"DependsOn": [{"ContainerName": "missing", "Condition": "START"}]},
+    {"HealthCheck": {"Command": ["CMD", "true"], "Interval": "soon"}},
+    {"HealthCheck": {"Command": ["CMD", "true"], "Interval": 4}},
+])
+def test_ecs_lifecycle_cloudformation_refuses_invalid_definition(update):
+    with pytest.raises(ValueError, match="invalid container definition"):
+        _provision({"Name": "app", **update})
+
+
+def test_ecs_lifecycle_wrong_number_type_is_refused():
+    response = ecs_service._register_task_definition({"family": "typed", "containerDefinitions": [
+        {"name": "app", "image": "plain", "healthCheck": {**_CHECK, "interval": "30"}}]})
+    assert response[0] == 400
+
+
+def test_ecs_lifecycle_restart_keeps_forwarding_logs(lifecycle_task):
+    from ministack.services import cloudwatch_logs
+
+    group = f"/restart/{uuid.uuid4().hex[:8]}"
+    task = lifecycle_task({"name": "app", "restartPolicy": {"enabled": True, "restartAttemptPeriod": 60},
+                           "logConfiguration": {"logDriver": "awslogs", "options": {
+                               "awslogs-group": group, "awslogs-create-group": "true", "awslogs-stream-prefix": "p"}}})
+    _wait_until(lambda: task.describe()["lastStatus"] == "RUNNING")
+    app = task.containers["app"]
+    seen = []
+
+    def logs(since=None, **kwargs):
+        seen.append(since)
+        return [b"second run\n"]
+
+    app.logs = logs
+    app.attrs["State"].update(StartedAt="2026-01-01T00:00:00Z", FinishedAt="2026-01-01T00:01:00.5Z")
+    app.status = "exited"
+    _wait_until(lambda: seen)
+    assert seen == [1767225660.5]
+    _wait_until(lambda: any(e["message"] == "second run" for stream in
+                            cloudwatch_logs._log_groups[group]["streams"].values() for e in stream["events"]))
 
 
 @requires_ecs_docker

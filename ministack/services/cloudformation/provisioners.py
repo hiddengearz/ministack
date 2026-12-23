@@ -9598,11 +9598,27 @@ def _ecs_api_form(value):
 
 def _normalize_container_defs(cdefs):
     """Convert CF PascalCase container definitions to camelCase for ECS API."""
-    return _ecs_api_form(list(cdefs or []))
+    definitions = _ecs_api_form(list(cdefs or []))
+    for cdef in definitions:
+        cdef["essential"] = str(cdef.get("essential", True)).lower() != "false"
+        # A template may write a number as a string.
+        for holder, names in ((cdef, ("startTimeout",)),
+                              (cdef.get("healthCheck"), ("interval", "timeout", "retries", "startPeriod")),
+                              (cdef.get("restartPolicy"), ("restartAttemptPeriod",))):
+            for name in names:
+                if isinstance((holder or {}).get(name), str) and holder[name].isdecimal():
+                    holder[name] = int(holder[name])
+        policy = cdef.get("restartPolicy") or {}
+        if "ignoredExitCodes" in policy:
+            policy["ignoredExitCodes"] = [int(code) for code in policy["ignoredExitCodes"]]
+    return definitions
 
 
 def _ecs_task_def_create(logical_id, props, stack_name):
     family = props.get("Family", f"{stack_name}-{logical_id}")
+    definitions = _normalize_container_defs(props.get("ContainerDefinitions", []))
+    if not _ecs._valid_container_settings(definitions, "FARGATE" in props.get("RequiresCompatibilities", [])):
+        raise ValueError(f"AWS::ECS::TaskDefinition {logical_id}: invalid container definition")
     revision = _ecs._next_task_def_revision(family)
     td_key = f"{family}:{revision}"
     arn = f"arn:aws:ecs:{get_region()}:{get_account_id()}:task-definition/{td_key}"
@@ -9612,7 +9628,7 @@ def _ecs_task_def_create(logical_id, props, stack_name):
         "family": family,
         "revision": revision,
         "status": "ACTIVE",
-        "containerDefinitions": _normalize_container_defs(props.get("ContainerDefinitions", [])),
+        "containerDefinitions": definitions,
         "compatibilities": compat + (["EC2"] if "FARGATE" in compat and "EC2" not in compat else []),
         "networkMode": props.get("NetworkMode", "bridge"),
         "executionRoleArn": props.get("ExecutionRoleArn", ""),
