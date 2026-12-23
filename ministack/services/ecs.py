@@ -670,6 +670,10 @@ def _recount_cluster(cluster_name):
 # Task Definitions
 # ---------------------------------------------------------------------------
 
+def _in_range(value, low, high):
+    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+
 def _valid_container_settings(definitions, fargate):
     by_name = {c["name"]: c for c in definitions}
     graph = TopologicalSorter()
@@ -681,14 +685,14 @@ def _valid_container_settings(definitions, fargate):
                 return False
             for field, low, high in (("interval", 5, 300), ("timeout", 2, 60),
                                      ("retries", 1, 10), ("startPeriod", 0, 300)):
-                if field in check and not low <= check[field] <= high:
+                if field in check and not _in_range(check[field], low, high):
                     return False
         if "restartPolicy" in c:
             policy = c["restartPolicy"]
             if ("enabled" not in policy or len(policy.get("ignoredExitCodes", [])) > 50
-                    or not 60 <= policy.get("restartAttemptPeriod", 300) <= 1800):
+                    or not _in_range(policy.get("restartAttemptPeriod", 300), 60, 1800)):
                 return False
-        if fargate and "startTimeout" in c and not 2 <= c["startTimeout"] <= 120:
+        if "startTimeout" in c and not _in_range(c["startTimeout"], 2 if fargate else 0, 120 if fargate else math.inf):
             return False
         for dep in c.get("dependsOn", []):
             target = by_name.get(dep.get("containerName"))
@@ -2303,13 +2307,13 @@ def _emit_awslogs_event(config, message):
     })
 
 
-def _forward_awslogs(container, config, account_id, region):
+def _forward_awslogs(container, config, account_id, region, since=None):
     with request_scope(account_id, region):
         if not _ensure_awslogs_stream(config):
             return
         try:
             for chunk in container.logs(
-                    stream=True, follow=True, stdout=True, stderr=True):
+                    stream=True, follow=True, stdout=True, stderr=True, **({"since": since} if since else {})):
                 if not chunk:
                     continue
                 text = chunk.decode("utf-8", errors="replace")
@@ -2319,7 +2323,8 @@ def _forward_awslogs(container, config, account_id, region):
             logger.debug("ECS: awslogs forwarding stopped: %s", exc)
 
 
-def _start_awslogs_forwarder(container, cdef, task_id):
+def _start_awslogs_forwarder(container, cdef, task_id, since=None):
+    """Forward the container's output until it exits; *since* skips what an earlier run already sent."""
     config = _awslogs_config(cdef, task_id, container.id)
     if not config:
         return
@@ -2328,7 +2333,7 @@ def _start_awslogs_forwarder(container, cdef, task_id):
     region = config["region"] or get_region()
     thread = threading.Thread(
         target=_forward_awslogs,
-        args=(container, config, account_id, region),
+        args=(container, config, account_id, region, since),
         daemon=True,
         name=f"ministack-ecs-awslogs-{task_id[:8]}-{cdef.get('name', 'container')}",
     )
@@ -3543,6 +3548,8 @@ def _launch_tasks(data, cluster_name, docker_client, token_key=None):
             "_has_dependencies": any(c.get("dependsOn") for c in td["containerDefinitions"]),
             "_health_checks": [i for i, c in enumerate(td["containerDefinitions"]) if c.get("healthCheck")],
             "_restart_policies": [c.get("restartPolicy", {}) for c in td["containerDefinitions"]],
+            "_log_settings": [{k: c[k] for k in ("name", "logConfiguration") if k in c}
+                              for c in td["containerDefinitions"]],
             "_deployment_id": deployment_id,
             # Metadata-only tasks have no asynchronous startup window.
             "_startup_stable": not docker_backed,
@@ -3675,16 +3682,17 @@ def _describe_tasks(data):
     return json_response({"tasks": result, "failures": failures})
 
 
+def _docker_time(value):
+    # Docker reports nanoseconds. Python 3.10 accepts only 3 or 6 fractional digits.
+    return _epoch(re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), value))
+
+
 def _restart_allowed(policy, state, exit_code):
     if not policy.get("enabled") or exit_code in policy.get("ignoredExitCodes", []):
         return False
 
-    def timestamp(value):
-        # Docker reports nanoseconds. Python 3.10 accepts only 3 or 6 fractional digits.
-        return _epoch(re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), value))
-
     try:
-        duration = timestamp(state["FinishedAt"]) - timestamp(state["StartedAt"])
+        duration = _docker_time(state["FinishedAt"]) - _docker_time(state["StartedAt"])
     except (KeyError, TypeError, ValueError):
         return False
     return duration >= policy.get("restartAttemptPeriod", 300)
@@ -3734,9 +3742,11 @@ def _inspect_containers(task, docker_client, docker_ids):
             if not _task_is_active(arn, task):
                 return
             try:
+                finished = float(_docker_time(state["FinishedAt"]))
                 container.start()
                 exited = False
                 health = None
+                _start_awslogs_forwarder(container, task["_log_settings"][index], arn.rsplit("/", 1)[-1], finished)
             except Exception as exc:
                 logger.warning("ECS: restart failed for %s: %s", docker_id, exc)
         with resource_lock("ecs-task", arn):
