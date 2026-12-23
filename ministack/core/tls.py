@@ -21,7 +21,7 @@ def _write_atomic(path: str, data: bytes) -> "str | None":
         handle, staging = tempfile.mkstemp(dir=os.path.dirname(path))
         with os.fdopen(handle, "wb") as out:
             out.write(data)
-        os.chmod(staging, 0o644)
+        os.chmod(staging, 0o644)  # Public certificates: other users' containers mount and trust them.
         os.replace(staging, path)
     except OSError:
         return None
@@ -65,15 +65,6 @@ def iot_endpoint_hosts() -> "list[str]":
     return list(dict.fromkeys(hosts))
 
 
-def emulated_endpoint_hosts() -> "list[str]":
-    """Every region's API Gateway invoke and Function URL hosts, which containers MiniStack starts resolve to it."""
-    from ministack.services.account import _REGIONS_LIST
-
-    regions = [os.environ.get("MINISTACK_REGION", "us-east-1")] + _REGIONS_LIST
-    hosts = [name for r in regions for name in (f"*.execute-api.{r}.amazonaws.com", f"*.lambda-url.{r}.on.aws")]
-    return list(dict.fromkeys(hosts))
-
-
 def _advertised_host() -> str:
     """MINISTACK_HOST without a port, lower-cased; empty when unset."""
     host = os.environ.get("MINISTACK_HOST", "").strip().lower()
@@ -111,8 +102,7 @@ def advertised_hosts() -> "list[str]":
 
 def _generated_cert_names() -> "list[str]":
     # Docker Lambda containers reach the gateway as host.docker.internal.
-    return list(dict.fromkeys(advertised_hosts() + cognito_idp_hosts() + iot_endpoint_hosts()
-                              + emulated_endpoint_hosts()))
+    return list(dict.fromkeys(advertised_hosts() + cognito_idp_hosts() + iot_endpoint_hosts()))
 
 
 def _in_container() -> bool:
@@ -316,15 +306,15 @@ def private_tls_dir() -> str:
     return tls_dir
 
 
-def _private_file(path: str) -> bool:
-    """A regular file (not a symlink) owned by this user with mode 0600."""
+def _owned_file(path: str, *modes: int) -> bool:
+    """A regular file (not a symlink) owned by this user with an allowed mode."""
     import stat
 
     try:
         info = os.lstat(path)
     except OSError:
         return False
-    return stat.S_ISREG(info.st_mode) and info.st_uid == _uid(info) and stat.S_IMODE(info.st_mode) == 0o600
+    return stat.S_ISREG(info.st_mode) and info.st_uid == _uid(info) and stat.S_IMODE(info.st_mode) in modes
 
 
 def resolve_tls_material() -> "tuple[str, str]":
@@ -350,9 +340,9 @@ def resolve_tls_material() -> "tuple[str, str]":
     tls_dir = private_tls_dir()
     cert_path = os.path.join(tls_dir, "server.crt")
     key_path = os.path.join(tls_dir, "server.key")
-    if not (_private_file(cert_path) and _private_file(key_path)
+    if not (_owned_file(cert_path, 0o600, 0o644) and _owned_file(key_path, 0o600)
             and _cert_names(cert_path, _generated_cert_names(), _generated_cert_ips())):
-        # A symlink, a file another user owns or one readable by others is not trusted; a cert cached by
+        # Reject symlinks, foreign owners and unsafe modes. A certificate cached by
         # an older build or for another MINISTACK_HOST lacks names. Regenerate both.
         for path in (cert_path, key_path):
             if os.path.lexists(path):
@@ -372,6 +362,9 @@ def resolve_tls_material() -> "tuple[str, str]":
             + "".join(f"IP:{ip}," for ip in _generated_cert_ips())
             + "IP:127.0.0.1,IP:0:0:0:0:0:0:0:1",
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        os.chmod(cert_path, 0o600)
         os.chmod(key_path, 0o600)
+    try:
+        os.chmod(cert_path, 0o644)  # The certificate is public, so a cached 0600 one is opened up too.
+    except OSError:
+        pass
     return cert_path, key_path

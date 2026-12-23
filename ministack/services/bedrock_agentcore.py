@@ -52,7 +52,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import unquote
 
-from ministack.core import container_reaper, emulated_hosts
+from ministack.core import container_reaper
 from ministack.core.responses import (
     AccountRegionScopedDict,
     StreamingResponse,
@@ -1934,19 +1934,16 @@ def _container_invocations_url(runtime):
                     run_kwargs["network"] = network
                 else:
                     run_kwargs["ports"] = {"8080/tcp": ("127.0.0.1", None)}
-                # Reach MiniStack as a Lambda or ECS container does: AWS_ENDPOINT_URL for the SDKs, and the
-                # AWS names of the APIs and Function URLs it emulates resolving to it rather than to AWS.
                 from ministack.core import tls
                 from ministack.services import lambda_svc
 
-                port = os.environ.get("GATEWAY_PORT") or os.environ.get("EDGE_PORT") or "4566"
-                scheme = "https" if tls.use_ssl_enabled() else "http"
-                environment["AWS_ENDPOINT_URL"] = f"{scheme}://{address or 'host.docker.internal'}:{port}"
-                hosts_address = address or emulated_hosts.HOST_GATEWAY
-                hosts_mapped = emulated_hosts.add_to(run_kwargs, hosts_address, key[0])
-                # Under USE_SSL the container trusts the gateway's certificate, as a Lambda container does.
                 trust_copies = []
-                lambda_svc._wire_cognito_issuer_host(run_kwargs, environment, [], copies=trust_copies)
+                if tls.use_ssl_enabled():
+                    port = os.environ.get("GATEWAY_PORT") or os.environ.get("EDGE_PORT") or "4566"
+                    environment["AWS_ENDPOINT_URL"] = f"https://{address or 'host.docker.internal'}:{port}"
+                    if not address:
+                        run_kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
+                    lambda_svc._wire_cognito_issuer_host(run_kwargs, environment, [], copies=trust_copies)
                 from ministack.services import ecr
                 run_image = image
                 if ecr._held_image(image) is not None:
@@ -1985,7 +1982,6 @@ def _container_invocations_url(runtime):
                         time.sleep(0.1)
                 container._ministack_invocations_url = url
                 _containers[key] = container
-                emulated_hosts.track(container, hosts_address, key[0], hosts_mapped)
             except Exception as error:
                 if container is not None:
                     _remove_container(container)

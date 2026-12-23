@@ -13635,8 +13635,10 @@ def test_lambda_unrunnable_declared_platform_is_remembered(monkeypatch, tmp_path
         "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:arch-x86-fn",
     }
     code = _make_zip("def handler(e, c): pass")
+    # A refused bind mount is retried once with the code copied in.
+    pinned = ["linux/amd64"] * (2 if "bind source path" in str(failure) else 1)
     lsvc._spawn_lambda_container(config, code)
-    assert runs == ["linux/amd64", None]
+    assert runs == pinned + [None]
     assert pulls == ["linux/amd64"]
 
     runs.clear(), pulls.clear()
@@ -13653,7 +13655,7 @@ def test_lambda_unrunnable_declared_platform_is_remembered(monkeypatch, tmp_path
         lsvc.reset()
         assert lsvc._unrunnable_docker_platforms == set()
     else:
-        assert runs == ["linux/amd64", None] and pulls == ["linux/amd64"]
+        assert runs == pinned + [None] and pulls == ["linux/amd64"]
 
 
 # ─────────────────────────────── SnapStart ───────────────────────────────
@@ -14385,7 +14387,76 @@ def test_snapstart_publish_fails_version_on_broken_init(lam):
         ver = lam.publish_version(FunctionName=fname)
         cfg = _snap_wait_state(lam, fname, ver["Version"], "Failed")
         assert cfg["StateReasonCode"] == "FunctionError"
-        assert "boom-init" in cfg["StateReason"]
+        assert cfg["StateReason"] == "An error occurred during function initialization."
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+@pytest.mark.skipif(
+    os.environ.get("LAMBDA_EXECUTOR", "").lower() != "docker",
+    reason="requires LAMBDA_EXECUTOR=docker and Docker daemon",
+)
+def test_snapstart_docker_publish_runs_init_once_and_fails_a_broken_init(lam):
+    fname = f"snap-docker-{_uuid_mod.uuid4().hex[:8]}"
+    good = ("import os\n_path = '/tmp/inits'\nopen(_path, 'a').write('x')\n"
+            "def handler(event, context):\n    return len(open(_path).read())\n")
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12", Role=_LAMBDA_ROLE, Handler="index.handler",
+        Code={"ZipFile": _zip_lambda(good)}, SnapStart={"ApplyOn": "PublishedVersions"},
+    )
+    try:
+        _snap_wait_active(lam, fname)
+        ver = lam.publish_version(FunctionName=fname)["Version"]
+        _snap_wait_state(lam, fname, ver, "Active", attempts=240)
+        out = lam.invoke(FunctionName=fname, Qualifier=ver)
+        assert json.loads(out["Payload"].read()) == 1
+        lam.update_function_code(FunctionName=fname, ZipFile=_zip_lambda("raise RuntimeError('boom-init')\n"))
+        lam.get_waiter("function_updated_v2").wait(FunctionName=fname)
+        bad = lam.publish_version(FunctionName=fname)["Version"]
+        cfg = _snap_wait_state(lam, fname, bad, "Failed", attempts=240)
+        assert cfg["StateReasonCode"] == "FunctionError"
+        assert "LastUpdateStatus" not in cfg
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_snapstart_version_reports_last_update_status_only_when_active(lam):
+    fname = f"snap-lus-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _zip_lambda(
+            "import time\ntime.sleep(2)\ndef handler(event, context):\n    return 1\n")},
+        SnapStart={"ApplyOn": "PublishedVersions"},
+    )
+    try:
+        _snap_wait_active(lam, fname)
+        good = lam.publish_version(FunctionName=fname)
+        assert good["State"] == "Pending"
+        assert "LastUpdateStatus" not in good
+        pending = lam.get_function_configuration(FunctionName=fname, Qualifier=good["Version"])
+        assert pending["State"] == "Pending"
+        assert "LastUpdateStatus" not in pending
+        active = _snap_wait_state(lam, fname, good["Version"], "Active")
+        assert active["LastUpdateStatus"] == "Successful"
+        for key in ("StateReason", "StateReasonCode", "LastUpdateStatusReason", "LastUpdateStatusReasonCode"):
+            assert key not in active
+        latest = lam.get_function_configuration(FunctionName=fname)
+        assert latest["State"] == "Active"
+        for key in ("StateReason", "StateReasonCode", "LastUpdateStatusReason", "LastUpdateStatusReasonCode"):
+            assert key not in latest
+
+        lam.update_function_code(
+            FunctionName=fname,
+            ZipFile=_zip_lambda("raise RuntimeError('init fails')\n"),
+        )
+        lam.get_waiter("function_updated_v2").wait(FunctionName=fname)
+        bad = lam.publish_version(FunctionName=fname)
+        assert "LastUpdateStatus" not in bad
+        failed = _snap_wait_state(lam, fname, bad["Version"], "Failed")
+        assert "LastUpdateStatus" not in failed
+        assert "LastUpdateStatusReason" not in failed
+        assert "LastUpdateStatusReasonCode" not in failed
     finally:
         lam.delete_function(FunctionName=fname)
 
@@ -15619,9 +15690,8 @@ def test_lambda_container_python_ssl_trusts_the_gateway_under_use_ssl(monkeypatc
 
 def test_lambda_trust_files_are_copied_not_mounted_when_ministack_runs_in_docker(monkeypatch, tmp_path):
     """In a container the trust files are docker cp'd, not bind-mounted; a symlink is followed."""
-    import tarfile
-
     import subprocess
+    import tarfile
     import tempfile
 
     real = tmp_path / "real.crt"
@@ -17274,75 +17344,6 @@ def test_lambda_memory_size_is_validated_as_on_aws(lam):
         assert raw.update_function_configuration(FunctionName=name, MemorySize=10240)["MemorySize"] == 10240
     finally:
         raw.delete_function(FunctionName=name)
-
-
-def _mock_rest_api(apigw_v1, body):
-    """A REST API whose GET /s/hello answers ``body`` from a MOCK integration."""
-    rest_id = apigw_v1.create_rest_api(name=f"emulated-host-{_uuid_mod.uuid4().hex[:8]}")["id"]
-    root = next(r for r in apigw_v1.get_resources(restApiId=rest_id)["items"] if r["path"] == "/")
-    hello = apigw_v1.create_resource(restApiId=rest_id, parentId=root["id"], pathPart="hello")["id"]
-    apigw_v1.put_method(restApiId=rest_id, resourceId=hello, httpMethod="GET", authorizationType="NONE")
-    apigw_v1.put_integration(restApiId=rest_id, resourceId=hello, httpMethod="GET", type="MOCK",
-                             requestTemplates={"application/json": '{"statusCode": 200}'})
-    apigw_v1.put_method_response(restApiId=rest_id, resourceId=hello, httpMethod="GET", statusCode="200")
-    apigw_v1.put_integration_response(restApiId=rest_id, resourceId=hello, httpMethod="GET", statusCode="200",
-                                      responseTemplates={"application/json": body})
-    apigw_v1.create_deployment(restApiId=rest_id, stageName="s")
-    return rest_id
-
-
-@pytest.mark.skipif(
-    os.environ.get("LAMBDA_EXECUTOR", "").lower() != "docker",
-    reason="requires LAMBDA_EXECUTOR=docker and Docker daemon",
-)
-@pytest.mark.data_plane
-def test_lambda_docker_resolves_api_invoke_hostname_to_ministack(lam, apigw_v1):
-    """An API's AWS invoke hostname (<id>.execute-api.<region>.amazonaws.com) resolves to MiniStack
-    inside the function's container, for an API created before and after the container started."""
-    fname = f"lam-emulated-host-{_uuid_mod.uuid4().hex[:8]}"
-    lam.create_function(
-        FunctionName=fname, Runtime="python3.12", Handler="index.handler", Role=_LAMBDA_ROLE, Timeout=30,
-        Code={"ZipFile": _make_zip(
-            "import os, socket, urllib.request\n"
-            "from urllib.parse import urlsplit\n"
-            "def handler(event, context):\n"
-            "    ep = urlsplit(os.environ['AWS_ENDPOINT_URL'])\n"
-            "    if event['host'] not in open('/etc/hosts').read().split():\n"
-            "        return {'listed': False}  # no public DNS lookup of an AWS name\n"
-            "    out = {'addr': socket.gethostbyname(event['host']), 'gateway': socket.gethostbyname(ep.hostname)}\n"
-            "    if out['addr'] != out['gateway']:\n"
-            "        return out  # never dial a name that did not resolve to MiniStack\n"
-            "    url = f\"{ep.scheme}://{event['host']}:{ep.port}/s/hello\"\n"
-            "    with urllib.request.urlopen(url, timeout=10) as resp:\n"
-            "        out['body'] = resp.read().decode()\n"
-            "    return out\n"
-        )},
-    )
-    before = _mock_rest_api(apigw_v1, '{"api": "before"}')
-    after = None
-    try:
-        resp, payload = _invoke_lambda_payload(lam, fname, {"host": f"{before}.execute-api.us-east-1.amazonaws.com"})
-        assert not resp.get("FunctionError"), payload
-        assert payload["addr"] == payload["gateway"]
-        assert json.loads(payload["body"]) == {"api": "before"}
-
-        # The warm container learns an API created after it started (written by a background worker).
-        after = _mock_rest_api(apigw_v1, '{"api": "after"}')
-        deadline = time.time() + 10
-        while True:
-            resp, payload = _invoke_lambda_payload(
-                lam, fname, {"host": f"{after}.execute-api.us-east-1.amazonaws.com"})
-            if "addr" in payload or time.time() > deadline:
-                break
-            time.sleep(0.2)
-        assert not resp.get("FunctionError"), payload
-        assert payload["addr"] == payload["gateway"]
-        assert json.loads(payload["body"]) == {"api": "after"}
-    finally:
-        lam.delete_function(FunctionName=fname)
-        for rest_id in (before, after):
-            if rest_id:
-                apigw_v1.delete_rest_api(restApiId=rest_id)
 
 
 # ---------------------------------------------------------------------------
