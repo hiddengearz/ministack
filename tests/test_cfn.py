@@ -39948,6 +39948,38 @@ def _cfn_iam_user_template(group_names, policy_doc, login, tags, path="/", user_
     })
 
 
+def test_cfn_iam_role_permissions_boundary(cfn, iam):
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name, name = f"cfn-boundary-{uid}", f"bounded-{uid}"
+    trust = {"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"}, "Action": "sts:AssumeRole"}]}
+
+    def template(boundary, **extra):
+        role = {"RoleName": name, "AssumeRolePolicyDocument": trust, **extra}
+        if boundary:
+            role["PermissionsBoundary"] = boundary
+        return json.dumps({"Resources": {"Role": {"Type": "AWS::IAM::Role", "Properties": role}}})
+
+    first, second = (f"arn:aws:iam::aws:policy/{p}" for p in ("PowerUserAccess", "ReadOnlyAccess"))
+    try:
+        for boundary in (first, second, None):
+            call = cfn.create_stack if boundary == first else cfn.update_stack
+            call(StackName=stack_name, TemplateBody=template(boundary), Capabilities=["CAPABILITY_NAMED_IAM"])
+            stack = _wait_stack(cfn, stack_name)
+            assert stack["StackStatus"] in ("CREATE_COMPLETE", "UPDATE_COMPLETE"), stack.get("StackStatusReason")
+            role = iam.get_role(RoleName=name)["Role"]
+            assert role.get("PermissionsBoundary", {}).get("PermissionsBoundaryArn") == boundary
+            if boundary == second:
+                cfn.update_stack(StackName=stack_name, TemplateBody=template(None, MaxSessionDuration="soon"),
+                                 Capabilities=["CAPABILITY_NAMED_IAM"])
+                assert _wait_stack(cfn, stack_name)["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE"
+                role = iam.get_role(RoleName=name)["Role"]
+                assert role["PermissionsBoundary"]["PermissionsBoundaryArn"] == second
+    finally:
+        cfn.delete_stack(StackName=stack_name)
+        _wait_stack(cfn, stack_name)
+
+
 def test_cfn_iam_user_lifecycle(cfn, iam):
     uid = _uuid_mod.uuid4().hex[:8]
     stack_name = f"cfn-user-{uid}"

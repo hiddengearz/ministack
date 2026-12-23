@@ -2782,6 +2782,15 @@ def _validate_iam_role_trust_policy(props):
         raise ValueError(trust_err)
 
 
+def _iam_role_boundary(props, action):
+    """The template's permissions boundary, refused as CreateRole and PutRolePermissionsBoundary refuse it."""
+    boundary = props.get("PermissionsBoundary")
+    error = boundary and _iam._boundary_policy_error(boundary)
+    if error:
+        _rds_raise(error[0], error[2], "AWS::IAM::Role", action)
+    return boundary or None
+
+
 def _iam_role_create(logical_id, props, stack_name):
     _validate_iam_identity_tag_keys("AWS::IAM::Role", props.get("Tags") or [])
     _validate_iam_role_trust_policy(props)
@@ -2801,6 +2810,7 @@ def _iam_role_create(logical_id, props, stack_name):
         "AssumeRolePolicyDocument": assume_doc,
         "Description": props.get("Description", ""),
         "MaxSessionDuration": int(props.get("MaxSessionDuration", 3600)),
+        "PermissionsBoundary": _iam_role_boundary(props, "create"),
         "AttachedPolicies": [],
         "InlinePolicies": {},
         "Tags": [],
@@ -2852,12 +2862,17 @@ def _iam_role_update(physical_id, old_props, new_props, stack_name, logical_id=N
     if replaced is not None:
         return replaced
 
+    # Resolve what can fail first, so a refused update leaves the role and its boundary as they were.
+    boundary = _iam_role_boundary(new_props, "update")
+    max_session = int(new_props.get("MaxSessionDuration", 3600))
     assume_doc = new_props.get("AssumeRolePolicyDocument", {})
     if isinstance(assume_doc, dict):
         assume_doc = json.dumps(assume_doc)
+    if boundary != (old_props.get("PermissionsBoundary") or None):
+        role["PermissionsBoundary"] = boundary
     role["AssumeRolePolicyDocument"] = assume_doc
     role["Description"] = new_props.get("Description", "")
-    role["MaxSessionDuration"] = int(new_props.get("MaxSessionDuration", 3600))
+    role["MaxSessionDuration"] = max_session
 
     old_managed = set(old_props.get("ManagedPolicyArns", []))
     new_managed = set(new_props.get("ManagedPolicyArns", []))
