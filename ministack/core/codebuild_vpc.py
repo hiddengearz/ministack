@@ -64,12 +64,14 @@ def _files(container, phases, privileged):
         raise RuntimeError("Cannot copy build files")
 
 
-def _image(client, env, info):
+def _image(client, env, info, role):
     from ministack.services import ecr
     name = env["image"]
     ref = name
     arch = ecr._DOCKER_ARCHITECTURES.get(info["Architecture"], info["Architecture"])
     if ecr._held_image(name):
+        if not ecr.held_image_readable(name, role):
+            raise RuntimeError(f"{name}: the repository policy does not allow this account to pull it")
         ref = ecr.load_held_image(client, name, arch)
         if not ref:
             raise RuntimeError(f"{name} unavailable in MiniStack ECR for architecture {arch}")
@@ -198,7 +200,7 @@ class Job:
             raise ValueError("Subnet outside vpcConfig.vpcId")
         info = client.info()
         kwargs = _limits(env, info)
-        image = _image(client, env, info)
+        image = _image(client, env, info, build["serviceRole"])
         config = image.attrs["Config"]
         defaults = dict(pair.split("=", 1) for pair in config.get("Env") or [])
         for key in codebuild_runner.RESERVED:
@@ -289,6 +291,8 @@ done"""
     def _read(self, frames, phases):
         build = self.build
         status, done, pending, text = "SUCCEEDED", False, b"", b""
+        # The build's shell can write control records too. A real build sends a few per command.
+        records = 10 + 2 * sum(len(p.get(k, [])) for p in phases.values() for k in ("commands", "finally"))
         for channel, data in frames:
             if channel == 1:
                 *lines, text = (text + data).split(b"\n")
@@ -301,6 +305,9 @@ done"""
                 pending += data
                 while b"\n" in pending:
                     raw, pending = pending.split(b"\n", 1)
+                    records -= 1
+                    if records < 0:
+                        raise RuntimeError("Too many build control records")
                     event = raw.decode()
                     if event == "DONE":
                         done = True
@@ -314,7 +321,9 @@ done"""
                     elif event.lower() in codebuild_runner.PHASES:
                         _begin(build, event)
                     else:
-                        raise RuntimeError(event)
+                        raise RuntimeError("Unknown build control record " + event[:200])
+                if len(pending) > 4096:
+                    raise RuntimeError("Build control record too long")
         if text:
             self.emit(text.decode(errors="replace"))
         if not done:

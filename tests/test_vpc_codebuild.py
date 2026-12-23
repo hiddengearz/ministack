@@ -139,6 +139,31 @@ def test_split_log_lines():
     assert lines == ["hello", "world"]
 
 
+@pytest.mark.parametrize("data", [b"x" * 5000, b"BUILD\n" * 50, b"junk\n"])
+def test_control_records_are_bounded(data):
+    from ministack.core.codebuild_vpc import Job
+    job = Job.__new__(Job)
+    job.build = dict(phases=[dict(startTime=0)], currentPhase="BUILD")
+    with pytest.raises(RuntimeError, match="control record"):
+        job._read([(2, data)], {"build": {"commands": ["true"]}})
+
+
+def test_image_in_another_account_needs_its_repository_policy(project, monkeypatch):
+    from ministack import app
+    from ministack.core.responses import request_scope
+    monkeypatch.setattr(app, "AUTH", True)
+    load = Mock(return_value=None)
+    monkeypatch.setattr(ecr, "load_held_image", load)
+    client = Mock()
+    client.info.return_value = dict(Architecture="aarch64", NCPU=1, MemTotal=1 << 30)
+    monkeypatch.setattr(cb, "_get_docker", lambda: client)
+    with request_scope("210987654321", "us-east-1"):
+        ecr._create_repository(dict(repositoryName="private"))
+    build = start(imageOverride="210987654321.dkr.ecr.us-east-1.amazonaws.com/private:latest")
+    assert wait(build) == "FAULT" and "repository policy" in str(build["phases"])
+    load.assert_not_called()
+
+
 def test_no_fallback(project, monkeypatch):
     monkeypatch.setattr(cb, "_execute_build", Mock())
     monkeypatch.setattr(cb, "_get_docker", lambda: None)
@@ -453,12 +478,12 @@ def test_held_image(project, monkeypatch):
     loader = Mock(return_value="loaded")
     monkeypatch.setattr(ecr, "load_held_image", loader)
     env = dict(image="local/build")
-    _image(client, env, {"Architecture": "aarch64"})
+    _image(client, env, {"Architecture": "aarch64"}, "")
     loader.assert_called_once_with(client, "local/build", "arm64")
     client.images.get.assert_called_once_with("loaded")
     loader.return_value = None
     with pytest.raises(RuntimeError, match="ECR"):
-        _image(client, env, {"Architecture": "aarch64"})
+        _image(client, env, {"Architecture": "aarch64"}, "")
     client.images.get.assert_called_once()
 
 
