@@ -1249,7 +1249,10 @@ def _put_events_size(entries):
 
 def _put_events(data, allow_aws_source=False):
     """PutEvents; only built-in emitters pass ``allow_aws_source`` to publish ``aws.*`` sources."""
-    if data.get("EndpointId") and (endpoint := _endpoint_by_id(data["EndpointId"])):
+    if data.get("EndpointId"):
+        endpoint = _endpoint_by_id(data["EndpointId"])
+        if endpoint is None:
+            return 500, {"Content-Type": "application/x-amz-json-1.1"}, json.dumps({"__type": "InternalFailure"}).encode()
         return _put_events_through_endpoint(data, endpoint)
     entries = data.get("Entries", [])
     # AWS spec: PutEvents.Entries list min=1 max=10. Real AWS rejects with
@@ -1462,6 +1465,13 @@ def _matches_pattern(pattern_str, event):
     """Whether ``event`` matches ``pattern_str`` — the single-shot form; dispatch
     builds the view once and calls ``_matches_pattern_view`` directly."""
     return _matches_pattern_view(pattern_str, _pattern_event_view(event))
+
+
+def matches_document(pattern_str, document) -> bool:
+    """Whether ``document`` itself, not an event envelope around it, matches
+    ``pattern_str``: what Pipes asks of each source record for its FilterCriteria."""
+    alternatives = _compiled_pattern(pattern_str)
+    return bool(alternatives) and any(_matches_detail(document, alternative) for alternative in alternatives)
 
 
 def _matches_pattern_view(pattern_str, view, owner="rule"):
@@ -2632,6 +2642,8 @@ def _invoke_target(target, event, rule, view=None, from_rule=True):
         elif spec.service == "events":
             _dispatch_to_event_bus(spec, event, rule, target, target_input_payload, from_rule)
         elif spec.service == "states":
+            if from_rule:
+                _raise_if_role_denies_start_execution(arn, target)
             _dispatch_to_stepfunctions(arn, event_payload)
         elif not _target_matches_request_scope(spec, target):
             # AWS parity: EventBridge accepts cross-region SNS/SQS targets at PutTargets, then records a
@@ -2708,6 +2720,32 @@ def _raise_if_queue_denies_events(spec, rule):
         "NO_PERMISSIONS", "User: events.amazonaws.com is not authorized to perform: sqs:sendmessage on resource: "
         f"{spec} {reason} (Service: AmazonSQS; Status Code: 403; "
         f"Error Code: AccessDenied; Request ID: {new_uuid()}; Proxy: null)")
+
+
+def _raise_if_role_denies_start_execution(arn, target):
+    from ministack.app import AUTH
+    role_arn = target.get("RoleArn", "")
+    if not AUTH or not role_arn:
+        return
+    from ministack.core.iam_evaluator import EvalContext, _gather_role_policies, evaluate
+    from ministack.services import iam as _iam
+
+    account = get_account_id()
+    role_name = role_arn.rsplit("/", 1)[-1]
+    role = _iam._roles.get_scoped(account, None, role_name)
+    if role is None or role.get("Arn") != role_arn:
+        return
+    principal = f"arn:aws:sts::{account}:assumed-role/{role_name}/{new_uuid().replace('-', '')}"
+    ctx = EvalContext(principal_arn=principal, principal_type="AssumedRole", principal_account=account,
+                      action="states:StartExecution", resource_arn=arn, region=get_region())
+    decision = evaluate(ctx, _gather_role_policies(role_name, account)).decision
+    if decision != "Allow":
+        reason = ("with an explicit deny in an identity-based policy" if decision == "Deny"
+                  else "because no identity-based policy allows the states:StartExecution action")
+        raise _TargetDeliveryError(
+            "NO_PERMISSIONS", f"User: {principal} is not authorized to perform: states:StartExecution on resource: "
+            f"{arn} {reason} (Service: AWSStepFunctions; Status Code: 400; "
+            f"Error Code: AccessDeniedException; Request ID: {new_uuid()}; Proxy: null)")
 
 
 def _target_matches_request_scope(spec, target=None) -> bool:
@@ -2827,7 +2865,7 @@ def _event_bus_target_denial(spec, event, rule, target):
 
 
 def _dispatch_to_event_bus(spec, event, rule, target, target_input_payload=None, from_rule=True):
-    """Forward ``event`` to the bus ``spec`` names, in its owner's account and region; a refusal is logged with AWS's ERROR_CODE."""
+    """Forward ``event`` to the bus ``spec`` names, in its owner's account and region; a refusal is logged with AWS's ERROR_CODE, and NO_PERMISSIONS goes to the target's DLQ."""
     if not spec.resource.startswith("event-bus/"):
         logger.warning("EventBridge -> Event bus: unsupported event target ARN %s", spec)
         return
@@ -2841,6 +2879,8 @@ def _dispatch_to_event_bus(spec, event, rule, target, target_input_payload=None,
             logger.warning("EventBridge -> Event bus %s: not delivered: the rule's own bus", target["Arn"])
             return
         code = _event_bus_hop_refusal(event, same_region) or _event_bus_target_denial(spec, event, rule, target)
+        if code == "NO_PERMISSIONS":
+            raise _TargetDeliveryError(code, "Lack of permissions to invoke cross account target.")
         if code:
             logger.warning("EventBridge -> Event bus %s: not delivered from rule %s: %s",
                            target["Arn"], rule.get("Arn"), code)
@@ -3169,24 +3209,26 @@ def _connection_params_map(params) -> dict:
     return out
 
 
-_HTTP_JSON_PATH = re.compile(r"\$(?:\.[A-Za-z0-9_/*-]+|\[(?:[0-9]+|\*)\])*")
-_HTTP_JSON_PATH_TOKEN = re.compile(r"\.([A-Za-z0-9_/*-]+)|\[([0-9]+|\*)\]")
+_JSON_PATH = re.compile(r"\$(?:\.[A-Za-z0-9_/*-]+|\[(?:[0-9]+|\*)\])*")
+_JSON_PATH_STEP = re.compile(r"\.([A-Za-z0-9_/*-]+)|\[([0-9]+|\*)\]")
+
+NO_MATCH = object()
 
 
-def _resolve_http_parameter(value, event):
-    """Resolve a whole JSON path; literal strings are not interpolated.
+def is_json_path(value) -> bool:
+    """Whether the whole of ``value`` is a JSON path; a path inside a longer string is a literal."""
+    return isinstance(value, str) and _JSON_PATH.fullmatch(value) is not None
 
-    AWS uses the original event, renders missing matches as an empty string,
-    and strips JSON quotes from structured values in HTTP parameters.
-    """
-    if not _HTTP_JSON_PATH.fullmatch(value):
-        return value
-    nodes = [event]
+
+def select_json_path(path: str, document):
+    """The value at ``path`` (EventBridge and Pipes target parameters): a list of every match once a step
+    is ``*``, or ``NO_MATCH``."""
+    nodes = [document]
     multiple = False
-    for field, index in _HTTP_JSON_PATH_TOKEN.findall(value):
-        selected = []
+    for field, index in _JSON_PATH_STEP.findall(path):
         wildcard = field == "*" or index == "*"
         multiple = multiple or wildcard
+        selected = []
         for node in nodes:
             if wildcard:
                 if isinstance(node, dict):
@@ -3199,8 +3241,21 @@ def _resolve_http_parameter(value, event):
                 selected.append(node[int(index)])
         nodes = selected
     if not nodes:
+        return NO_MATCH
+    return nodes if multiple else nodes[0]
+
+
+def _resolve_http_parameter(value, event):
+    """Resolve a whole JSON path; literal strings are not interpolated.
+
+    AWS uses the original event, renders missing matches as an empty string,
+    and strips JSON quotes from structured values in HTTP parameters.
+    """
+    if not is_json_path(value):
+        return value
+    result = select_json_path(value, event)
+    if result is NO_MATCH:
         return ""
-    result = nodes if multiple else nodes[0]
     if isinstance(result, str):
         return result
     return json.dumps(result, separators=(",", ":"), ensure_ascii=False).replace('"', "")
