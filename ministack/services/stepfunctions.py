@@ -4659,7 +4659,7 @@ def _dispatch_aws_sdk_json(service_info, service_name, action, input_data):
     target = f"{target_prefix}.{pascal_action}"
     service_key = service_info.get("service_key", service_name)
 
-    handler = app.SERVICE_HANDLERS.get(service_key)
+    handler = service_info.get("handler") or app.SERVICE_HANDLERS.get(service_key)
     if not handler:
         raise _ExecutionError(
             "States.Runtime",
@@ -5324,7 +5324,7 @@ def _dispatch_aws_sdk_query(service_info, service_name, action, input_data):
     from ministack import app
 
     service_key = service_info.get("service_key", service_name)
-    handler = app.SERVICE_HANDLERS.get(service_key)
+    handler = service_info.get("handler") or app.SERVICE_HANDLERS.get(service_key)
     if not handler:
         raise _ExecutionError(
             "States.Runtime",
@@ -5422,7 +5422,7 @@ def _dispatch_aws_sdk_rest_json(service_info, service_name, action, input_data):
     from ministack import app
 
     service_key = service_info.get("service_key", service_name)
-    handler = app.SERVICE_HANDLERS.get(service_key)
+    handler = service_info.get("handler") or app.SERVICE_HANDLERS.get(service_key)
     if not handler:
         raise _ExecutionError(
             "States.Runtime",
@@ -5479,7 +5479,7 @@ def _dispatch_aws_sdk_lambda_rest(service_info, service_name, action, input_data
     from ministack import app
 
     service_key = service_info.get("service_key", service_name)
-    handler = app.SERVICE_HANDLERS.get(service_key)
+    handler = service_info.get("handler") or app.SERVICE_HANDLERS.get(service_key)
     if not handler:
         raise _ExecutionError(
             "States.Runtime",
@@ -5492,7 +5492,15 @@ def _dispatch_aws_sdk_lambda_rest(service_info, service_name, action, input_data
     method = "GET"
     body = b""
 
-    if pascal_action == "GetAlias":
+    if pascal_action == "Invoke":
+        method = "POST"
+        function_name = input_data.get("FunctionName", "")
+        path = f"/2015-03-31/functions/{quote(str(function_name), safe=':')}/invocations"
+        if "Qualifier" in input_data:
+            query_params["Qualifier"] = str(input_data["Qualifier"])
+        payload = input_data.get("Payload", {})
+        body = (payload if isinstance(payload, str) else json.dumps(payload)).encode()
+    elif pascal_action == "GetAlias":
         function_name = input_data.get("FunctionName", "")
         alias_name = input_data.get("Name", "")
         path = (
@@ -5565,7 +5573,7 @@ def _dispatch_aws_sdk_lambda_rest(service_info, service_name, action, input_data
         raise _ExecutionError(
             "States.Runtime",
             f"aws-sdk:{service_name}:{action} is not yet implemented in MiniStack "
-            "(lambda REST dispatcher covers createFunction, updateFunctionConfiguration, "
+            "(lambda REST dispatcher covers invoke, createFunction, updateFunctionConfiguration, "
             "updateFunctionCode, createAlias, updateAlias, getAlias, getFunction, getFunctionConfiguration, "
             "getPolicy, getResourcePolicy, and putResourcePolicy)",
         )
@@ -5586,6 +5594,12 @@ def _dispatch_aws_sdk_lambda_rest(service_info, service_name, action, input_data
             f"{get_region()}/{service_key}/aws4_request"
         ),
     }
+
+    if pascal_action == "Invoke":
+        for key, header in (("InvocationType", "x-amz-invocation-type"), ("LogType", "x-amz-log-type"),
+                            ("ClientContext", "x-amz-client-context")):
+            if key in input_data:
+                headers[header] = input_data[key]
 
     # Scheduled on the serving loop — see _dispatch_aws_sdk_json. This replaces
     # a guard that failed the execution outright when a handler awaited; that is
@@ -5686,7 +5700,7 @@ def _dispatch_aws_sdk_scheduler_rest(service_info, service_name, action, input_d
     from ministack import app
 
     service_key = service_info.get("service_key", service_name)
-    handler = app.SERVICE_HANDLERS.get(service_key)
+    handler = service_info.get("handler") or app.SERVICE_HANDLERS.get(service_key)
     if not handler:
         raise _ExecutionError(
             "States.Runtime",
@@ -5938,7 +5952,7 @@ def _dispatch_aws_sdk_opensearch_rest(service_info, service_name, action, input_
     from ministack import app
 
     service_key = service_info.get("service_key", service_name)
-    handler = app.SERVICE_HANDLERS.get(service_key)
+    handler = service_info.get("handler") or app.SERVICE_HANDLERS.get(service_key)
     if not handler:
         raise _ExecutionError(
             "States.Runtime",
@@ -6210,7 +6224,7 @@ def _dispatch_aws_sdk_rest_xml(service_info, service_name, action, input_data):
     from ministack import app
 
     service_key = service_info.get("service_key", service_name)
-    handler = app.SERVICE_HANDLERS.get(service_key)
+    handler = service_info.get("handler") or app.SERVICE_HANDLERS.get(service_key)
     if not handler:
         raise _ExecutionError(
             "States.Runtime",
@@ -6352,7 +6366,7 @@ def _dispatch_aws_sdk_rest_xml(service_info, service_name, action, input_data):
     return converted
 
 
-def _invoke_aws_sdk_integration(resource, input_data):
+def _invoke_aws_sdk_integration(resource, input_data, *, handler=None):
     """Dispatch arn:aws:states:::aws-sdk:<service>:<action> to the target MiniStack service."""
     # Parse service and action from ARN
     parts = resource.replace(".sync", "").replace(".waitForTaskToken", "").split(":")
@@ -6369,6 +6383,14 @@ def _invoke_aws_sdk_integration(resource, input_data):
             "States.Runtime",
             f"Service '{service_name}' is not supported in MiniStack aws-sdk integrations",
         )
+
+    if handler is not None:
+        service_info = {**service_info, "handler": handler}
+        # Prefer the SDK's JSON protocol over Query for services supporting both.
+        if service_info["protocol"] == "query":
+            model = _service_model(service_info.get("service_key", service_name))
+            if model and model.protocol == "json":
+                service_info.update(protocol="json", target_prefix=model.metadata["targetPrefix"])
 
     protocol = service_info["protocol"]
     if protocol == "json":
