@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **CloudFormation — CloudWatch metric math alarms** — `AWS::CloudWatch::Alarm` now accepts `Metrics` queries and can switch between a single metric and metric math in place. CloudFormation and `PutMetricAlarm` reject a request that supplies both `Metrics` and `MetricName`.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
