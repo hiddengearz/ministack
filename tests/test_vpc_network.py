@@ -230,11 +230,17 @@ def launch(subnet, monkeypatch):
     monkeypatch.setattr(ecs, "_docker", client)
     tasks = []
 
-    def start(groups, *, subnet_id=subnet, privileged=False, failure=False, sidecar=False, role=None):
+    def start(groups, *, subnet_id=subnet, privileged=False, failure=False, sidecar=False, role=None, client_image=None):
         family = "isolated-" + uuid.uuid4().hex[:8]
         containers = [{"image": IMAGE, "entryPoint": ["python"],
                        "command": ["-c", LISTEN], "name": "web",
                        "privileged": privileged, "stopTimeout": 2}]
+        if client_image:
+            try:
+                client.images.get(client_image)
+            except docker.errors.ImageNotFound:
+                pytest.skip(f"{client_image} is not installed")
+            containers[0].update(image=client_image, entryPoint=["sleep"], command=["300"])
         if sidecar:
             containers.append({"image": IMAGE, "name": "sidecar", "entryPoint": ["sleep"],
                                "command": ["300"], "stopTimeout": 2})
@@ -264,7 +270,7 @@ def launch(subnet, monkeypatch):
         box = client.containers.get(task["_docker_ids"][0])
         assert box.attrs["HostConfig"]["NetworkMode"] == "container:" + task["_pause_id"]
         assert not box.attrs["HostConfig"]["CapAdd"]
-        while not reaches(box, "127.0.0.1", 8081):
+        while not client_image and not reaches(box, "127.0.0.1", 8081):
             assert time.monotonic() < deadline
         if sidecar:
             assert reaches(client.containers.get(task["_docker_ids"][1]), "127.0.0.1", 8080)
@@ -669,7 +675,12 @@ assert url.endswith(".d.codeartifact.us-east-1.amazonaws.com/pypi/tools/")
 req = urllib.request.Request(url + "simple/", headers={"Authorization": "Basic " +
     base64.b64encode(("aws:" + token).encode()).decode()})
 ctx = ssl.create_default_context(cafile=os.environ["AWS_CA_BUNDLE"])
-assert urllib.request.urlopen(req, context=ctx, timeout=5).status == 200
+try:
+    urllib.request.urlopen(req, context=ctx, timeout=5)
+except urllib.error.HTTPError as exc:
+    assert exc.code == 404
+else:
+    raise AssertionError("project listing is unsupported")
 """)
     create("execute-api")
     from ministack.services import apigateway_v1 as api
@@ -813,3 +824,47 @@ for sni in (host,other):
             sock.sendall(client.data_to_send())
         assert status=={1:b'200' if sni==host else b'403',3:b'403',5:b'403'},status
 """, names[i], names[1-i], targets[i], targets[1-i])
+
+
+def package_client(launch, subnet, fmt):
+    from test_codeartifact_packages import host, repositories, token
+
+    repositories()
+    client, server = group("sg-client"), group("sg-server")
+    ec2_action("CreateVpcEndpoint", VpcId=ec2._DEFAULT_VPC_ID,
+               ServiceName="com.amazonaws.us-east-1.codeartifact.repositories",
+               VpcEndpointType="Interface", PrivateDnsEnabled="true",
+               **{"SubnetId.1": subnet, "SecurityGroupId.1": server})
+    ec2_action("AuthorizeSecurityGroupIngress", GroupId=server, **permission(client, 443))
+    image = "node:24-bookworm" if fmt == "npm" else "python:3.13-slim"
+    box, _, _ = launch([client], client_image="public.ecr.aws/docker/library/" + image)
+    return box, {"REGISTRY": f"{host()}/{fmt}/tools/", "TOKEN": token()}
+
+
+@pytest.mark.data_plane
+@pytest.mark.parametrize("fmt", ["npm", "pypi"])
+def test_package_install(launch, subnet, monkeypatch, tmp_path, fmt):
+    from test_codeartifact_packages import Registry
+
+    registry = Registry(monkeypatch, tmp_path)
+    box, env = package_client(launch, subnet, fmt)
+    if fmt == "npm":
+        registry.npm("demo", "@scope/dep")
+        registry.npm("@scope/dep")
+        command = """
+            cd /tmp
+            echo '{}' >package.json
+            echo "registry=https://$REGISTRY" >.npmrc
+            echo "//$REGISTRY:_authToken=$TOKEN" >>.npmrc
+            npm install demo
+            npm ci --cache /tmp/empty
+            node -e "require('demo');require('@scope/dep')"
+        """
+    else:
+        registry.pypi()
+        command = """
+            pip install --disable-pip-version-check --index-url "https://aws:$TOKEN@${REGISTRY}simple/" demo-pkg
+            python -c 'import demo_pkg; assert demo_pkg.value == 42'
+        """
+    code, output = box.exec_run(["sh", "-ec", command], environment=env)
+    assert code == 0, output

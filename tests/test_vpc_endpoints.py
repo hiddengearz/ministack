@@ -349,7 +349,8 @@ def test_codeartifact_endpoints(vpc):
     assert status == 200
     bearer = {"authorization": "Bearer " + json.loads(data)["authorizationToken"]}
     read = policy("codeartifact:ReadFromRepository", arn, **{"aws:PrincipalAccount": account})
-    assert request(*packages, "/pypi/tools/simple/", read, headers=bearer)[0] == 200
+    assert request(*packages, "/npm/tools/-/ping", read, headers=bearer)[0] == 200
+    assert request(*packages, "/pypi/tools/simple/", read, headers=bearer)[0] == 404
     assert request(*packages, "/pypi/tools/simple/absent/", read, headers=bearer)[0] == 404
     assert request(*packages, "/pypi/other/simple/", read, headers=bearer)[0] == 403
     assert request(*packages, "/pypi/tools/simple/", read)[0] == 401
@@ -410,9 +411,9 @@ def test_json_request_has_one_meaning(vpc):
 def test_json_policy_checks_what_the_handler_reads(vpc):
     import json
 
+    from ministack.core import iam_evaluator
     from ministack.core.responses import get_account_id
     from ministack.core.vpc_gateway import _json_request, _json_resource, service_allowed
-    from ministack.core import iam_evaluator
     logs = f"arn:aws:logs:us-east-1:{get_account_id()}:log-group:"
     ecr = f"arn:aws:ecr:us-east-1:{get_account_id()}:repository/"
     for service, operation, data, expected in [
