@@ -135,6 +135,39 @@ def test_reload_failure_blocks_traffic(subnet, monkeypatch):
     assert load.call_args.args == (router, net.DROP_ALL)
 
 
+def test_failed_conntrack_delete_reserves_ip_until_network_closes(subnet, monkeypatch, caplog):
+    router = Mock()
+    monkeypatch.setattr(net, "_create", lambda client, cidr: net.Network(router, cidr))
+    monkeypatch.setattr(net, "_load", Mock())
+    monkeypatch.setattr(net, "_connect", Mock())
+    monkeypatch.setattr(net, "_networks", {})
+
+    def attach():
+        return net.attach(Mock(), Mock(), {"_subnet": subnet, "_vpc_groups": [], "taskArn": "task"})
+
+    peer, old = attach(), attach()
+    ip = old["PrivateIpAddress"]
+    empty = (1, b"conntrack v1.4.8 (conntrack-tools): 0 flow entries have been deleted.\n")
+    router.exec_run.side_effect = [empty, (1, b"Operation failed: Permission denied")]
+    net.detach(old["NetworkInterfaceId"])
+    assert [call.args[0] for call in router.exec_run.call_args_list] == [
+        ["conntrack", "-D", "--orig-src", ip], ["conntrack", "-D", "--orig-dst", ip],
+    ]
+    assert old["NetworkInterfaceId"] not in ec2._network_interfaces
+    assert any(r.levelname == "ERROR" and ip in r.message for r in caplog.records)
+    assert peer["NetworkInterfaceId"] in ec2._network_interfaces
+    other = attach()
+    assert other["PrivateIpAddress"] != ip
+
+    router.exec_run.side_effect = [empty, empty]
+    net.detach(other["NetworkInterfaceId"])
+    assert net.reserved_ips(old["VpcId"]) == {ip}
+    net.detach(peer["NetworkInterfaceId"])
+    assert not net._networks
+    assert ec2.allocate_task_interface(subnet, [], "first")["PrivateIpAddress"] == peer["PrivateIpAddress"]
+    assert ec2.allocate_task_interface(subnet, [], "second")["PrivateIpAddress"] == ip
+
+
 def ec2_action(action, **params):
     status, _, body = asyncio.run(ec2.handle_request("POST", "/", {}, b"", {"Action": action, **params}))
     assert status == 200, body
@@ -258,6 +291,63 @@ def group(name, vpc=None, egress=True):
 def permission(source, port=8080):
     return {"IpPermissions.1.IpProtocol": "tcp", "IpPermissions.1.FromPort": str(port),
             "IpPermissions.1.ToPort": str(port), "IpPermissions.1.Groups.1.GroupId": source}
+
+
+@pytest.mark.data_plane
+def test_udp_connection_does_not_follow_reused_address(launch):
+    client, server, closed = group("sg-client"), group("sg-server"), group("sg-closed")
+    allow = permission(client)
+    allow["IpPermissions.1.IpProtocol"] = "udp"
+    ec2_action("AuthorizeSecurityGroupIngress", GroupId=server, **allow)
+    sender, _, _ = launch([client])
+
+    def listen(sg):
+        box, interface, arn = launch([sg])
+        box.exec_run(["python", "-c", """
+import pathlib, socket
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.bind(('', 8080))
+    pathlib.Path('/tmp/ready').touch()
+    while True:
+        data, peer = sock.recvfrom(64)
+        pathlib.Path('/tmp/received').touch()
+        sock.sendto(data, peer)
+"""], detach=True)
+        wait_for_file(box, "ready")
+        return box, interface["PrivateIpAddress"], arn
+
+    _, ip, arn = listen(server)
+    sender.exec_run(["python", "-c", """
+import pathlib, socket, sys, time
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.bind(('', 40000))
+    sock.connect((sys.argv[1], 8080))
+    sock.settimeout(2)
+    sock.send(b'open')
+    assert sock.recv(64) == b'open'
+    pathlib.Path('/tmp/opened').touch()
+    while not pathlib.Path('/tmp/retry').exists():
+        time.sleep(.05)
+    for _ in range(10):
+        sock.send(b'retry')
+        time.sleep(.05)
+    pathlib.Path('/tmp/sent').touch()
+    while not pathlib.Path('/tmp/allowed').exists():
+        time.sleep(.05)
+    sock.send(b'allowed')
+    assert sock.recv(64) == b'allowed'
+    pathlib.Path('/tmp/confirmed').touch()
+""", ip], detach=True)
+    wait_for_file(sender, "opened")
+    ecs._stop_task({"task": arn})
+    replacement, reused, _ = listen(closed)
+    assert reused == ip
+    sender.exec_run(["touch", "/tmp/retry"])
+    wait_for_file(sender, "sent")
+    assert replacement.exec_run(["test", "!", "-e", "/tmp/received"]).exit_code == 0
+    ec2_action("AuthorizeSecurityGroupIngress", GroupId=closed, **allow)
+    sender.exec_run(["touch", "/tmp/allowed"])
+    wait_for_file(sender, "confirmed")
 
 
 @pytest.mark.data_plane

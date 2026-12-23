@@ -3722,7 +3722,7 @@ def allocate_task_interface(subnet_id, group_ids, task_arn):
     block = ipaddress.IPv4Network(subnet["CidrBlock"])
     if not block.subnet_of(ipaddress.IPv4Network(vpc["CidrBlock"])):
         raise ValueError("Subnet is outside the VPC")
-    used = set()
+    used = vpc_network.reserved_ips(vpc_id)
     for interface in _network_interfaces.values():
         if interface["VpcId"] == vpc_id:
             used.add(interface.get("PrivateIpAddress"))

@@ -112,7 +112,7 @@ LABEL maintainer="MiniStack" \
 # then strip pip and locale/doc payload we never use at runtime.
 RUN apt-get update \
     && apt-get upgrade -y \
-    && apt-get install -y --no-install-recommends bash iproute2 nftables \
+    && apt-get install -y --no-install-recommends bash iproute2 nftables conntrack \
     && apt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /tmp/* \
     && rm -rf /usr/local/lib/python3.13/site-packages/pip* /usr/local/bin/pip* \
@@ -168,7 +168,7 @@ RUN set -eux; \
     rm -rf /usr/bin/perl /usr/bin/perl5.40.1 /usr/lib/*/perl-base \
            /usr/lib/*/perl5 /usr/share/perl5 /usr/share/perl; \
     dpkg --purge --force-remove-essential --force-depends perl-base 2>/dev/null || true; \
-    ip -V && nft -v && nsenter --version; \
+    ip -V; nft -v; conntrack -V; nsenter --version; \
     node -e "require('http'); if (typeof fetch !== 'function') process.exit(1)"; \
     rm -rf /var/cache/* /var/log/* /tmp/*
 

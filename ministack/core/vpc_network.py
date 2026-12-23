@@ -163,6 +163,17 @@ def _exec(container, *args):
         raise RuntimeError(f"{args[0]} failed: {output.decode(errors='replace')}")
 
 
+def _delete_flows(router, direction, ip):
+    code, output = router.exec_run(["conntrack", "-D", direction, ip])
+    # An empty delete and errors such as permission denied both exit 1.
+    if code == 1 and re.fullmatch(
+        rb"conntrack v\S+ \(conntrack-tools\): 0 flow entries have been deleted\.", output.strip()
+    ):
+        return
+    if code != 0:
+        raise RuntimeError(f"conntrack {direction} failed: {output.decode(errors='replace')}")
+
+
 def _load(router, rules):
     # Avoid shell interpolation and exec's argument length limit. 'flush' and
     # replacement are part of the same nft transaction in this private netns.
@@ -182,7 +193,19 @@ class Network:
         self.router = router
         self.cidr = cidr
         self.interfaces = {}
+        self.reserved_ips = set()
         self.rules = None
+
+    def release_ip(self, ip):
+        # Either endpoint can have initiated the connection. Combining the
+        # filters in one command would require both endpoints to match.
+        for direction in ("--orig-src", "--orig-dst"):
+            try:
+                _delete_flows(self.router, direction, ip)
+            except Exception:
+                self.reserved_ips.add(ip)
+                logger.exception("Cannot clear connections for %s, reserving it in namespace %s",
+                                 ip, self.router.id)
 
     def reload(self, *, attaching=False):
         from ministack.services import ec2
@@ -216,6 +239,12 @@ class Network:
 # invoke workload code or call the gateway. No ECS task lock is taken here.
 _lock = threading.RLock()
 _networks = {}
+
+
+def reserved_ips(vpc_id):
+    """Addresses unsafe to reuse in this namespace. Caller holds the attachment lock."""
+    network = _networks.get((get_account_id(), get_region(), vpc_id))
+    return network.reserved_ips.copy() if network else set()
 
 
 def refresh():
@@ -325,18 +354,20 @@ def detach(eni_id):
     from ministack.services import ec2
 
     with _lock:
-        eni = ec2._network_interfaces.pop(eni_id, None)
+        eni = ec2._network_interfaces.get(eni_id)
         if not eni:
             return
         key = (get_account_id(), get_region(), eni["VpcId"])
         network = _networks.get(key)
-        if not network:
-            return
-        network.interfaces.pop(eni_id, None)
-        if network.interfaces:
-            network.reload()
-        else:
-            _networks.pop(key).close()
+        if network:
+            network.interfaces.pop(eni_id, None)
+            if network.interfaces:
+                network.reload()
+                network.release_ip(eni["PrivateIpAddress"])
+            else:
+                # Destroying the namespace discards its entire conntrack table.
+                _networks.pop(key).close()
+        ec2._network_interfaces.pop(eni_id, None)
 
 
 def record_attachment(task, eni):

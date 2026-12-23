@@ -38,7 +38,7 @@ FROM ${PLUGIN_DONOR_IMAGE} AS plugin-donor
 FROM python:3.13-alpine AS runtime
 
 # Upgrade base packages to pick up latest security patches.
-RUN apk upgrade --no-cache && apk add --no-cache nodejs bash openssl iproute2 nftables util-linux && rm -f /usr/bin/wget /bin/wget \
+RUN apk upgrade --no-cache && apk add --no-cache nodejs bash openssl iproute2 nftables conntrack-tools util-linux && rm -f /usr/bin/wget /bin/wget \
     && rm -rf /usr/local/lib/python3.13/site-packages/pip* /usr/local/bin/pip* \
               /usr/local/lib/python3.13/idlelib \
               /usr/local/lib/python3.13/pydoc_data /usr/local/lib/python3.13/tkinter \
