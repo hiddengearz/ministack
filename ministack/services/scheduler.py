@@ -837,8 +837,8 @@ def _tick_schedules():
             else:
                 interval = _eb._parse_rate_seconds(expr)
                 if interval is not None:
-                    if not 0 < interval < 1e11:
-                        continue  # zero, or longer than a clock can hold: one bad rate must not stop the sweep
+                    if interval <= 0:
+                        continue  # AWS refuses a rate of zero
                     # rate(): first run at the StartDate, or right away without one,
                     # then one interval after the last run was due.
                     last_fired = _schedule_last_fired.get(state_key)

@@ -4684,7 +4684,7 @@ _SCHEDULER_TICK_INTERVAL = 10  # seconds between sweeps
 
 def _parse_rate_seconds(expr: str) -> int | None:
     """Return the interval in seconds for a rate() expression, or None."""
-    m = re.match(r"^rate\((\d+)\s+(minute|minutes|hour|hours|day|days)\)$", expr)
+    m = re.match(r"^rate\((\d{1,10})\s+(minute|minutes|hour|hours|day|days)\)$", expr)
     if not m:
         return None
     n, unit = int(m.group(1)), m.group(2)

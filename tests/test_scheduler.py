@@ -1726,7 +1726,7 @@ def test_scheduler_rate_scheduled_time_is_when_it_was_due(tick):
     assert tick(345) == ["1970-01-01T00:05:40Z"]
 
 
-@pytest.mark.parametrize("bad", ["rate(0 minutes)", f"rate({10 ** 400} days)"])
+@pytest.mark.parametrize("bad", ["rate(0 minutes)", f"rate({'9' * 5000} days)"], ids=["zero", "unreadable"])
 def test_scheduler_impossible_rate_does_not_stop_the_other_schedules(tick, bad):
     assert tick(50) == []
     for name, expression in (("a-bad", bad), ("b-next", "rate(1 minute)")):
