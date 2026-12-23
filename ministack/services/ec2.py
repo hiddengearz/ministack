@@ -3471,6 +3471,11 @@ def _modify_vpc_attribute(p):
     return _xml(200, "ModifyVpcAttributeResponse", "<return>true</return>")
 
 
+def _dns_hostnames(vpc):
+    """A VPC's enableDnsHostnames: on for the default VPC until changed, off for one created with CreateVpc."""
+    return vpc.get("EnableDnsHostnames", bool(vpc.get("IsDefault")))
+
+
 def _describe_vpc_attribute(p):
     vpc_id = _p(p, "VpcId")
     attribute = _p(p, "Attribute")
@@ -3482,7 +3487,7 @@ def _describe_vpc_attribute(p):
         return _xml(200, "DescribeVpcAttributeResponse",
                     f"<vpcId>{_esc(str(vpc_id))}</vpcId><enableDnsSupport><value>{'true' if val else 'false'}</value></enableDnsSupport>")
     elif attribute == "enableDnsHostnames":
-        val = vpc.get("EnableDnsHostnames", False)
+        val = _dns_hostnames(vpc)
         return _xml(200, "DescribeVpcAttributeResponse",
                     f"<vpcId>{_esc(str(vpc_id))}</vpcId><enableDnsHostnames><value>{'true' if val else 'false'}</value></enableDnsHostnames>")
     elif attribute == "enableNetworkAddressUsageMetrics":
