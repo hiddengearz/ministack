@@ -782,7 +782,7 @@ else:
 
 
 @pytest.mark.data_plane
-def test_image_pull_from_an_isolated_task_never_reaches_the_internet(launch, subnet, monkeypatch):
+def test_image_pull_without_a_role_that_may_import_stays_in_the_vpc(launch, subnet, monkeypatch):
     from ministack.core.responses import get_account_id
     from ministack.services import ecr
     client, server = group("sg-client"), group("sg-service")

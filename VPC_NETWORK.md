@@ -130,6 +130,18 @@ An unsigned request has `aws:PrincipalAccount` set to `anonymous`.
   `ecr.api` identify their caller on `ecr.dkr`. The `/v2/` version
   check Docker clients send first is always answered. Other unmapped
   operations are refused with a custom policy.
+* A pull through an ECR endpoint fills a [pull-through cache](https://docs.aws.amazon.com/AmazonECR/latest/userguide/pull-through-cache-iam.html)
+  only when the caller's own permissions and the endpoint policy both allow
+  `ecr:BatchImportUpstreamImage` on the repository, and `ecr:CreateRepository`
+  if it does not exist yet. This holds with AUTH off too, because the image name
+  and tag leave the VPC. The caller must log in with a token issued to an IAM
+  user or role. MiniStack's default keys and the account root are refused,
+  though AWS lets the root import. A deny in the registry policy counts, but an
+  allow there is not enough. Anyone else gets what the cache already holds.
+  The [ECR endpoint guide](https://docs.aws.amazon.com/AmazonECR/latest/userguide/vpc-endpoints.html)
+  says the first pull needs a route to the internet. On AWS, a CodeBuild
+  build in a VPC without a NAT or internet gateway made that first pull through
+  its endpoint, and CloudTrail recorded ECR creating and filling the repository.
 * The [CodeArtifact policy example](https://docs.aws.amazon.com/codeartifact/latest/ug/create-vpc-endoint-policy.html)
   lists four permissions. MiniStack checks `codeartifact:GetAuthorizationToken`
   on the domain and `sts:GetServiceBearerToken` on `*` when issuing a

@@ -1901,11 +1901,8 @@ async def handle_registry_request(method, path, headers, body, query_params):
             return _v2_delete_blob(name, ref)
         return _registry_error(405, "UNSUPPORTED", "method not allowed", {})
 
-    # A cache's first pull needs a route to the internet, which an isolated VPC does not have; what the cache
-    # already holds is still served (ECR guide, vpc-endpoints).
-    from ministack.core.iam_evaluator import request_endpoint
-    fills_cache = verb == "manifest" and method in ("GET", "HEAD") and not request_endpoint.get() \
-        and _ptc_match(name)[0] is not None
+    fills_cache = verb == "manifest" and method in ("GET", "HEAD") and _ptc_match(name)[0] is not None \
+        and _ptc_endpoint_import_allowed(headers, name)
     if fills_cache and ref.startswith("sha256:"):
         try:
             await asyncio.to_thread(_ptc_fill_child, name, ref, f"arn:aws:iam::{get_account_id()}:root")
@@ -3002,6 +2999,35 @@ def _ptc_import_allowed(account, region, repo, principal_arn):
         return allows(registry, "ecr:CreateRepository") and allows(registry, "ecr:BatchImportUpstreamImage")
     return allows(registry, "ecr:BatchImportUpstreamImage") or allows(_repo_policies.get(repo),
                                                                        "ecr:BatchImportUpstreamImage")
+
+
+def _ptc_endpoint_import_allowed(headers, repo):
+    """Whether a pull may go upstream. Through a VPC endpoint the name and tag would leave the VPC, so whatever AUTH
+    says the caller's own permissions and the endpoint policy must both allow ecr:BatchImportUpstreamImage, plus
+    ecr:CreateRepository when the repository does not exist yet (ECR guide, pull-through-cache-iam). A caller that
+    is not a known user or role is refused, which includes the account root that MiniStack's default keys stand for."""
+    from ministack.core import iam_evaluator, vpc_gateway
+    endpoint = iam_evaluator.request_endpoint.get()
+    if not endpoint:
+        return True
+    if not headers.get("authorization", "").lower().startswith("basic "):
+        return False
+    account, region, key = get_account_id(), get_region(), endpoint_access_key(headers)
+    principal = iam_evaluator.resolve_principal(key, account)
+    if isinstance(principal, iam_evaluator.AuthError) or principal.policies is None or principal.account != account:
+        return False
+    actions = ["ecr:BatchImportUpstreamImage"] + ([] if repo in _repositories else ["ecr:CreateRepository"])
+    arn = _repo_arn(repo)
+    registry_policy = _registry_policies.get(_REGISTRY_POLICY_KEY)
+    allowed = vpc_gateway.allows(endpoint.get("PolicyDocument"), key, [(a, arn) for a in actions], verify=True) and all(
+        iam_evaluator.enforce(key, action, "ecr", region, resource_arn=arn) is None
+        and iam_evaluator.evaluate_resource_policy(registry_policy, iam_evaluator.EvalContext(
+            principal_arn=principal.arn, principal_type=principal.type, principal_account=account, action=action,
+            resource_arn=arn, region=region, principal_keys=principal.keys)).decision != "Deny"
+        for action in actions)
+    if not allowed:
+        logger.info("ECR pull-through cache: %s may not import %s through a VPC endpoint", principal.arn, repo)
+    return allowed
 
 
 # ── Pull-through cache fill ─────────────────────────────────
