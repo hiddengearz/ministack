@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Lambda, ECS and Bedrock AgentCore — local AWS hostnames** — Containers now resolve their account’s API Gateway and Lambda Function URL hostnames to MiniStack, including names created after startup. The generated TLS certificate covers those names.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
