@@ -2301,6 +2301,15 @@ def _execute_function_with_config_scope(func: dict, event: dict, request_id: str
     return _run_with_function_config_scope(func, _execute_function, func, event, request_id)
 
 
+def deliver_event(func: dict, event: dict) -> None:
+    """Run one delivery from a source that invokes asynchronously and doesn't read the result.
+    A durable function gets a durable execution; any other runs once, as before."""
+    if _is_durable(func.get("config") or func):
+        invoke_async_with_retry(func, event)
+    else:
+        _execute_function_with_config_scope(func, event)
+
+
 def _function_config_scope_mismatch(config: dict) -> bool:
     try:
         account_id, region = _account_region_from_function_config(config)
