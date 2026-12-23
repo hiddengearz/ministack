@@ -2140,6 +2140,20 @@ def test_lambda_nodejs22_runtime(lam):
     payload = json.loads(resp["Payload"].read())
     assert payload["statusCode"] == 200
 
+def test_lambda_nodejs_versions_with_the_same_code_keep_their_own_environment(lam):
+    """Each published version runs with the environment variables it was published with."""
+    with _nodejs_lambda(lam, "exports.handler = async () => process.env.TARGET;\n") as fname:
+        versions = {}
+        for target in ("first", "second"):
+            lam.update_function_configuration(FunctionName=fname, Environment={"Variables": {"TARGET": target}})
+            lam.get_waiter("function_updated_v2").wait(FunctionName=fname)
+            versions[target] = lam.publish_version(FunctionName=fname)["Version"]
+        # Both versions exist before the first invoke, so the second finds a warm container of the first.
+        for target, version in versions.items():
+            out = lam.invoke(FunctionName=fname, Qualifier=version)
+            assert json.loads(out["Payload"].read()) == target
+
+
 def test_lambda_nodejs_update_code(lam):
     v2 = (
         "exports.handler = async (event) => {"
@@ -7351,6 +7365,16 @@ def test_pool_key_differs_by_code_sha():
     k1 = lsvc._warm_pool_key("fn", _pool_config("111111111111", CodeSha256="sha-v1"))
     k2 = lsvc._warm_pool_key("fn", _pool_config("111111111111", CodeSha256="sha-v2"))
     assert k1 != k2
+
+
+@pytest.mark.parametrize("code", [{"CodeSha256": "same"}, {"PackageType": "Image", "ImageUri": "img:same"}])
+def test_pool_key_differs_by_version(code):
+    """Versions with the same code keep their own configuration, so never share a container."""
+    keys = {
+        lsvc._warm_pool_key("fn", _pool_config("111111111111", Version=version, **code))
+        for version in ("$LATEST", "1", "2")
+    }
+    assert len(keys) == 3
 
 
 def test_pool_key_differs_by_image_uri():
