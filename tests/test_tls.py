@@ -191,6 +191,22 @@ def test_cached_cert_without_the_issuer_hosts_is_regenerated(tmp_path, monkeypat
     assert "DNS:cognito-idp.us-east-1.amazonaws.com" in _san_of(cert)
 
 
+def test_cached_cert_with_an_extra_name_is_kept(tmp_path, monkeypatch):
+    """Clients may trust the cached certificate already. Only an isolated VPC, whose TLS limits its size, replaces it."""
+    from ministack.core import tls
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    for name in ("MINISTACK_SSL_CERT", "MINISTACK_SSL_KEY", "MINISTACK_VPC_NETWORK"):
+        monkeypatch.delenv(name, raising=False)
+    generated = tls._generated_cert_names
+    monkeypatch.setattr(tls, "_generated_cert_names", lambda: generated() + ["extra.example.com"])
+    first = open(tls.resolve_tls_material()[0], "rb").read()
+    monkeypatch.setattr(tls, "_generated_cert_names", generated)
+    assert open(tls.resolve_tls_material()[0], "rb").read() == first
+    monkeypatch.setenv("MINISTACK_VPC_NETWORK", "1")
+    assert "extra.example.com" not in _san_of(tls.resolve_tls_material()[0])
+
+
 def test_cached_cert_is_reused_across_regions(tmp_path, monkeypatch):
     from ministack.core import tls
 

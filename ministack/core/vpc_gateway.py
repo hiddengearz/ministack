@@ -395,10 +395,15 @@ async def dispatch(scope, receive, send, current, task, eni, ep, sni=None):
     iam_evaluator.pin_request_origin(eni["PrivateIpAddress"], ep is not None)
     if app.AUTH:
         iam_evaluator.pin_signed_request(method, raw_path, params, scope["headers"])
-    if ep is None and ("transfer-encoding" in headers or headers.get("content-length", "0") != "0"):
-        await app._send_if_handled(send, DENIED)
-        return
-    body = await app._read_request_body(receive, method, headers)
+    if ep is None:
+        # Metadata requests have no body. HTTP/2 can send one without announcing it, so look before reading it all.
+        message = await receive()
+        if message["type"] != "http.request" or message.get("body") or message.get("more_body"):
+            await app._send_if_handled(send, DENIED)
+            return
+        body = b""
+    else:
+        body = await app._read_request_body(receive, method, headers)
     if current():
         if ep is None:
             response = await _metadata(task, method, path, headers)

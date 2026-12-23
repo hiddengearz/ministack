@@ -478,3 +478,23 @@ def test_registry_needs_a_caller_with_auth(vpc, auth_enabled):
     args = (vpc, "ecr.dkr", f"{get_account_id()}.dkr.ecr.us-east-1.amazonaws.com")
     for path in ("/v2/", "/v2/team/app/manifests/tag"):
         assert (request(*args, path)[0] == 401) == auth_enabled
+
+
+@pytest.mark.parametrize("message", [{"body": b"x"}, {"body": b"", "more_body": True}])
+def test_metadata_request_has_no_body(message):
+    """HTTP/2 can send a body without a Content-Length. Only the first part is read."""
+    import asyncio
+
+    from ministack.core.vpc_gateway import dispatch
+    reads, sent = [], []
+
+    async def receive():
+        reads.append(1)
+        return {"type": "http.request", **message}
+
+    async def send(event):
+        sent.append(event)
+
+    scope = dict(type="http", http_version="2", method="PUT", path="/", raw_path=b"/", query_string=b"", headers=[])
+    asyncio.run(dispatch(scope, receive, send, lambda: True, {}, {"PrivateIpAddress": "10.0.0.7"}, None))
+    assert sent[0]["status"] == 403 and len(reads) == 1

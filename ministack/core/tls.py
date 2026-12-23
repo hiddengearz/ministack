@@ -362,10 +362,12 @@ def resolve_tls_material() -> "tuple[str, str]":
         return cert, key
 
     tls_dir = private_tls_dir()
+    from ministack.core import vpc_network
+
     cert_path = os.path.join(tls_dir, "server.crt")
     key_path = os.path.join(tls_dir, "server.key")
     if not (_owned_file(cert_path, 0o600, 0o644) and _owned_file(key_path, 0o600)
-            and _cert_names(cert_path, _generated_cert_names(), _generated_cert_ips(), exact=True)):
+            and _cert_names(cert_path, _generated_cert_names(), _generated_cert_ips(), exact=vpc_network.enabled())):
         # Reject symlinks, foreign owners and unsafe modes. A certificate cached by
         # an older build or for another MINISTACK_HOST lacks names. Regenerate both.
         for path in (cert_path, key_path):
