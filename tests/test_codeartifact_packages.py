@@ -6,6 +6,8 @@ import io
 import json
 import os
 import tarfile
+import threading
+import time
 import uuid
 import zipfile
 from urllib.parse import unquote, urlsplit
@@ -344,6 +346,33 @@ def test_old_npm_names_and_malformed_entries(registry):
     registry.pypi()
     registry.routes["/simple/demo-pkg/"]["files"] += [None, {"filename": "demo_pkg-2.0.zip", "url": 1, "hashes": {}}]
     assert get("/pypi/tools/simple/demo-pkg/")[0] == 200
+
+
+def test_cancelled_requests_do_not_free_running_workers(registry, monkeypatch):
+    from ministack.services import codeartifact_packages as packages
+    registry.npm("demo")
+    lock, running, peak = threading.Lock(), [], []
+
+    def slow(*args):
+        with lock:
+            running.append(1)
+            peak.append(len(running))
+        time.sleep(.2)
+        with lock:
+            running.pop()
+        return b"{}"
+
+    monkeypatch.setattr(packages, "_render", slow)
+
+    async def leave():
+        await asyncio.sleep(.05)
+
+    async def many():
+        for _ in range(3):
+            await asyncio.gather(*(read("/npm/tools/demo", disconnect=leave) for _ in range(8)))
+
+    asyncio.run(many())
+    assert 0 < max(peak) <= 4
 
 
 def test_full_store_drops_the_oldest_files(registry, monkeypatch):

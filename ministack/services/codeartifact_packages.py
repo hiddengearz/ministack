@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 from collections import Counter, OrderedDict
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -38,6 +38,8 @@ FILES = "files.pythonhosted.org"
 _lock = threading.Lock()
 _active = Counter()
 _metadata_slots = threading.BoundedSemaphore(4)
+# A cancelled request can't stop a thread, so the pool, not the request, limits this work.
+_workers = ThreadPoolExecutor(4, "codeartifact")
 _pending = {}
 _indexes = OrderedDict()
 _temp = None
@@ -389,7 +391,7 @@ async def _index(reader, repo, fmt, name):
             await asyncio.sleep(.025)
         try:
             await _fetch(reader, f"https://{host}{path}", host, accept, MAX_METADATA, raw.extend)
-            result = await asyncio.to_thread(parse)
+            result = await asyncio.get_running_loop().run_in_executor(_workers, parse)
         except (OSError, asyncio.TimeoutError, h11.ProtocolError, ValueError, KeyError, TypeError,
                 AttributeError, RecursionError) as exc:
             raise Failure() from exc
@@ -568,13 +570,8 @@ async def _read(repo, fmt, path, base, accept, reader, head):
         media = _media(fmt, accept)
     items, extra = await _resolve(reader, repo, fmt, name, file)
     if file:
-        return await asyncio.to_thread(_serve, items[file]["digest"], head)
-    while not _metadata_slots.acquire(blocking=False):
-        await asyncio.sleep(.025)
-    try:
-        body = await asyncio.to_thread(_render, fmt, name, items, extra, base, media)
-    finally:
-        _metadata_slots.release()
+        return await asyncio.get_running_loop().run_in_executor(_workers, _serve, items[file]["digest"], head)
+    body = await asyncio.get_running_loop().run_in_executor(_workers, _render, fmt, name, items, extra, base, media)
     return 200, {"Content-Type": media, "Content-Length": str(len(body)), "Vary": "Accept"}, body
 
 
