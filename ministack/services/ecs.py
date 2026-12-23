@@ -3,14 +3,14 @@
 """
 ECS (Elastic Container Service) Emulator.
 REST JSON API — X-Amz-Target header routing with path-based fallback.
-Supports 62 operations:
+Supports 65 operations:
   Clusters:     CreateCluster, DeleteCluster, DescribeClusters, ListClusters,
                 UpdateCluster, UpdateClusterSettings, PutClusterCapacityProviders
   Task Defs:    RegisterTaskDefinition, DeregisterTaskDefinition, DescribeTaskDefinition,
                 ListTaskDefinitions, ListTaskDefinitionFamilies, DeleteTaskDefinitions
   Services:     CreateService, DeleteService, DescribeServices, UpdateService,
                 ListServices, ListServicesByNamespace
-  Tasks:        RunTask, StopTask, DescribeTasks, ListTasks, ExecuteCommand,
+  Tasks:        RunTask, StartTask, StopTask, DescribeTasks, ListTasks, ExecuteCommand,
                 UpdateTaskProtection, GetTaskProtection
   Capacity:     CreateCapacityProvider, UpdateCapacityProvider, DeleteCapacityProvider,
                 DescribeCapacityProviders
@@ -78,6 +78,7 @@ _task_defs = AccountRegionScopedDict()
 _task_def_latest = AccountRegionScopedDict()
 _services = AccountRegionScopedDict()
 _tasks = AccountRegionScopedDict()
+_run_tokens = AccountRegionScopedDict()
 # Account-scoped is deliberate: keys are region-embedding resource ARNs.
 _tags = AccountScopedDict()
 _account_settings = AccountRegionScopedDict()
@@ -177,6 +178,7 @@ def get_state():
         "task_defs": copy.deepcopy(_task_defs),
         "task_def_latest": copy.deepcopy(_task_def_latest),
         "services": copy.deepcopy(_services),
+        "run_tokens": copy.deepcopy(_run_tokens),
         "tags": copy.deepcopy(_tags),
         "account_settings": copy.deepcopy(_account_settings),
         "capacity_providers": copy.deepcopy(_capacity_providers),
@@ -266,6 +268,7 @@ def _restore_state(data):
     _task_defs.update(data.get("task_defs", {}))
     _restore_task_def_latest(data.get("task_def_latest", {}))
     _services.update(data.get("services", {}))
+    _run_tokens.update(data.get("run_tokens", {}))
     _tags.update(data.get("tags", {}))
     _account_settings.update(data.get("account_settings", {}))
     _capacity_providers.update(data.get("capacity_providers", {}))
@@ -278,6 +281,7 @@ def _restore_state(data):
             restored_task["_docker_ids"] = []
             if restored_task.get("lastStatus") != "STOPPED":
                 _bump_task_version(restored_task)
+                restored_task["stoppedAt"] = _iso()
             restored_task["lastStatus"] = "STOPPED"
             _tasks._data[scoped_key] = restored_task
     elif isinstance(tasks_data, AccountScopedDict):
@@ -1402,6 +1406,8 @@ def _reconcile_service_tasks(cluster_name, svc_key):
                 "platformVersion": svc.get("platformVersion", ""),
                 "networkConfiguration": network_cfg,
                 "enableExecuteCommand": svc.get("enableExecuteCommand", False),
+                "propagateTags": svc.get("propagateTags", "NONE"),
+                "_serviceArn": svc.get("serviceArn"),
                 "_deploymentId": primary.get("id") if primary else None,
             })
     elif to_spawn < 0:
@@ -2542,7 +2548,8 @@ def _mark_task_running(task_arn, task):
     return True
 
 
-def _attach_started_container(task, container, index, metadata_token, ecs_network, net_container=None):
+def _attach_started_container(task, container, index, metadata_token, ecs_network, net_container=None,
+                              local_digest=None):
     task_arn = task["taskArn"]
     container_id = container.id
     with resource_lock("ecs-task", task_arn):
@@ -2552,6 +2559,9 @@ def _attach_started_container(task, container, index, metadata_token, ecs_networ
         if index < len(task.get("containers", [])):
             task["containers"][index]["runtimeId"] = container_id[:12]
             task["containers"][index]["lastStatus"] = "RUNNING"
+            if local_digest:
+                # DescribeTasks can report a cached manifest even when the deployment could not pin it.
+                task["containers"][index]["_local_digest"] = local_digest
 
     ecs_metadata.set_docker_id(metadata_token, container_id)
     # The container's own KnownStatus, not the task's: AWS reports them apart.
@@ -2566,6 +2576,31 @@ def _image_repository(image):
     if ":" in repository.rsplit("/", 1)[-1]:
         repository = repository.rsplit(":", 1)[0]
     return repository
+
+
+def _digest_repository(image):
+    name = _image_repository(image).removeprefix("index.docker.io/").removeprefix("docker.io/")
+    return name if "/" in name else f"library/{name}"
+
+
+def _task_image_digest(image, docker_client=None, container=None):
+    digest = (image or "").partition("@")[2]
+    if digest.startswith("sha256:"):
+        return digest
+    try:
+        held = ecr.held_image_digest(image)
+        if held or not docker_client:
+            return held
+        # Inspect the image the container actually used, even if its tag has since moved.
+        image_id = getattr(container, "attrs", {}).get("Image")
+        local = docker_client.images.get(image_id or image)
+        for ref in local.attrs.get("RepoDigests") or []:
+            repo, _, digest = ref.partition("@")
+            if digest.startswith("sha256:") and _digest_repository(repo) == _digest_repository(image):
+                return digest
+    except Exception:
+        logger.debug("ECS: no local manifest digest for %s", image, exc_info=True)
+    return None
 
 
 def _supports_image_resolution(context, td):
@@ -2968,9 +3003,12 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             copies=trust_copies,
         )
 
+        local_digest = None
+        if not digest and not task["containers"][i].get("imageDigest"):
+            local_digest = _task_image_digest(cdef["image"], docker_client, container)
         if not _attach_started_container(
                 task, container, i, metadata_token, ecs_network,
-                net_container if holder is None else None):
+                net_container if holder is None else None, local_digest):
             _cleanup_task_resources(task, docker_client, container)
             return
         if not isolated:
@@ -3039,12 +3077,45 @@ def _watch_task_lifecycle(task, docker_client, account_id, region):
         )
 
 
+def _start_task(data):
+    instances = data.get("containerInstances", [])
+    if not 1 <= len(instances) <= 10:
+        return _invalid("")
+    return _run_task({**data, "count": len(instances)})
+
+
 def _run_task(data):
-    account_id = get_account_id()
-    region = get_region()
     cluster_name = _resolve_cluster_name(data.get("cluster", "default"))
     if cluster_name is None:
         return error_response_json("ClusterNotFoundException", "Cluster not found.", 400)
+    token = data.get("clientToken")
+    docker_client = _get_docker()
+    if not token:
+        return _launch_tasks(data, cluster_name, docker_client)
+
+    key = f"{cluster_name}/{token}"
+    with resource_lock("ecs-run-task", _arn(f"cluster/{key}")):
+        record = _run_tokens.get(key)
+        if record:
+            tasks = [_tasks[arn] for arn in record["arns"]]
+            expires = _epoch(tasks[0]["createdAt"]) + 86400
+            if all(t.get("stoppedAt") for t in tasks):
+                expires = min(expires, max(_epoch(t["stoppedAt"]) for t in tasks) + 3600)
+            if _ts() < expires:
+                if record["request"] != data:
+                    return error_response_json("ConflictException", "", extra={"resourceIds": record["arns"]})
+                result = []
+                for task in tasks:
+                    with resource_lock("ecs-task", task["taskArn"]):
+                        result.append(_sanitize(task))
+                return json_response({"tasks": result, "failures": []})
+            del _run_tokens[key]
+        return _launch_tasks(data, cluster_name, docker_client, key)
+
+
+def _launch_tasks(data, cluster_name, docker_client, token_key=None):
+    account_id = get_account_id()
+    region = get_region()
     if cluster_name not in _clusters:
         _create_cluster({"clusterName": cluster_name})
 
@@ -3076,8 +3147,14 @@ def _run_task(data):
     started_by = data.get("startedBy", "")
     enable_exec = data.get("enableExecuteCommand", False)
     req_tags = data.get("tags", [])
+    source = data.get("propagateTags")
+    if source == "SERVICE" and not data.get("_serviceArn") and "containerInstances" not in data:
+        return _invalid("")
+    if source in ("TASK_DEFINITION", "SERVICE"):
+        arn = td["taskDefinitionArn"] if source == "TASK_DEFINITION" else data.get("_serviceArn")
+        inherited = _tags.get(arn, [])
+        req_tags = list({tag["key"]: tag for tag in [*inherited, *req_tags]}.values())
     deployment_id = data.get("_deploymentId")
-    docker_client = _get_docker()
     docker_backed = bool(docker_client)
     # Read when the container comes up, so both ride on the record until then.
     network_mode = td.get("networkMode")
@@ -3093,9 +3170,12 @@ def _run_task(data):
     if docker_backed:
         _ensure_ecs_reaper_thread()
 
-    for _ in range(count):
+    for index in range(count):
         task_id = new_uuid()
         task_arn = f"arn:aws:ecs:{region}:{account_id}:task/{cluster_name}/{task_id}"
+        instance = data["containerInstances"][index] if "containerInstances" in data else new_uuid()
+        if not instance.startswith("arn:"):
+            instance = _arn(f"container-instance/{cluster_name}/{instance}")
         now = _iso()
 
         containers = _build_task_containers(td, container_overrides)
@@ -3105,15 +3185,15 @@ def _run_task(data):
                 container["runtimeId"] = None
         for container in containers:
             container["taskArn"] = task_arn
+            digest = _task_image_digest(container["image"])
+            if digest:
+                container["imageDigest"] = digest
 
         task = {
             "taskArn": task_arn,
             "clusterArn": _clusters[cluster_name]["clusterArn"],
             "taskDefinitionArn": td["taskDefinitionArn"],
-            "containerInstanceArn": (
-                f"arn:aws:ecs:{region}:{account_id}:container-instance/"
-                f"{cluster_name}/{new_uuid()}"
-            ),
+            "containerInstanceArn": instance,
             "overrides": overrides,
             "lastStatus": initial_status,
             "desiredStatus": "RUNNING",
@@ -3171,6 +3251,8 @@ def _run_task(data):
         if docker_backed:
             worker_args.append((task, task_definition, container_overrides))
 
+    if token_key and tasks:
+        _run_tokens[token_key] = {"request": copy.deepcopy(data), "arns": [t["taskArn"] for t in tasks]}
     _recount_cluster(cluster_name)
     for task, task_definition, overrides in worker_args:
         worker = threading.Thread(
@@ -3255,8 +3337,13 @@ def _describe_tasks(data):
             _maybe_mark_stopped(task)
             with resource_lock("ecs-task", task.get("taskArn", "")):
                 t = _sanitize(task)
+                for record, container in zip(task.get("containers", []), t.get("containers", [])):
+                    if record.get("_local_digest"):
+                        container["imageDigest"] = record["_local_digest"]
             if "TAGS" in include:
                 t["tags"] = _tags.get(task["taskArn"], [])
+            else:
+                t.pop("tags", None)
             result.append(t)
         else:
             arn = ref if ref.startswith("arn:") else \
@@ -3813,15 +3900,21 @@ def _sanitize(obj):
 
 def _list_task_definition_families(data):
     family_prefix = data.get("familyPrefix", "")
-    status_filter = data.get("status", "ACTIVE")
+    status = data.get("status", "ALL")
+    if status not in ("ACTIVE", "INACTIVE", "ALL"):
+        return _invalid("")
     families = set()
+    active = set()
     for td in _task_defs.values():
-        if status_filter and td.get("status") != status_filter:
-            continue
         fam = td.get("family", "")
-        if family_prefix and not fam.startswith(family_prefix):
-            continue
-        families.add(fam)
+        if fam.startswith(family_prefix):
+            families.add(fam)
+            if td.get("status") == "ACTIVE":
+                active.add(fam)
+    if status == "ACTIVE":
+        families = active
+    elif status == "INACTIVE":
+        families -= active
     return json_response({"families": sorted(families)})
 
 
@@ -5077,6 +5170,7 @@ _ACTION_MAP = {
     "UpdateService": _update_service,
     "ListServices": _list_services,
     "RunTask": _run_task,
+    "StartTask": _start_task,
     "StopTask": _stop_task,
     "DescribeTasks": _describe_tasks,
     "ListTasks": _list_tasks,
@@ -5143,6 +5237,7 @@ def reset():
     _task_def_latest.clear()
     _services.clear()
     _tasks.clear()
+    _run_tokens.clear()
     _tags.clear()
     _account_settings.clear()
     _capacity_providers.clear()
