@@ -289,6 +289,8 @@ def test_runtime_owner_command_stop_and_subnets(workload):
 @pytest.mark.data_plane
 def test_lambda_zip_version(workload, monkeypatch, tmp_path):
     monkeypatch.setattr(fn, "LAMBDA_EXECUTOR", "docker")
+    # Flags could undo the isolation, so they don't apply here.
+    monkeypatch.setattr(fn, "LAMBDA_DOCKER_FLAGS", "--network=host --privileged --add-host=ministack:10.0.0.1 -e LEAK=1")
     monkeypatch.setattr(fn, "_DOCKER_EXTRACT_CACHE", str(tmp_path))
     monkeypatch.setattr(fn, "_docker_extract_dirs", {})
     code = io.BytesIO()
@@ -296,7 +298,8 @@ def test_lambda_zip_version(workload, monkeypatch, tmp_path):
         archive.writestr("index.py", """
 import os
 def handler(event, context):
-    assert 'AWS_ENDPOINT_URL' not in os.environ
+    assert 'AWS_ENDPOINT_URL' not in os.environ and 'LEAK' not in os.environ
+    assert 'ministack' not in open('/etc/hosts').read()
     return [event, os.environ['AWS_REGION'], os.getpid()]
 """)
     config = dict(FunctionName="versioned", FunctionArn=fn._func_arn("versioned") + ":1", Version="1",
@@ -309,6 +312,11 @@ def handler(event, context):
         result = fn._execute_function(version, "hello")
         assert not result.get("error"), result
         assert result["body"][:2] == ["hello", "us-east-1"], result
+        box, = [e["container"] for entries in fn._warm_pool.values() for e in entries
+                if getattr(e["container"], "_vpc_workload", None)]
+        box.reload()
+        assert box.attrs["HostConfig"]["NetworkMode"] == f"container:{box._vpc_workload.holder.id}"
+        assert not box.attrs["HostConfig"]["Privileged"]
         eni, = ec2._network_interfaces.values()
         assert fn._execute_function(version, "hello")["body"] == result["body"]
         assert list(ec2._network_interfaces.values()) == [eni]

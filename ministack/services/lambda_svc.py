@@ -1842,8 +1842,6 @@ def _isolation_error(config):
             or not (LAMBDA_STRICT or LAMBDA_EXECUTOR == "docker" or config.get("PackageType") == "Image"
                     or not config.get("Runtime", "python3.12").startswith(("python", "nodejs", "provided")))):
         return "VPC functions require the Docker RIE executor. Host, proxy and local execution are disabled."
-    if LAMBDA_DOCKER_FLAGS:
-        return "VPC functions require the Docker executor without LAMBDA_DOCKER_FLAGS"
     return None
 
 
@@ -5670,7 +5668,12 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
                      config.get("FunctionName"), docker_platform)
         docker_platform = None
     # An explicit --platform in LAMBDA_DOCKER_FLAGS wins over the declaration and never falls back.
-    flag_platform = _parse_docker_flags(LAMBDA_DOCKER_FLAGS).get("platform") if LAMBDA_DOCKER_FLAGS else None
+    docker_flags = LAMBDA_DOCKER_FLAGS
+    if isolated and docker_flags:
+        # A flag could add a network, a mount or a privilege.
+        logger.warning("Lambda %s is in an isolated VPC; ignoring LAMBDA_DOCKER_FLAGS", config.get("FunctionName"))
+        docker_flags = ""
+    flag_platform = _parse_docker_flags(docker_flags).get("platform") if docker_flags else None
     docker_platform = flag_platform or docker_platform
     docker_arch = docker_platform.rsplit("/", 1)[1] if docker_platform else None
     if docker_platform:
@@ -5691,8 +5694,8 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         return _spawn_lambda_container(config, code_zip, _pin_platform=False)
 
     # Apply LAMBDA_DOCKER_FLAGS — merge parsed kwargs into run_kwargs
-    if LAMBDA_DOCKER_FLAGS:
-        df_kwargs = _parse_docker_flags(LAMBDA_DOCKER_FLAGS)
+    if docker_flags:
+        df_kwargs = _parse_docker_flags(docker_flags)
         df_env = df_kwargs.pop("environment", {})
         if df_env:
             container_env.update(df_env)

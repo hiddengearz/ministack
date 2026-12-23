@@ -6,10 +6,9 @@ from ipaddress import IPv4Network
 from ministack.core.responses import get_region
 
 # Only expose routes audited for endpoint dispatch. In particular the API
-# Gateway management API is never a synonym for invoking an API.
-STANDARD = ("ec2", "events", "kinesis", "kms", "lambda", "logs", "monitoring",
-            "secretsmanager", "sns", "sqs", "ssm", "sts")
-ROUTES = {**{name: name for name in STANDARD}, "ecr.api": "ecr", "ecr.dkr": "registry",
+# Gateway management API is never a synonym for invoking an API. Services with
+# several request formats stay out: a policy check and a handler can read them differently.
+ROUTES = {"logs": "logs", "ecr.api": "ecr", "ecr.dkr": "registry",
           "codeartifact.api": "codeartifact", "codeartifact.repositories": "packages",
           "execute-api": "execute-api", "s3": "s3"}
 

@@ -21,8 +21,8 @@ selection stay unchanged.
 * For [Lambda](https://docs.aws.amazon.com/lambda/latest/dg/configuration-vpc.html),
   set `VpcConfig.SubnetIds` and `VpcConfig.SecurityGroupIds`. Use
   `LAMBDA_EXECUTOR=docker` for Zip functions. MiniStack refuses local
-  workers, subprocesses, proxy execution and Docker flag overrides for
-  isolated functions. An unavailable Docker daemon fails the invocation.
+  workers, subprocesses and proxy execution for isolated functions, and
+  ignores `LAMBDA_DOCKER_FLAGS` for them. An unavailable Docker daemon fails the invocation.
   Functions without subnets keep their existing executor.
 * Each container uses one requester-managed interface in the owner's
   account and Region. MiniStack chooses a configured subnet with the
@@ -91,7 +91,8 @@ RIE may buffer output and drop error trailers.
   use one requester-managed ENI per selected subnet. The network namespace
   owns those addresses and accepts connections only on TCP 443. Logs,
   ECR API, ECR registry and API Gateway invocation have dedicated checks.
-  Other supported service names are listed in `ministack/core/vpc_endpoints.py`.
+  Only Logs, ECR, CodeArtifact, S3 and API Gateway invocation are served. An
+  endpoint for another service is recorded but gets no name or address in the VPC.
   MiniStack serves [ECR](https://docs.aws.amazon.com/AmazonECR/latest/userguide/vpc-endpoints.html) layer URLs through its registry endpoint. AWS stores image layers in S3. Set up both `ecr.api` and
   `ecr.dkr` to fetch layers.
 * [CodeArtifact](https://docs.aws.amazon.com/codeartifact/latest/ug/create-vpc-endpoints.html)
@@ -180,12 +181,20 @@ An unsigned request has `aws:PrincipalAccount` set to `anonymous`.
   A REST policy restricting `aws:SourceVpce` must allow the actual endpoint
   even with AUTH off. The `execute-api:/*` shorthand is supported. This
   does not change the public gateway path.
+* With a policy, Logs and ECR API requests are limited to the operations and
+  resource fields in `_JSON_RESOURCES` (`ministack/core/vpc_gateway.py`).
+  Others are refused.
+* A request signed for another region is refused. So is a
+  request that repeats a query parameter, except to API Gateway. An S3
+  access point needs a policy that allows both the access point and its
+  bucket. With a policy, address an access point by its alias.
 * ECR manifest reads use `BatchGetImage`, blob GET uses
   `GetDownloadUrlForLayer` and blob HEAD uses `BatchCheckLayerAvailability`.
   Uploads use the corresponding layer upload and `PutImage` actions.
   Scope these actions to the repository ARN. Tokens issued through
-  `ecr.api` identify their caller on `ecr.dkr`. Unmapped operations,
-  including the bare registry ping, are refused with a custom policy.
+  `ecr.api` identify their caller on `ecr.dkr`. The `/v2/` version
+  check Docker clients send first is always answered. Other unmapped
+  operations are refused with a custom policy.
 * The [CodeArtifact policy example](https://docs.aws.amazon.com/codeartifact/latest/ug/create-vpc-endoint-policy.html)
   lists four permissions. MiniStack checks `codeartifact:GetAuthorizationToken`
   on the domain and `sts:GetServiceBearerToken` on `*` when issuing a

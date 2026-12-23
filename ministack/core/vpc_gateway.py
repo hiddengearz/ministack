@@ -1,5 +1,6 @@
 # Copyright (c) 2026 MiniStack Contributors. SPDX-License-Identifier: MIT
 """Restricted ASGI entry point. Never passes through admin or fallback routes."""
+import json
 import re
 import secrets
 import threading
@@ -100,6 +101,69 @@ def _host_ok(host, ep, service):
     return any(vpc_dns.matches(pattern, host) for pattern in names)
 
 
+def _s3_checks(checks):
+    """Each S3 check on every resource it reaches: an access point and the bucket behind it both have to be allowed."""
+    from ministack.core.iam_actions import S3_FOREIGN_STEP, s3_access_point_resources
+    for action, resource in checks:
+        for arn, keys in s3_access_point_resources(resource, action) if isinstance(resource, str) else [(resource, {})]:
+            yield action, arn, {k: v for k, v in keys.items() if k != S3_FOREIGN_STEP}
+
+
+def _in_region(headers, params):
+    """Handlers use the region a request is signed for, so it has to be the endpoint's own."""
+    from ministack.core.router import extract_signed_region
+    signed = headers.get("authorization", "").startswith("AWS4-") or any(
+        k.lower() == "x-amz-credential" for k in params)
+    return not signed or extract_signed_region(headers, params) == get_region()
+
+
+def _json_request(headers, body):
+    """A request that is what the JSON protocol handlers will read."""
+    if not headers.get("x-amz-target") or not headers.get("content-type", "").startswith("application/x-amz-json-1."):
+        return False
+    try:
+        data = json.loads(body or b"{}")
+    except ValueError:
+        return False
+    return isinstance(data, dict)
+
+
+# The operations an endpoint policy can allow, and the fields that name their resource. AWS checks log stream
+# operations on the stream: https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazoncloudwatchlogs.html
+_JSON_RESOURCES = {
+    "logs": {
+        "DescribeLogGroups": (),
+        **dict.fromkeys(("CreateLogGroup", "DescribeLogStreams", "FilterLogEvents"), ("logGroupName",)),
+        **dict.fromkeys(("CreateLogStream", "PutLogEvents", "GetLogEvents"), ("logGroupName", "logStreamName")),
+    },
+    "ecr": {
+        "GetAuthorizationToken": (),
+        **dict.fromkeys((
+            "BatchCheckLayerAvailability", "BatchDeleteImage", "BatchGetImage", "CompleteLayerUpload",
+            "CreateRepository", "DescribeImages", "GetDownloadUrlForLayer", "InitiateLayerUpload", "ListImages",
+            "PutImage", "UploadLayerPart"), ("repositoryName",)),
+    },
+}
+# Other ways to name a resource. The policy check doesn't read them, so a request can't use them.
+_OTHER_NAMES = {"logGroupIdentifier", "logGroupIdentifiers", "logGroupNames", "repositoryNames",
+                "resourceArn", "resourceArns", "resourceIdentifier"}
+
+
+def _json_resource(service, operation, body):
+    """The one resource a JSON request names, "*" for an operation without one, or None to refuse it."""
+    fields = _JSON_RESOURCES[service].get(operation)
+    data = json.loads(body or b"{}")
+    if fields is None or _OTHER_NAMES & data.keys():
+        return None
+    names = [data.get(field) for field in fields]
+    if any(not isinstance(name, str) or not name or ":" in name for name in names):
+        return None
+    if not names:
+        return "*"
+    kind = "log-group:" if service == "logs" else "repository/"
+    return f"arn:aws:{service}:{get_region()}:{get_account_id()}:{kind}" + ":log-stream:".join(names)
+
+
 def allows(doc, key, checks, *, verify=False):
     """An endpoint allow is necessary, never sufficient for IAM authorization."""
     from ministack import app
@@ -127,13 +191,13 @@ def allows(doc, key, checks, *, verify=False):
                 arn, kind = f"arn:aws:iam::{account}:root", "Root"
             else:
                 arn, kind, keys = principal.arn, principal.type, principal.keys
-    for action, resource in checks:
+    for action, resource, context in _s3_checks(checks):
         if not action or not isinstance(resource, str) or not resource:
             return False
-        owner = get_account_id()
+        owner = context.get("s3:DataAccessPointAccount") or get_account_id()
         if resource.startswith("arn:aws:s3:::"):
             owner = s3._bucket_owner_account(resource.split(":::")[1].split("/")[0]) or owner
-        context = {"aws:resourceaccount": owner}
+        context = {**{k.lower(): v for k, v in context.items()}, "aws:resourceaccount": owner}
         if action == "sts:GetServiceBearerToken":
             context["sts:awsservicename"] = "codeartifact.amazonaws.com"
         ctx = iam_evaluator.EvalContext(arn, kind, account, action, resource, get_region(),
@@ -146,19 +210,15 @@ def allows(doc, key, checks, *, verify=False):
 # extract_resource_arn also returns '*' when it cannot resolve a resource.
 # Accept that sentinel only for known unscoped operations.
 _GLOBAL = {
-    "s3:ListAllMyBuckets", "logs:DescribeLogGroups", "logs:DescribeResourcePolicies",
-    "ecr:GetAuthorizationToken", "ecr:DescribeRepositories", "sts:GetCallerIdentity",
-    "codeartifact:ListDomains", "codeartifact:ListRepositories", "sqs:ListQueues",
-    "sns:ListTopics", "kms:ListKeys", "lambda:ListFunctions", "secretsmanager:ListSecrets",
-    "ssm:DescribeParameters", "kinesis:ListStreams", "events:ListEventBuses",
-    "cloudwatch:PutMetricData", "cloudwatch:ListMetrics",
+    "s3:ListAllMyBuckets", "logs:DescribeLogGroups", "ecr:GetAuthorizationToken",
+    "codeartifact:ListDomains", "codeartifact:ListRepositories",
 }
 
 
 @lru_cache(maxsize=32)
 def _operations(service):
     from ministack.core.iam_actions import _load_botocore_model
-    model = _load_botocore_model("cloudwatch" if service == "monitoring" else service)
+    model = _load_botocore_model(service)
     return frozenset((model or {}).get("operations", {}))
 
 
@@ -169,21 +229,22 @@ def service_allowed(service, method, path, headers, body, params):
     doc = (iam_evaluator.request_endpoint.get() or {}).get("PolicyDocument")
     if doc is None or doc == "":
         return True
-    if headers.get("x-amz-target") and "Action" in params:
-        return False
     action = actions.extract_iam_action(service, method, path, headers, body, params)
-    # Query and JSON operation names originate on the wire. REST actions
+    # JSON operation names originate on the wire. REST actions
     # already come from method/path mappings and can differ from SDK names.
-    if not action or (service not in ("s3", "lambda") and action.partition(":")[2] not in _operations(service)):
+    if not action or (service != "s3" and action.partition(":")[2] not in _operations(service)):
         return False
     region, account = get_region(), get_account_id()
-    resource = actions.extract_resource_arn(service, method, path, headers, body, params, region, account)
+    if service in _JSON_RESOURCES:
+        resource = _json_resource(service, action.partition(":")[2], body)
+    else:
+        resource = actions.extract_resource_arn(service, method, path, headers, body, params, region, account)
     if action == "codeartifact:GetAuthorizationToken":
         domain = actions._query_param(params, "domain")
         resource = f"arn:aws:codeartifact:{region}:{account}:domain/{domain}" if domain else None
     if action == "codeartifact:GetRepositoryEndpoint" and ":repository/" not in resource:
         return False
-    if resource == "*" and action not in _GLOBAL and not action.startswith("ec2:Describe"):
+    if resource == "*" and action not in _GLOBAL:
         return False
     checks = [(action, resource)]
     if service == "s3":
@@ -194,10 +255,6 @@ def service_allowed(service, method, path, headers, body, params):
         checks.extend(actions.s3_additional_checks(method, path, merged, body, params))
     elif action == "codeartifact:GetAuthorizationToken":
         checks.append(("sts:GetServiceBearerToken", "*"))
-    elif service == "ssm":
-        checks.extend((action, arn) for arn in actions.ssm_parameter_arns(action.split(":")[1], body, region, account))
-    elif service == "events":
-        checks.extend((action, arn) for arn in actions.eventbridge_resource_arns(body, region, account))
     return allows(doc, extract_access_key_id(headers, params), checks)
 
 
@@ -237,8 +294,12 @@ async def _route(ep, method, path, headers, body, params, request_id, raw_path, 
     signed = s3.signed_service(headers, params)
     if signed and signed != service.split(".")[0]:
         return DENIED
+    if not _in_region(headers, params):
+        return DENIED
+    if service != "execute-api" and any(len(values) > 1 for values in params.values()):
+        return DENIED  # The check and the handler could each pick another value.
     if service in ("logs", "ecr.api"):
-        if path != "/" or method != "POST" or not headers.get("x-amz-target"):
+        if path != "/" or method != "POST" or params or not _json_request(headers, body):
             return DENIED
     elif service in ("execute-api", "s3", "ecr.dkr", "codeartifact.api", "codeartifact.repositories") and headers.get("x-amz-target"):
         return DENIED
@@ -278,13 +339,25 @@ async def _route(ep, method, path, headers, body, params, request_id, raw_path, 
             return DENIED
         if host != f"{get_account_id()}.dkr.ecr.{get_region()}.amazonaws.com":
             return DENIED
-        if not allows(doc, ecr.endpoint_access_key(headers), _registry_checks(method, path, params), verify=True):
+        # Every Docker client starts with this version check. It names no repository, so no policy covers it.
+        ping = method in ("GET", "HEAD") and path.rstrip("/") == "/v2"
+        key, checks = ecr.endpoint_access_key(headers), _registry_checks(method, path, params)
+        if app.AUTH and not key:
+            return 401, {"WWW-Authenticate": 'Basic realm="ecr"', "Docker-Distribution-Api-Version": "registry/2.0"}, b""
+        if not ping and (not checks or not allows(doc, key, checks, verify=True)):
+            return DENIED
+        if app.AUTH and any(iam_evaluator.enforce(key, action, "ecr", get_region(), resource_arn=arn)
+                            for action, arn in checks):
             return DENIED
         return await app._handle_ecr_registry_request(method, path, headers, body, params)
     if service == "s3" and app._extract_s3_vhost_bucket(host) and ".vpce.amazonaws.com" not in host:
         if not vpc_endpoints.permits(service, "s3"):
             return DENIED
-        target = "/" + app._extract_s3_vhost_bucket(host) + path
+        bucket = app._extract_s3_vhost_bucket(host)
+        point = app._ACCESS_POINT_HOST_RE.match(bucket)
+        if doc and point and s3.access_point_regions(point["name"], point["account"]):
+            return DENIED  # The policy is checked on bucket names. Use the access point's alias.
+        target = "/" + bucket + path
         if not service_allowed("s3", method, target, headers, body, params):
             return DENIED
         return await app._handle_s3_vhost_request(host, path, method, headers, body, params)
