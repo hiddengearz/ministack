@@ -45,7 +45,7 @@ import time
 import uuid
 from collections import Counter
 
-from ministack.core import container_reaper, emulated_hosts
+from ministack.core import container_reaper, emulated_hosts, vpc_network
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.concurrency import resource_lock, run_reentrant, spawn_background
 from ministack.core.responses import (
@@ -190,6 +190,7 @@ def get_state():
         t = copy.deepcopy(task)
         t.pop("_docker_ids", None)
         t.pop("_pause_id", None)
+        t.pop("_vpc_eni", None)
         t.pop("_metadata_tokens", None)
         t.pop("_credentials_id", None)
         t.pop("_credentials_container_id", None)
@@ -1890,6 +1891,21 @@ def _register_metadata(task_arn, cluster_arn, td, cdef, launch_type, env,
     return token
 
 
+def _volume_host_path(volume):
+    host = volume.get("Host") or volume.get("host") or {}
+    return host.get("SourcePath") or host.get("sourcePath")
+
+
+def _added_capabilities(cdef):
+    params = cdef.get("linuxParameters") or cdef.get("LinuxParameters") or {}
+    caps = params.get("Capabilities") or params.get("capabilities") or {}
+    return caps.get("Add") or caps.get("add") or []
+
+
+def _is_privileged(cdef):
+    return bool(cdef.get("privileged") or cdef.get("Privileged"))
+
+
 def _docker_binds_from_taskdef(td, cdef):
     """Translate task-def `volumes` + container `mountPoints` into Docker
     bind strings. Returns a list (not a dict) so two ECS volume entries
@@ -1900,8 +1916,7 @@ def _docker_binds_from_taskdef(td, cdef):
         name = v.get("Name") or v.get("name")
         if not name:
             continue
-        host = v.get("Host") or v.get("host") or {}
-        vol_src[name] = host.get("SourcePath") or host.get("sourcePath")
+        vol_src[name] = _volume_host_path(v)
     binds = []
     for mp in cdef.get("mountPoints", []):
         src = vol_src.get(mp.get("sourceVolume"))
@@ -1937,9 +1952,7 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
     definition + task definition (privileged, cap_add, pid_mode, networking,
     bind mounts).
     """
-    lp = cdef.get("linuxParameters") or cdef.get("LinuxParameters") or {}
-    caps = lp.get("Capabilities") or lp.get("capabilities") or {}
-    cap_add = caps.get("Add") or caps.get("add") or []
+    cap_add = _added_capabilities(cdef)
     binds = _docker_binds_from_taskdef(td, cdef)
 
     # A task definition's runtimePlatform says which architecture its image is
@@ -1962,7 +1975,7 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
         name=f"ministack-ecs-{task_id[:8]}-{cdef['name']}",
         labels=_task_container_labels(td, task_arn, cluster_arn, cdef["name"]),
         command=cdef.get("command"),
-        privileged=bool(cdef.get("privileged") or cdef.get("Privileged")),
+        privileged=_is_privileged(cdef),
     )
     if cdef.get("entryPoint"):
         kwargs["entrypoint"] = cdef["entryPoint"]
@@ -2083,8 +2096,14 @@ def _start_task_holder(task, td, docker_client, ecs_network, ministack_net_ip, t
                        credentials_ip=None):
     """Start the container whose network stack every container of an awsvpc task joins."""
     task_arn = task["taskArn"]
+    isolated = "_vpc_groups" in task
     image = _CREDS_IMAGE if credentials_ip else _PAUSE_IMAGE
-    _ensure_image(docker_client, image)
+    try:
+        _ensure_image(docker_client, image)
+    except _ImagePullError as exc:
+        if isolated:
+            raise RuntimeError(f"Cannot start VPC network holder: {exc}") from exc
+        raise
     kwargs = dict(
         detach=True,
         name=f"ministack-ecs-{task_id[:8]}-pause",
@@ -2094,19 +2113,34 @@ def _start_task_holder(task, td, docker_client, ecs_network, ministack_net_ip, t
     if credentials_ip:
         kwargs["cap_add"] = ["NET_ADMIN"]
         kwargs["command"] = ["sh", "-c", _ROUTE_SCRIPT.format(ip=credentials_ip)]
-    if not ministack_net_ip:
-        kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
-    # The task's containers share this container's hosts file.
-    emulated_hosts.add_to(kwargs, _emulated_hosts_address(False, ministack_net_ip), task_arn.split(":")[4])
+    if isolated:
+        kwargs["network"] = "none"
+    else:
+        if not ministack_net_ip:
+            kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
+        # The task's containers share this container's hosts file.
+        emulated_hosts.add_to(kwargs, _emulated_hosts_address(False, ministack_net_ip), task_arn.split(":")[4])
     holder = docker_client.containers.run(image, **kwargs)
+    # Publish the holder and ENI together. StopTask must not remove the
+    # holder while the attachment helper is using its PID.
+    try:
+        eni = vpc_network.attach(docker_client, holder, task) if isolated else None
+    except Exception:
+        _remove_docker_container(docker_client, holder)
+        raise
     with resource_lock("ecs-task", task_arn):
         active = _task_is_active(task_arn, task)
         if active:
             task["_pause_id"] = holder.id
+            if eni:
+                vpc_network.record_attachment(task, eni)
     if not active:
+        if eni:
+            vpc_network.detach(eni["NetworkInterfaceId"])
         _remove_docker_container(docker_client, holder)
         return None
-    _record_task_ip(task, holder, ecs_network)
+    if not eni:
+        _record_task_ip(task, holder, ecs_network)
     return holder
 
 
@@ -2351,6 +2385,7 @@ def _cleanup_task_resources(task, docker_client, extra_container=None):
         docker_ids = list(task.get("_docker_ids") or [])
         metadata_tokens = list(task.get("_metadata_tokens") or [])
         pause_id = task.pop("_pause_id", None)
+        eni_id = task.pop("_vpc_eni", None)
         credentials_id = task.pop("_credentials_id", None)
         credentials_container_id = task.pop("_credentials_container_id", None)
         net_holder_ids = task.pop("_net_holder_ids", None) or []
@@ -2371,6 +2406,8 @@ def _cleanup_task_resources(task, docker_client, extra_container=None):
     for docker_id in docker_ids:
         if docker_id not in seen:
             _remove_docker_container(docker_client, docker_id)
+    if eni_id:
+        vpc_network.detach(eni_id)
     if pause_id:
         _remove_docker_container(docker_client or _get_docker(), pause_id)
     for cid in [*net_holder_ids, credentials_container_id]:
@@ -2784,6 +2821,30 @@ def _fail_task_start(task, docker_client, reason):
         _cleanup_task_resources(task, docker_client)
 
 
+def _host_access(td):
+    """What *td* asks for that Fargate refuses because it reaches the host, or None.
+
+    An isolated task shares the Docker host's kernel, so any of these would let it bypass the VPC rules.
+    https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-security-considerations.html
+    """
+    for volume in td.get("volumes") or []:
+        if _volume_host_path(volume):
+            return f"host volume {volume.get('name') or volume.get('Name')}"
+    for key in ("pidMode", "ipcMode"):
+        if td.get(key) == "host":
+            return f"{key} host"
+    for cdef in td.get("containerDefinitions") or []:
+        if _is_privileged(cdef):
+            return f"privileged container {cdef['name']}"
+        added = {str(cap).upper().removeprefix("CAP_") for cap in _added_capabilities(cdef)}
+        if added - {"SYS_PTRACE"}:
+            return f"Linux capabilities {', '.join(sorted(added - {'SYS_PTRACE'}))}"
+        params = cdef.get("linuxParameters") or cdef.get("LinuxParameters") or {}
+        if params.get("devices") or params.get("Devices"):
+            return f"host devices in container {cdef['name']}"
+    return None
+
+
 def _start_task_worker(task, td, container_overrides, docker_client):
     task_arn = task["taskArn"]
     task_id = task_arn.rsplit("/", 1)[-1]
@@ -2822,14 +2883,16 @@ def _start_task_worker(task, td, container_overrides, docker_client):
 
     awsvpc = td.get("networkMode") == "awsvpc"
     credentials_ip = None
-    if role_arn and td.get("networkMode") != "host":
+    isolated = "_vpc_groups" in task
+    # The credentials container sits on the shared network, which an isolated task must not reach.
+    if role_arn and not isolated and td.get("networkMode") != "host":
         credentials_ip = _start_task_credentials(
             task, td, docker_client, ecs_network, ministack_net_ip, task_id, cluster_arn)
         if credentials_ip is None:
             _cleanup_task_resources(task, docker_client)
             return
     holder = None
-    if awsvpc and (len(td.get("containerDefinitions", [])) > 1 or credentials_ip):
+    if awsvpc and (isolated or len(td.get("containerDefinitions", [])) > 1 or credentials_ip):
         holder = _start_task_holder(
             task, td, docker_client, ecs_network, ministack_net_ip, task_id, cluster_arn, credentials_ip)
         if holder is None:
@@ -3119,11 +3182,20 @@ def _run_task(data):
             ],
         }
 
+        if network_mode == "awsvpc" and vpc_network.enabled():
+            config = (data.get("networkConfiguration") or {}).get("awsvpcConfiguration") or {}
+            task["_vpc_groups"] = config.get("securityGroups") or []
         _tasks[task_arn] = task
+        if "_vpc_groups" in task:
+            refused = "VPC networking requires Docker" if not docker_backed else None
+            if host_access := _host_access(td):
+                refused = f"VPC networking does not allow {host_access}"
+            if refused:
+                _fail_task_start(task, None, "ResourceInitializationError: " + refused)
         if req_tags:
             _tags[task_arn] = list(req_tags)
         tasks.append(_sanitize(task))
-        if docker_backed:
+        if docker_backed and task["lastStatus"] != "STOPPED":
             worker_args.append((task, task_definition, container_overrides))
 
     _recount_cluster(cluster_name)

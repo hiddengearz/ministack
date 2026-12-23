@@ -73,7 +73,7 @@ import ministack.services.sqs as _sqs
 import ministack.services.ssm as _ssm
 import ministack.services.stepfunctions as _sfn
 import ministack.services.waf as _waf
-from ministack.core import emulated_hosts
+from ministack.core import emulated_hosts, vpc_network
 from ministack.core.responses import get_account_id, get_region, new_uuid, now_iso
 
 from .helpers import _sdk_error
@@ -8903,6 +8903,7 @@ def _ec2_vpc_update(physical_id, old_props, new_props, stack_name, logical_id=No
     return physical_id, _ec2_vpc_attributes(vpc)
 
 
+@vpc_network.changes_rules
 def _ec2_vpc_delete(physical_id, props):
     # DeleteVpc takes the default children and refuses with DependencyViolation.
     children = [
@@ -9159,6 +9160,7 @@ def _ec2_sg_reconcile(store, old_perms, new_perms):
     store[:] = [p for p in store if key(p) not in keys] + new_perms
 
 
+@vpc_network.changes_rules
 def _ec2_sg_update(physical_id, old_props, new_props, stack_name, logical_id=None):
     """Update a security group in place (aws-resource-ec2-securitygroup)."""
     _ec2._ensure_defaults_initialized()
@@ -9188,6 +9190,7 @@ def _ec2_sg_update(physical_id, old_props, new_props, stack_name, logical_id=Non
     return physical_id, {"GroupId": physical_id, "VpcId": group["VpcId"], "Arn": arn}
 
 
+@vpc_network.changes_rules
 def _ec2_sg_delete(physical_id, props):
     _ec2._security_groups.pop(physical_id, None)
     _ec2._tags.pop(physical_id, None)
@@ -9231,6 +9234,7 @@ def _ec2_sg_is_default_egress(perm):
             and not (perm["Ipv6Ranges"] or perm["PrefixListIds"] or perm["UserIdGroupPairs"]))
 
 
+@vpc_network.changes_rules
 def _ec2_sg_rule_create(is_egress, logical_id, props):
     # AWS::EC2::SecurityGroupIngress/Egress fail at create without IpProtocol; the EC2 error is the reason.
     if not props.get("IpProtocol"):
@@ -9288,6 +9292,7 @@ def _ec2_sg_egress_update(physical_id, old_props, new_props, stack_name):
     return _ec2_sg_rule_update(True, physical_id, old_props, new_props)
 
 
+@vpc_network.changes_rules
 def _ec2_sg_rule_delete(is_egress, physical_id, props):
     """Revoke the rule; a group already deleted took the rule with it."""
     key = "IpPermissionsEgress" if is_egress else "IpPermissions"

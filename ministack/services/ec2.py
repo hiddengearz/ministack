@@ -79,7 +79,7 @@ import time
 from urllib.parse import parse_qs
 from xml.sax.saxutils import escape as _esc
 
-from ministack.core import container_reaper
+from ministack.core import container_reaper, vpc_network
 from ministack.core.concurrency import resource_lock, run_offloop
 from ministack.core.responses import (
     AccountRegionScopedDict,
@@ -203,6 +203,11 @@ def _zone_name_for_az_id(az_id):
 # ── Persistence ────────────────────────────────────────────
 
 def get_state():
+    # ECS restores tasks as stopped. Their temporary addresses must also go.
+    interfaces = copy.deepcopy(_network_interfaces)
+    for key, eni in interfaces.all_items():
+        if eni.get("_ecs_task"):
+            interfaces.pop_scoped(*key)
     instances = copy.deepcopy(_instances)
     # Container ids would dangle across a restart — the boot sweep reclaims this
     # MiniStack's containers (core/container_reaper.reap_all) long before anyone
@@ -228,7 +233,7 @@ def get_state():
         "addresses": copy.deepcopy(_addresses),
         "tags": copy.deepcopy(_tags),
         "route_tables": copy.deepcopy(_route_tables),
-        "network_interfaces": copy.deepcopy(_network_interfaces),
+        "network_interfaces": interfaces,
         "vpc_endpoints": copy.deepcopy(_vpc_endpoints),
         "volumes": copy.deepcopy(_volumes),
         "snapshots": copy.deepcopy(_snapshots),
@@ -583,6 +588,17 @@ async def handle_request(method, path, headers, body, query_params):
             params[k] = v
 
     action = _p(params, "Action")
+    if vpc_network.enabled():
+        if action == "ModifyNetworkInterfaceAttribute":
+            return await run_offloop(vpc_network.changes_rules(_modify_interface_groups), params)
+        if action in {
+            "AuthorizeSecurityGroupIngress", "AuthorizeSecurityGroupEgress",
+            "RevokeSecurityGroupIngress", "RevokeSecurityGroupEgress",
+            "ModifySecurityGroupRules", "DeleteSecurityGroup",
+            "CreateManagedPrefixList", "ModifyManagedPrefixList", "DeleteManagedPrefixList",
+            "AttachNetworkInterface", "DetachNetworkInterface",
+        }:
+            return await run_offloop(vpc_network.changes_rules(_ACTION_MAP[action]), params)
     handler = _ACTION_MAP.get(action)
     if not handler:
         return _error("InvalidAction", f"Unknown EC2 action: {action}", 400)
@@ -3684,6 +3700,70 @@ def _delete_route(p):
 # Network Interfaces (ENI)
 # ---------------------------------------------------------------------------
 
+def _interface_groups(vpc_id, group_ids):
+    groups = []
+    for gid in group_ids:
+        group = _security_groups.get(gid)
+        if not group or group["VpcId"] != vpc_id:
+            raise ValueError(f"Security group {gid} does not belong to {vpc_id}")
+        groups.append({"GroupId": gid, "GroupName": group["GroupName"]})
+    return groups
+
+
+def allocate_task_interface(subnet_id, group_ids, task_arn):
+    """Called under the VPC attachment lock. Reserve the first usable IPv4 address."""
+    _ensure_defaults_initialized()
+    subnet = _subnets.get(subnet_id)
+    if not subnet:
+        raise ValueError(f"Unknown subnet {subnet_id}")
+    vpc_id = subnet["VpcId"]
+    vpc = _vpcs[vpc_id]
+    groups = _interface_groups(vpc_id, group_ids or [vpc["DefaultSecurityGroupId"]])
+    block = ipaddress.IPv4Network(subnet["CidrBlock"])
+    if not block.subnet_of(ipaddress.IPv4Network(vpc["CidrBlock"])):
+        raise ValueError("Subnet is outside the VPC")
+    used = vpc_network.reserved_ips(vpc_id)
+    for interface in _network_interfaces.values():
+        if interface["VpcId"] == vpc_id:
+            used.add(interface.get("PrivateIpAddress"))
+            used.update(a["PrivateIpAddress"] for a in interface.get("PrivateIpAddresses", []))
+    used.update(i.get("PrivateIpAddress") for i in _instances.values()
+                if i.get("VpcId") == vpc_id and i.get("State", {}).get("Name") != "terminated")
+    for offset in range(4, block.num_addresses - 1):
+        ip = str(block[offset])
+        if ip not in used:
+            break
+    else:
+        raise ValueError(f"No free addresses in {subnet_id}")
+    eni_id = "eni-" + new_uuid().replace("-", "")[:17]
+    domain = "ec2.internal" if get_region() == "us-east-1" else f"{get_region()}.compute.internal"
+    eni = {
+        "NetworkInterfaceId": eni_id, "SubnetId": subnet_id, "VpcId": vpc_id,
+        "AvailabilityZone": subnet["AvailabilityZone"], "OwnerId": get_account_id(),
+        "Description": f"ECS task {task_arn}", "Status": "in-use", "Groups": groups,
+        "MacAddress": "02:00:" + ":".join(f"{b:02x}" for b in block[offset].packed),
+        "PrivateIpAddress": ip, "PrivateDnsName": f"ip-{ip.replace('.', '-')}.{domain}",
+        "RequesterManaged": True, "_ecs_task": task_arn,
+    }
+    _network_interfaces[eni_id] = eni
+    return eni
+
+
+def _modify_interface_groups(p):
+    eni_id = _p(p, "NetworkInterfaceId")
+    eni = _network_interfaces.get(eni_id)
+    if not eni:
+        return _error("InvalidNetworkInterfaceID.NotFound", f"Unknown interface {eni_id}", 400)
+    groups = _parse_member_list(p, "SecurityGroupId")
+    if not groups:
+        return _error("MissingParameter", "SecurityGroupId is required", 400)
+    try:
+        eni["Groups"] = _interface_groups(eni["VpcId"], groups)
+    except ValueError as exc:
+        return _error("InvalidGroup.NotFound", str(exc), 400)
+    return _xml(200, "ModifyNetworkInterfaceAttributeResponse", "<return>true</return>")
+
+
 def _create_network_interface(p):
     subnet_id = _p(p, "SubnetId") or _DEFAULT_SUBNET_ID
     description = _p(p, "Description") or ""
@@ -3809,6 +3889,8 @@ def _attach_network_interface(p):
     if not eni:
         return _error("InvalidNetworkInterfaceID.NotFound",
                       f"The network interface '{eni_id}' does not exist", 400)
+    if eni.get("_ecs_task"):
+        return _error("InvalidNetworkInterface.InUse", "Interface is attached to an ECS task", 400)
     attachment_id = "eni-attach-" + "".join(random.choices(string.hexdigits[:16], k=17))
     eni["Status"] = "in-use"
     eni["Attachment"] = {
@@ -5097,6 +5179,7 @@ def _eni_fields_xml(eni, tag="item"):
         <ownerId>{_esc(str(eni['OwnerId']))}</ownerId>
         <status>{_esc(str(eni['Status']))}</status>
         <privateIpAddress>{_esc(str(private_ip))}</privateIpAddress>
+        {f"<privateDnsName>{_esc(eni['PrivateDnsName'])}</privateDnsName>" if eni.get('PrivateDnsName') else ""}
         <requesterManaged>{'true' if eni.get('RequesterManaged') else 'false'}</requesterManaged>
         <sourceDestCheck>{'true' if eni.get('SourceDestCheck', True) else 'false'}</sourceDestCheck>
         <interfaceType>{_esc(str(eni.get('InterfaceType', 'interface')))}</interfaceType>
@@ -6953,6 +7036,7 @@ def _delete_vpn_connection_route(p):
 # ---------------------------------------------------------------------------
 
 def reset():
+    vpc_network.reset()
     _vm_sweep_containers()
     global _docker_in_use
     _docker_in_use = False
