@@ -1549,6 +1549,51 @@ def _is_durable(config: dict) -> bool:
     return bool(dc.get("Enabled") or dc.get("ExecutionTimeout"))
 
 
+def _start_durable_execution(config: dict, name: str, version: str, event) -> tuple[str, dict]:
+    """Start a durable execution for one invocation. Returns its ARN and the event the function gets.
+
+    That event has only the fields the SDK reads (DurableExecutionArn, CheckpointToken,
+    InitialExecutionState). The caller's payload is the input of the EXECUTION operation
+    in the initial state, so the SDK has it on every invocation, including replays."""
+    from ministack.services import lambda_durable
+    try:
+        payload = json.dumps(event) if not isinstance(event, str) else event
+    except (TypeError, ValueError):
+        payload = ""
+    rec = lambda_durable.create_execution_for_invoke(
+        function_arn=_func_arn(name),
+        version=version,
+        input_payload=payload,
+        execution_timeout=(config.get("DurableConfig") or {}).get("ExecutionTimeout"),
+    )
+    arn = rec["DurableExecutionArn"]
+    _durable_ctx.set({"arn": arn, "token": rec["CheckpointToken"], "name": rec["DurableExecutionName"]})
+    return arn, {
+        "DurableExecutionArn": arn,
+        "CheckpointToken": rec["CheckpointToken"],
+        "InitialExecutionState": {
+            "Operations": lambda_durable._serialize_operations(rec["Operations"], for_event=True),
+            "NextMarker": "",
+        },
+    }
+
+
+def _run_durable_async(func: dict, event: dict, durable_arn: str, request_id: str) -> None:
+    """The first invocation of an asynchronous durable execution. Lambda retries a failed one with
+    replay: MaximumRetryAttempts "does not apply to durable executions"
+    (https://docs.aws.amazon.com/lambda/latest/dg/durable-execution-sdk-retries.html)."""
+    from ministack.services import lambda_durable
+    try:
+        started = time.time()
+        result = _execute_function(func, event, request_id)
+        lambda_durable.record_invocation_completed(
+            durable_arn, start_ts=started, request_id=request_id,
+            error=(result.get("body") if result.get("error") else None))
+        _settle_durable_invocation(durable_arn, result)
+    except Exception:
+        logger.exception("Durable async invocation of %s failed", durable_arn)
+
+
 def _settle_durable_invocation(durable_arn: str, result: dict) -> None:
     """Apply one invocation's outcome to its durable execution: PENDING queues
     the next wakeup, SUCCEEDED/FAILED end the execution, and a failed
@@ -3420,67 +3465,16 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
         return dropped
     _invoke_depth.set(depth)
 
-    # If the function has DurableConfig.Enabled, spin up a durable execution
-    # record so the SDK calls (Checkpoint / GetState) inside the function
-    # have a target. The ARN is surfaced back via the X-Amz-Durable-Execution-
-    # Arn response header so callers can wire it to follow-up management ops.
     durable_arn = None
     if _is_durable(exec_config):
         from ministack.services import lambda_durable
-        try:
-            event_payload = json.dumps(event) if not isinstance(event, str) else event
-        except (TypeError, ValueError):
-            event_payload = ""
-        rec = lambda_durable.create_execution_for_invoke(
-            function_arn=_func_arn(name),
-            version=executed_version,
-            input_payload=event_payload,
-            execution_timeout=execution_timeout,
-        )
-        durable_arn = rec["DurableExecutionArn"]
-        _durable_ctx.set({
-            "arn": durable_arn,
-            "token": rec["CheckpointToken"],
-            "name": rec["DurableExecutionName"],
-        })
-        # AWS sends a durable Lambda an event containing ONLY the durable
-        # context fields the SDK reads via `from_json_dict`: DurableExecutionArn,
-        # CheckpointToken, InitialExecutionState. The user's actual payload
-        # lives inside the InitialExecutionState as a synthetic EXECUTION-type
-        # operation (see lambda_durable.create_execution_for_invoke); the SDK
-        # reads it via execution_state.get_input_payload().
-        # We pass back the operations list (with the seeded EXECUTION op) so
-        # the SDK has the input on every invocation, including replays.
-        # Operations are serialized via lambda_durable._serialize_operations.
-        from ministack.services import lambda_durable as _ld
-        event = {
-            "DurableExecutionArn": durable_arn,
-            "CheckpointToken": rec["CheckpointToken"],
-            "InitialExecutionState": {
-                "Operations": _ld._serialize_operations(rec["Operations"], for_event=True),
-                "NextMarker": "",
-            },
-        }
+        durable_arn, event = _start_durable_execution(exec_config, name, executed_version, event)
 
     invocation_id = get_request_id() or new_uuid()
     if invocation_type == "Event" and durable_arn:
-        # Durable async invoke: Lambda retries failed invocations with replay
-        # instead of the async MaximumRetryAttempts loop, which "does not apply
-        # to durable executions" (durable-execution-sdk-retries.html).
-        def _run_durable_async():
-            try:
-                started = time.time()
-                result = _execute_function(exec_record, event, invocation_id)
-                lambda_durable.record_invocation_completed(
-                    durable_arn, start_ts=started, request_id=invocation_id,
-                    error=(result.get("body") if result.get("error") else None))
-                _settle_durable_invocation(durable_arn, result)
-            except Exception:
-                logger.exception("Durable async invocation of %s failed", name)
-
         ctx_snapshot = contextvars.copy_context()
-        threading.Thread(target=ctx_snapshot.run, args=(_run_durable_async,),
-                         daemon=True).start()
+        threading.Thread(target=ctx_snapshot.run, args=(
+            _run_durable_async, exec_record, event, durable_arn, invocation_id), daemon=True).start()
         _durable_ctx.set(None)
         _emit_lambda_metrics(name, duration_ms=0.0, error=False, throttle=False)
         return 202, {"X-Amz-Executed-Version": executed_version,
@@ -4017,6 +4011,11 @@ def invoke_async_with_retry(func: dict, event: dict, request_id: str | None = No
         _request_account_id.set(account_id)
         _request_region.set(region)
         fn_name = config.get("FunctionName", "unknown")
+        if _is_durable(config):
+            arn, durable_event = _start_durable_execution(
+                config, fn_name, config.get("Version") or "$LATEST", event)
+            _run_durable_async(func, durable_event, arn, invocation_id)
+            return
         eic = (
             func.get("event_invoke_config")
             or (func.get("event_invoke_configs") or {}).get("$LATEST")
