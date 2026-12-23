@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import uuid as _uuid_mod
+from urllib.parse import parse_qs, urlsplit
 
 import boto3
 import pytest
@@ -1684,6 +1685,94 @@ def _registry_get(path, headers):
     return asyncio.run(ecr_svc.handle_registry_request("GET", path, headers, b"", {}))
 
 
+def _layer_url(name, payload):
+    digest = _digest(payload)
+    ecr_svc._layer_blobs.setdefault(name, {})[digest] = payload
+    result = _body(ecr_svc._get_download_url_for_layer({"repositoryName": name, "layerDigest": digest}))
+    assert result["layerDigest"] == digest
+    return result["downloadUrl"]
+
+
+def _fetch_layer(url, method="GET"):
+    parts = urlsplit(url)
+    return asyncio.run(ecr_svc.handle_registry_request(
+        method, parts.path, {"host": parts.netloc}, b"", parse_qs(parts.query, keep_blank_values=True)
+    ))
+
+
+def test_layer_download_over_http(ecr):
+    repo = "team/layer-" + _uuid_mod.uuid4().hex[:8]
+    ecr.create_repository(repositoryName=repo)
+    payload = b"\x00layer\xff"
+    uploaded, digest = _v2_single_shot_upload(repo, payload)
+    assert uploaded.status_code == 201
+    result = ecr.get_download_url_for_layer(repositoryName=repo, layerDigest=digest)
+    assert result["layerDigest"] == digest
+    # Route the default AWS hostname to the local test server.
+    parts = urlsplit(result["downloadUrl"])
+    url = f"{ENDPOINT}{parts.path}?{parts.query}"
+    for response in (requests.get(url), requests.head(url)):
+        assert response.status_code == 200
+        assert response.headers["Docker-Content-Digest"] == digest
+        assert int(response.headers["Content-Length"]) == len(payload)
+        assert response.content == (payload if response.request.method == "GET" else b"")
+
+
+def test_layer_download_uses_signed_account_and_region(monkeypatch):
+    monkeypatch.setenv("ECR_REGISTRY_HOST", "localhost:4566")
+    downloads = {}
+    for account, region in [("111111111111", "eu-west-1"), ("222222222222", "eu-west-1"),
+                            ("111111111111", "us-west-2")]:
+        payload = f"{account}/{region}".encode()
+        with request_scope(account, region):
+            _create_repository("team/shared")
+            downloads[payload] = _layer_url("team/shared", payload)
+    for payload, url in downloads.items():
+        status, headers, body = _fetch_layer(url)
+        assert status == 200
+        assert body == payload
+        assert headers["Docker-Content-Digest"] == _digest(payload)
+        assert _fetch_layer(url, "HEAD")[0] == 200
+        assert _fetch_layer(url.split("?")[0])[0] == 401
+
+
+def test_layer_download_rejects_changed_or_expired_urls(monkeypatch):
+    # Even on a mirror that normally accepts anonymous requests, a bad signature must fail.
+    monkeypatch.delenv("ECR_REGISTRY_HOST", raising=False)
+    _create_repository("source")
+    _create_repository("other")
+    url = _layer_url("source", b"one")
+    _layer_url("source", b"two")
+    _layer_url("other", b"one")
+    assert _fetch_layer(url)[0] == 200
+    expires = parse_qs(urlsplit(url).query)["expires"][0]
+    for old, new in [
+        (_digest(b"one"), _digest(b"two")), ("/source/", "/other/"),
+        ("account=000000000000", "account=111111111111"), ("region=us-east-1", "region=us-west-2"),
+        ("expires=" + expires, "expires=" + str(int(expires) + 100)),
+        ("signature=", "signature=x"), ("signature=", "missing="),
+    ]:
+        assert old in url
+        assert _fetch_layer(url.replace(old, new))[0] == 403
+    assert _fetch_layer(url + "&account=111111111111")[0] == 403
+    assert _fetch_layer(url, "DELETE")[0] == 403
+    assert _fetch_layer(url.replace(_digest(b"one"), "uploads/"), "POST")[0] == 403
+    monkeypatch.setattr(ecr_svc.time, "time", lambda: int(expires))
+    assert _fetch_layer(url)[0] == 403
+
+
+def test_layer_download_missing_repository_and_layer(ecr):
+    name = "empty-" + _uuid_mod.uuid4().hex[:8]
+    for error in ("RepositoryNotFoundException", "LayersNotFoundException"):
+        if error == "LayersNotFoundException":
+            ecr.create_repository(repositoryName=name)
+        with pytest.raises(ClientError) as exc:
+            ecr.get_download_url_for_layer(repositoryName=name, layerDigest=_digest(b"missing"))
+        assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+        assert exc.value.response["Error"]["Code"] == error
+        assert exc.value.response["Error"]["Message"]
+
+
 def test_ecr_registry_host_unset_keeps_aws_names(ecr_module_state, monkeypatch):
     monkeypatch.delenv("ECR_REGISTRY_HOST", raising=False)
     repo = _create_repository("aws-names")
@@ -1691,8 +1780,8 @@ def test_ecr_registry_host_unset_keeps_aws_names(ecr_module_state, monkeypatch):
     auth = _body(ecr_svc._get_authorization_token({}))["authorizationData"][0]
     assert auth["proxyEndpoint"] == "https://000000000000.dkr.ecr.us-east-1.amazonaws.com"
     assert base64.b64decode(auth["authorizationToken"]) == b"AWS:ministack-auth-token"
-    url = _body(ecr_svc._get_download_url_for_layer({"repositoryName": "aws-names", "layerDigest": "sha256:ab"}))
-    assert url["downloadUrl"] == "https://000000000000.dkr.ecr.us-east-1.amazonaws.com/v2/aws-names/blobs/sha256:ab"
+    url = _layer_url("aws-names", b"layer")
+    assert url.startswith(f"https://000000000000.dkr.ecr.us-east-1.amazonaws.com/v2/aws-names/blobs/{_digest(b'layer')}?")
 
 
 def test_ecr_registry_host_names_the_reachable_registry(ecr_module_state, monkeypatch):
@@ -1701,8 +1790,8 @@ def test_ecr_registry_host_names_the_reachable_registry(ecr_module_state, monkey
     assert repo["repositoryUri"] == "localhost:4566/local-names"
     auth = _body(ecr_svc._get_authorization_token({}))["authorizationData"][0]
     assert auth["proxyEndpoint"] == "http://localhost:4566"
-    url = _body(ecr_svc._get_download_url_for_layer({"repositoryName": "local-names", "layerDigest": "sha256:ab"}))
-    assert url["downloadUrl"] == "http://localhost:4566/v2/local-names/blobs/sha256:ab"
+    url = _layer_url("local-names", b"layer")
+    assert url.startswith(f"http://localhost:4566/v2/local-names/blobs/{_digest(b'layer')}?")
     described = _body(ecr_svc._describe_repositories({"repositoryNames": ["local-names"]}))["repositories"][0]
     assert described["repositoryUri"] == "localhost:4566/local-names"
 
