@@ -2564,6 +2564,155 @@ def _restart_cluster_shared_container(cluster_id, cluster):
     }
 
 
+# Clusters (by ARN) whose compute is being brought back by _recover_cluster_compute.
+_compute_recoveries = set()
+_compute_recoveries_lock = threading.Lock()
+
+
+def _recover_cluster_compute(cluster):
+    """Start bringing back an available cluster's compute in the background.
+
+    Aurora replaces compute that fails, and the cluster endpoint keeps
+    resolving to its replacement:
+    https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Concepts.AuroraHighAvailability.html
+    Here compute is a Docker container that something outside MiniStack can
+    remove, stop, or take off MiniStack's network while the cluster stays
+    ``available``. The Data API calls this when the cluster's address stops
+    answering and returns DatabaseUnavailableException meanwhile. One recovery
+    per cluster at a time; it runs in the cluster's own account and Region.
+    """
+    arn = cluster.get("DBClusterArn")
+    parsed = _parse_rds_arn(arn or "")
+    if not parsed:
+        return
+    scope = parsed[0]
+    with _compute_recoveries_lock:
+        if arn in _compute_recoveries:
+            return
+        _compute_recoveries.add(arn)
+
+    def _run():
+        try:
+            with request_scope(scope.account_id, scope.region):
+                _restore_cluster_compute(cluster)
+        finally:
+            with _compute_recoveries_lock:
+                _compute_recoveries.discard(arn)
+
+    spawn_background(_run, thread_name="ministack-rds-compute-recovery")
+
+
+def _restore_cluster_compute(cluster):
+    """Make an available cluster's container answer at the address on record.
+
+    A container that is running but off MiniStack's network rejoins it with the
+    cluster's endpoint names as aliases. A stopped one is started; a missing or
+    unstartable one is recreated on the cluster-owned volume, which keeps the
+    data. The internal address the Data API connects to follows the container;
+    the endpoint the cluster reports is its DNS name and does not change.
+    Clusters in a global database, with replicating readers, or mid password
+    rotation are left to their own restore paths. Returns whether the compute
+    answers.
+    """
+    cluster_id = cluster.get("DBClusterIdentifier")
+    docker_client = _get_docker()
+    with _shared_container_lock:
+        if (
+            not docker_client
+            or cluster.get("Status") != "available"
+            or not cluster.get("_shared_container_ready")
+            or not cluster.get("_shared_container_id")
+            or _clusters.get(cluster_id) is not cluster
+            or cluster.get("GlobalClusterIdentifier")
+            or cluster.get("_pending_master_password_rotation")
+            or any(m.get("_pg_standby") for m in _cluster_member_instances(cluster))
+        ):
+            return False
+        try:
+            container = docker_client.containers.get(cluster["_shared_container_id"])
+        except Exception as e:
+            response = getattr(e, "response", None)
+            if not (
+                type(e).__name__ == "NotFound"
+                or getattr(response, "status_code", None) == 404
+            ):
+                logger.warning("RDS: cannot inspect the container of cluster %s: %s", cluster_id, e)
+                return False
+            container = None
+        network = _get_ministack_network(docker_client)
+        if container is not None and network and network not in (
+            container.attrs.get("NetworkSettings", {}).get("Networks") or {}
+        ):
+            try:
+                docker_client.networks.get(network).connect(
+                    container, aliases=_cluster_endpoint_aliases(cluster),
+                )
+                logger.info("RDS: cluster %s's container rejoined %s", cluster_id, network)
+            except Exception as e:
+                logger.warning("RDS: cluster %s's container could not rejoin %s: %s", cluster_id, network, e)
+                container = None
+        if container is not None and container.status == "running":
+            if network:
+                _refresh_cluster_internal_address(cluster, container, network)
+            return True
+        result = {"failed": True}
+        if container is not None:
+            result = _restart_cluster_shared_container(cluster_id, cluster)
+        if result.get("failed"):
+            logger.info("RDS: recreating the container of cluster %s on its volume", cluster_id)
+            result = _start_cluster_shared_container(cluster_id, cluster, remove_stale=True)
+        if not result.get("started"):
+            cluster["_shared_container_ready"] = False
+            _set_cluster_members_status(cluster, "failed")
+            _refresh_cluster_status(cluster_id)
+            return False
+        container_id = cluster["_shared_container_id"]
+        container_epoch = result.get("container_epoch")
+
+    def _container_alive():
+        try:
+            current = docker_client.containers.get(container_id)
+            current.reload()
+            return current.status not in ("exited", "dead", "removing")
+        except Exception:
+            return False
+
+    engine = cluster.get("Engine", "aurora-postgresql")
+    master_user = cluster.get("MasterUsername", "admin")
+    master_pass = cluster.get("_MasterUserPassword", "password")
+    host, port = result.get("readiness_host"), result.get("readiness_port")
+    ready = _wait_for_database_ready(
+        host, port, engine, master_user, master_pass,
+        cluster.get("DatabaseName") or "mydb", _container_alive,
+    )
+    if ready and _is_postgres_engine(engine):
+        _ensure_pg_iam_auth(container_id, engine, cluster_id)
+    elif ready and _is_mysql_engine(engine):
+        _ensure_mysql_compatibility(
+            container_id, host, port, master_pass,
+            cluster.get("EngineVersion") or _default_engine_version(engine),
+            cluster_id, engine=engine,
+        )
+        _grant_mysql_master_user_privileges(
+            host, port, master_user, master_pass, cluster_id, engine,
+        )
+    with _shared_container_lock:
+        if (
+            cluster.get("_shared_container_epoch") != container_epoch
+            or cluster.get("_shared_container_id") != container_id
+        ):
+            return False
+        cluster["_shared_container_ready"] = ready
+        for member in _cluster_member_instances(cluster):
+            _attach_instance_to_shared_cluster(member, cluster)
+            if not ready:
+                member["DBInstanceStatus"] = "failed"
+        _sync_cluster_endpoints(cluster)
+        _refresh_cluster_status(cluster_id)
+    logger.info("RDS: cluster %s's compute is back (ready=%s)", cluster_id, ready)
+    return ready
+
+
 def _image_is_local(docker_client, image: str) -> bool:
     """True when the image is already pulled.
 

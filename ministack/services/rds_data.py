@@ -27,6 +27,11 @@ logger = logging.getLogger("rds-data")
 _transactions: dict = {}
 _lock = threading.Lock()
 
+# A connection to an address its container no longer holds can hang for longer
+# than a Data API call may take; giving up sooner lets the failure start the
+# cluster's compute recovery (rds._recover_cluster_compute).
+CONNECT_TIMEOUT_SECONDS = 10
+
 # In-memory tracking for stub mode: remember databases/users created via SQL.
 # Keyed by cluster identifier.
 _stub_databases = AccountRegionScopedDict()   # cluster_id -> set of database names
@@ -60,6 +65,9 @@ def _is_connection_error(exc):
             "Can't connect",
             "Connection refused",
             "Connection reset",
+            "No route to host",
+            "Network is unreachable",
+            "timeout expired",
             "timed out",
             "Name or service not known",
             "Temporary failure in name resolution",
@@ -381,11 +389,17 @@ def _is_statement_timeout_error(exc):
     )
 
 
-def _sql_execution_error(exc):
+def _sql_execution_error(exc, cluster=None):
     if _is_statement_timeout_error(exc):
         return _error("StatementTimeoutException", f"Statement timed out: {exc}", 400)
     if _is_connection_error(exc):
         logger.warning("DB connection failed for real endpoint: %s", exc)
+        if cluster:
+            # The cluster's container may be gone, stopped, or off the network;
+            # AWS would have replaced the compute behind the same endpoint.
+            from ministack.services import rds
+
+            rds._recover_cluster_compute(cluster)
         return _transient_database_error(f"Database endpoint is not available: {exc}")
     return _error("BadRequestException", f"Database error: {exc}")
 
@@ -484,6 +498,7 @@ def _connect(instance, engine, database=None, password=None,
         return pymysql.connect(
             host=host, port=int(port), user=connect_user,
             password=pw, database=db or None, autocommit=True,
+            connect_timeout=CONNECT_TIMEOUT_SECONDS,
         )
     else:
         try:
@@ -498,6 +513,7 @@ def _connect(instance, engine, database=None, password=None,
         conn = psycopg2.connect(
             host=host, port=int(port), user=pg_user,
             password=pw, dbname=db or "postgres",
+            connect_timeout=CONNECT_TIMEOUT_SECONDS,
         )
         # Parity with the pymysql branch: a non-transactional ExecuteStatement
         # must commit, otherwise psycopg2's implicit transaction is rolled back
@@ -746,7 +762,7 @@ def _execute_statement(data):
     except Exception as e:
         if own_conn and conn:
             conn.close()
-        return _sql_execution_error(e)
+        return _sql_execution_error(e, cluster)
 
 
 def _begin_transaction(data):
@@ -780,7 +796,7 @@ def _begin_transaction(data):
     except ImportError as e:
         return _error("BadRequestException", str(e))
     except Exception as e:
-        return _sql_execution_error(e)
+        return _sql_execution_error(e, cluster)
 
     txn_id = str(uuid.uuid4())
     with _lock:
@@ -941,7 +957,7 @@ def _batch_execute_statement(data):
     except Exception as e:
         if own_conn and conn:
             conn.close()
-        return _sql_execution_error(e)
+        return _sql_execution_error(e, cluster)
 
 
 def reset():

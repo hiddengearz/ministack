@@ -422,6 +422,75 @@ def test_rds_data_db_arn_lookup_rejects_foreign_account():
         set_request_account_id(original_account)
 
 
+@pytest.mark.parametrize("message", [
+    'connection to server at "172.19.0.9", port 5432 failed: No route to host',
+    'connection to server at "172.19.0.9", port 5432 failed: Network is unreachable',
+    "connection to server at \"172.19.0.9\", port 5432 failed: Connection refused",
+])
+def test_unreachable_cluster_compute_is_unavailable_and_recovered(monkeypatch, message):
+    """An address the cluster's compute no longer answers on is the writer
+    being unavailable (DatabaseUnavailableException, HTTP 504, which SDKs
+    retry), not an error in the call, and it starts bringing the compute back."""
+    from ministack.services import rds, rds_data
+
+    cluster = {"DBClusterIdentifier": "app"}
+    recovering = []
+    monkeypatch.setattr(rds, "_recover_cluster_compute", recovering.append)
+
+    response = rds_data._sql_execution_error(Exception(message), cluster)
+
+    status, body = response[0], json.loads(response[2])
+    assert status == 504
+    assert body["__type"].endswith("DatabaseUnavailableException")
+    assert recovering == [cluster]
+
+
+@pytest.mark.parametrize("engine, module", [("aurora-postgresql", "psycopg2"), ("aurora-mysql", "pymysql")])
+def test_connect_to_cluster_compute_is_bounded(monkeypatch, engine, module):
+    """A connection to an address nothing holds any more can hang for longer
+    than the Data API's 45 seconds; the attempt gives up well before, so the
+    failure starts compute recovery instead of timing out the call."""
+    import importlib
+
+    from ministack.services import rds_data
+
+    seen = {}
+    monkeypatch.setattr(importlib.import_module(module), "connect",
+                        lambda **kwargs: seen.update(kwargs) or Mock())
+    if module == "psycopg2":
+        import psycopg2.extras
+
+        monkeypatch.setattr(psycopg2.extras, "register_default_json", lambda **_kwargs: None)
+        monkeypatch.setattr(psycopg2.extras, "register_default_jsonb", lambda **_kwargs: None)
+    rds_data._connect({"_internal_address": "172.19.0.9", "_internal_port": 5432}, engine)
+    assert 0 < seen["connect_timeout"] < 45
+
+
+def test_connect_timeout_is_a_connection_error_not_a_statement_timeout(monkeypatch):
+    from ministack.services import rds, rds_data
+
+    recovering = []
+    monkeypatch.setattr(rds, "_recover_cluster_compute", recovering.append)
+    error = Exception('connection to server at "172.19.0.9", port 5432 failed: timeout expired')
+
+    response = rds_data._sql_execution_error(error, {"DBClusterIdentifier": "app"})
+
+    assert response[0] == 504
+    assert len(recovering) == 1
+
+
+def test_sql_errors_do_not_start_compute_recovery(monkeypatch):
+    from ministack.services import rds, rds_data
+
+    recovering = []
+    monkeypatch.setattr(rds, "_recover_cluster_compute", recovering.append)
+
+    response = rds_data._sql_execution_error(Exception('relation "missing" does not exist'), {})
+
+    assert response[0] == 400
+    assert recovering == []
+
+
 def test_begin_transaction_nonexistent_cluster():
     """As captured on AWS (us-east-1): answered like ExecuteStatement."""
     status, body = _raw_post("/BeginTransaction", {
