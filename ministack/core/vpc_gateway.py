@@ -42,9 +42,10 @@ class ExecutionRole:
 
 class MMDS(ExecutionRole):
     """Serve only the role belonging to this interface."""
-    def __init__(self, role, required):
+    def __init__(self, role, required, name=None):
         super().__init__(role, new_uuid())
         self.required = required
+        self.name = name or role.rsplit("/", 1)[-1]
         self.tokens = {}
 
     def request(self, method, path, headers):
@@ -69,7 +70,7 @@ class MMDS(ExecutionRole):
             if (self.required or token is not None) and self.tokens.get(token, 0) <= now:
                 return 401, {}, b""
             base = "/latest/meta-data/iam/security-credentials"
-            role = self.record["RoleArn"].rsplit("/", 1)[-1]
+            role = self.name
             if method == "GET" and path in (base, base + "/"):
                 return 200, {}, role.encode()
             if method == "GET" and path == base + "/" + role:

@@ -45,7 +45,8 @@ selection stay unchanged.
   under `/latest/meta-data/iam/security-credentials/` are available.
   A token from `PUT /latest/api/token` belongs to one interface. MiniStack
   requires it when [requireMMDSV2](https://docs.aws.amazon.com/bedrock-agentcore-control/latest/APIReference/API_RuntimeMetadataConfiguration.html)
-  is true. ECS and Lambda have no access to that address. Only ECS can
+  is true. Code Interpreter sessions always require it, and their metadata
+  names the role `execution_role`. ECS and Lambda have no access to that address. Only ECS can
   use the ECS metadata address.
 
 ### Service calls
