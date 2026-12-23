@@ -720,16 +720,25 @@ def _call_sdk(arn, params, role_arn, group):
         return type(exc).__name__, str(exc), False
 
 
+def _timestamp(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _fill_context(text, sched, scheduled, execution_id, attempt=1):
+    """Replace the context attributes a target's Input can name:
+    https://docs.aws.amazon.com/scheduler/latest/UserGuide/managing-schedule-context-attributes.html"""
+    return (text.replace("<aws.scheduler.schedule-arn>", sched["Arn"])
+            .replace("<aws.scheduler.scheduled-time>", _timestamp(scheduled))
+            .replace("<aws.scheduler.execution-id>", execution_id)
+            .replace("<aws.scheduler.attempt-number>", str(attempt)))
+
+
 def _invoke_universal(sched, scheduled, started, attempt=1):
     target = sched["Target"]
     arn = target["Arn"]
     execution_id = new_uuid().replace("-", "")[:16]
-    timestamp = datetime.fromtimestamp(scheduled, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    payload = (target.get("Input", "{}")
-               .replace("<aws.scheduler.schedule-arn>", sched["Arn"])
-               .replace("<aws.scheduler.scheduled-time>", timestamp)
-               .replace("<aws.scheduler.execution-id>", execution_id)
-               .replace("<aws.scheduler.attempt-number>", str(attempt)))
+    timestamp = _timestamp(scheduled)
+    payload = _fill_context(target.get("Input", "{}"), sched, scheduled, execution_id, attempt)
     failure = _call_sdk(arn, json.loads(payload), target["RoleArn"], sched["GroupName"])
     if not failure:
         return
@@ -795,6 +804,7 @@ def _tick_schedules():
 
             expr = sched.get("ScheduleExpression", "")
             one_shot = False
+            scheduled = now
 
             at_epoch = _at_time_epoch(expr)
             if at_epoch is not None:
@@ -802,6 +812,7 @@ def _tick_schedules():
                 if now < at_epoch or state_key in _schedule_last_fired:
                     continue
                 one_shot = True
+                scheduled = at_epoch
             else:
                 interval = _eb._parse_rate_seconds(expr)
                 if interval is not None:
@@ -822,6 +833,7 @@ def _tick_schedules():
                     next_fire = _eb._cron_next_fire(fields, last_dt)
                     if next_fire is None or now_dt < next_fire:
                         continue
+                    scheduled = next_fire.timestamp()
 
             _schedule_last_fired[state_key] = now
             target = sched.get("Target") or {}
@@ -854,8 +866,11 @@ def _tick_schedules():
                 event["DetailType"] = eb_params["DetailType"]
             try:
                 if target["Arn"].startswith(_UNIVERSAL_PREFIX):
-                    _invoke_universal(sched, at_epoch if one_shot else now, now)
+                    _invoke_universal(sched, scheduled, now)
                 elif publish:
+                    if target.get("Input"):
+                        execution_id = new_uuid().replace("-", "")[:16]
+                        target = {**target, "Input": _fill_context(target["Input"], sched, scheduled, execution_id)}
                     _eb._invoke_target(target, event, sched, from_rule=False)
             except Exception:
                 logger.exception(
