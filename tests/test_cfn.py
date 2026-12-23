@@ -39954,8 +39954,8 @@ def test_cfn_iam_role_permissions_boundary(cfn, iam):
     trust = {"Version": "2012-10-17", "Statement": [
         {"Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"}, "Action": "sts:AssumeRole"}]}
 
-    def template(boundary):
-        role = {"RoleName": name, "AssumeRolePolicyDocument": trust}
+    def template(boundary, **extra):
+        role = {"RoleName": name, "AssumeRolePolicyDocument": trust, **extra}
         if boundary:
             role["PermissionsBoundary"] = boundary
         return json.dumps({"Resources": {"Role": {"Type": "AWS::IAM::Role", "Properties": role}}})
@@ -39969,6 +39969,12 @@ def test_cfn_iam_role_permissions_boundary(cfn, iam):
             assert stack["StackStatus"] in ("CREATE_COMPLETE", "UPDATE_COMPLETE"), stack.get("StackStatusReason")
             role = iam.get_role(RoleName=name)["Role"]
             assert role.get("PermissionsBoundary", {}).get("PermissionsBoundaryArn") == boundary
+            if boundary == second:
+                cfn.update_stack(StackName=stack_name, TemplateBody=template(None, MaxSessionDuration="soon"),
+                                 Capabilities=["CAPABILITY_NAMED_IAM"])
+                assert _wait_stack(cfn, stack_name)["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE"
+                role = iam.get_role(RoleName=name)["Role"]
+                assert role["PermissionsBoundary"]["PermissionsBoundaryArn"] == second
     finally:
         cfn.delete_stack(StackName=stack_name)
         _wait_stack(cfn, stack_name)
