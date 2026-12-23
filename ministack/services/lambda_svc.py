@@ -1549,6 +1549,51 @@ def _is_durable(config: dict) -> bool:
     return bool(dc.get("Enabled") or dc.get("ExecutionTimeout"))
 
 
+def _start_durable_execution(config: dict, name: str, version: str, event) -> tuple[str, dict]:
+    """Start a durable execution for one invocation. Returns its ARN and the event the function gets.
+
+    That event has only the fields the SDK reads (DurableExecutionArn, CheckpointToken,
+    InitialExecutionState). The caller's payload is the input of the EXECUTION operation
+    in the initial state, so the SDK has it on every invocation, including replays."""
+    from ministack.services import lambda_durable
+    try:
+        payload = json.dumps(event) if not isinstance(event, str) else event
+    except (TypeError, ValueError):
+        payload = ""
+    rec = lambda_durable.create_execution_for_invoke(
+        function_arn=_func_arn(name),
+        version=version,
+        input_payload=payload,
+        execution_timeout=(config.get("DurableConfig") or {}).get("ExecutionTimeout"),
+    )
+    arn = rec["DurableExecutionArn"]
+    _durable_ctx.set({"arn": arn, "token": rec["CheckpointToken"], "name": rec["DurableExecutionName"]})
+    return arn, {
+        "DurableExecutionArn": arn,
+        "CheckpointToken": rec["CheckpointToken"],
+        "InitialExecutionState": {
+            "Operations": lambda_durable._serialize_operations(rec["Operations"], for_event=True),
+            "NextMarker": "",
+        },
+    }
+
+
+def _run_durable_async(func: dict, event: dict, durable_arn: str, request_id: str) -> None:
+    """The first invocation of an asynchronous durable execution. Lambda retries a failed one with
+    replay: MaximumRetryAttempts "does not apply to durable executions"
+    (https://docs.aws.amazon.com/lambda/latest/dg/durable-execution-sdk-retries.html)."""
+    from ministack.services import lambda_durable
+    try:
+        started = time.time()
+        result = _execute_function(func, event, request_id)
+        lambda_durable.record_invocation_completed(
+            durable_arn, start_ts=started, request_id=request_id,
+            error=(result.get("body") if result.get("error") else None))
+        _settle_durable_invocation(durable_arn, result)
+    except Exception:
+        logger.exception("Durable async invocation of %s failed", durable_arn)
+
+
 def _settle_durable_invocation(durable_arn: str, result: dict) -> None:
     """Apply one invocation's outcome to its durable execution: PENDING queues
     the next wakeup, SUCCEEDED/FAILED end the execution, and a failed
@@ -2254,6 +2299,15 @@ def _execution_record_for_config(func: dict, config: dict) -> dict:
 
 def _execute_function_with_config_scope(func: dict, event: dict, request_id: str | None = None) -> dict:
     return _run_with_function_config_scope(func, _execute_function, func, event, request_id)
+
+
+def deliver_event(func: dict, event: dict) -> None:
+    """Run one delivery from a source that invokes asynchronously and doesn't read the result.
+    A durable function gets a durable execution; any other runs once, as before."""
+    if _is_durable(func.get("config") or func):
+        invoke_async_with_retry(func, event)
+    else:
+        _execute_function_with_config_scope(func, event)
 
 
 def _function_config_scope_mismatch(config: dict) -> bool:
@@ -3446,67 +3500,16 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
         return dropped
     _invoke_depth.set(depth)
 
-    # If the function has DurableConfig.Enabled, spin up a durable execution
-    # record so the SDK calls (Checkpoint / GetState) inside the function
-    # have a target. The ARN is surfaced back via the X-Amz-Durable-Execution-
-    # Arn response header so callers can wire it to follow-up management ops.
     durable_arn = None
     if _is_durable(exec_config):
         from ministack.services import lambda_durable
-        try:
-            event_payload = json.dumps(event) if not isinstance(event, str) else event
-        except (TypeError, ValueError):
-            event_payload = ""
-        rec = lambda_durable.create_execution_for_invoke(
-            function_arn=_func_arn(name),
-            version=executed_version,
-            input_payload=event_payload,
-            execution_timeout=execution_timeout,
-        )
-        durable_arn = rec["DurableExecutionArn"]
-        _durable_ctx.set({
-            "arn": durable_arn,
-            "token": rec["CheckpointToken"],
-            "name": rec["DurableExecutionName"],
-        })
-        # AWS sends a durable Lambda an event containing ONLY the durable
-        # context fields the SDK reads via `from_json_dict`: DurableExecutionArn,
-        # CheckpointToken, InitialExecutionState. The user's actual payload
-        # lives inside the InitialExecutionState as a synthetic EXECUTION-type
-        # operation (see lambda_durable.create_execution_for_invoke); the SDK
-        # reads it via execution_state.get_input_payload().
-        # We pass back the operations list (with the seeded EXECUTION op) so
-        # the SDK has the input on every invocation, including replays.
-        # Operations are serialized via lambda_durable._serialize_operations.
-        from ministack.services import lambda_durable as _ld
-        event = {
-            "DurableExecutionArn": durable_arn,
-            "CheckpointToken": rec["CheckpointToken"],
-            "InitialExecutionState": {
-                "Operations": _ld._serialize_operations(rec["Operations"], for_event=True),
-                "NextMarker": "",
-            },
-        }
+        durable_arn, event = _start_durable_execution(exec_config, name, executed_version, event)
 
     invocation_id = get_request_id() or new_uuid()
     if invocation_type == "Event" and durable_arn:
-        # Durable async invoke: Lambda retries failed invocations with replay
-        # instead of the async MaximumRetryAttempts loop, which "does not apply
-        # to durable executions" (durable-execution-sdk-retries.html).
-        def _run_durable_async():
-            try:
-                started = time.time()
-                result = _execute_function(exec_record, event, invocation_id)
-                lambda_durable.record_invocation_completed(
-                    durable_arn, start_ts=started, request_id=invocation_id,
-                    error=(result.get("body") if result.get("error") else None))
-                _settle_durable_invocation(durable_arn, result)
-            except Exception:
-                logger.exception("Durable async invocation of %s failed", name)
-
         ctx_snapshot = contextvars.copy_context()
-        threading.Thread(target=ctx_snapshot.run, args=(_run_durable_async,),
-                         daemon=True).start()
+        threading.Thread(target=ctx_snapshot.run, args=(
+            _run_durable_async, exec_record, event, durable_arn, invocation_id), daemon=True).start()
         _durable_ctx.set(None)
         _emit_lambda_metrics(name, duration_ms=0.0, error=False, throttle=False)
         return 202, {"X-Amz-Executed-Version": executed_version,
@@ -3679,8 +3682,11 @@ def _docker_image_for_runtime(runtime: str) -> str | None:
 #
 # Cache key format keeps multi-tenancy isolation + forces cold start on
 # redeploy:
-#   "{account}:{fn_name}:zip:{CodeSha256}"
-#   "{account}:{fn_name}:image:{ImageUri}"
+#   "{account}:{region}:{fn_name}:zip:{CodeSha256}:{Version}"
+#   "{account}:{region}:{fn_name}:image:{ImageUri}:{Version}"
+# The version is part of it because a published version keeps its own
+# configuration: two versions can share code but differ in environment
+# variables, and a container carries the ones it was started with.
 # ---------------------------------------------------------------------------
 
 _warm_pool: dict[str, list[dict]] = {}
@@ -3780,9 +3786,10 @@ def _warm_pool_key(func_name: str, config: dict) -> str:
                               config.get("CodeSha256")], sort_keys=True)
         digest = hashlib.sha256(binding.encode()).hexdigest()
         return f"{acct}:{region}:{func_name}:vpc:{config.get('Version', '$LATEST')}:{digest}"
+    version = config.get("Version") or "$LATEST"
     if config.get("PackageType") == "Image":
-        return f"{acct}:{region}:{func_name}:image:{config.get('ImageUri', '')}"
-    return f"{acct}:{region}:{func_name}:zip:{config.get('CodeSha256', 'nosha')}"
+        return f"{acct}:{region}:{func_name}:image:{config.get('ImageUri', '')}:{version}"
+    return f"{acct}:{region}:{func_name}:zip:{config.get('CodeSha256', 'nosha')}:{version}"
 
 
 def _is_container_running(container) -> bool:
@@ -3943,8 +3950,8 @@ def _pool_clear_all() -> None:
 def _pool_kill_function(account: str, func_name: str, version=None) -> None:
     """Kill every pooled docker container for a function across all qualifiers.
 
-    The pool key is ``{account}:{region}:{func_name}:zip:{CodeSha256}`` (or
-    ``:image:{ImageUri}``). UpdateFunctionConfiguration changes attributes that
+    The pool key is ``{account}:{region}:{func_name}:zip:{CodeSha256}:{Version}``
+    (or ``:image:{ImageUri}:{Version}``). UpdateFunctionConfiguration changes attributes that
     don't show up in the key (Layers / Environment / MemorySize / VpcConfig /
     Architectures / FileSystemConfigs / Runtime / Handler), so the same key
     would otherwise hand back a stale container that was spawned before the
@@ -4066,6 +4073,11 @@ def invoke_async_with_retry(func: dict, event: dict, request_id: str | None = No
         _request_account_id.set(account_id)
         _request_region.set(region)
         fn_name = config.get("FunctionName", "unknown")
+        if _is_durable(config):
+            arn, durable_event = _start_durable_execution(
+                config, fn_name, config.get("Version") or "$LATEST", event)
+            _run_durable_async(func, durable_event, arn, invocation_id)
+            return
         eic = (
             func.get("event_invoke_config")
             or (func.get("event_invoke_configs") or {}).get("$LATEST")
@@ -4377,9 +4389,10 @@ def _docker_cp_dir(container, src_dir: str, dest_dir: str, arcname: str = "."):
         container.put_archive(dest_dir, buf)
 
 
-def _docker_cp_file(container, src_path: str, dest_path: str):
+def _docker_cp_file(container, src_path: str, dest_path: str, base: str = "/"):
     """Copy one local file (symlinks followed) into a container at ``dest_path``, root-owned and
-    world-readable, so an image that runs as a non-root user can read it."""
+    world-readable, so an image that runs as a non-root user can read it. Docker extracts at ``base``,
+    which must be a mounted volume when the root filesystem is read-only."""
     import tarfile
 
     def _readable(info):
@@ -4388,9 +4401,9 @@ def _docker_cp_file(container, src_path: str, dest_path: str):
 
     with io.BytesIO() as buf:
         with tarfile.open(fileobj=buf, mode="w", dereference=True) as tar:
-            tar.add(src_path, arcname=dest_path.lstrip("/"), filter=_readable)
+            tar.add(src_path, arcname=os.path.relpath(dest_path, base), filter=_readable)
         buf.seek(0)
-        container.put_archive("/", buf)
+        container.put_archive(base, buf)
 
 
 # Bare-text body the RIE answers with (HTTP 200) when a run hits the function
