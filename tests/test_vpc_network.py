@@ -120,6 +120,10 @@ def test_invalid_never_widens_rule(bad, caplog):
 @pytest.mark.parametrize("extra, container, reason", [
     ({}, {"privileged": True}, "privileged container one"),
     ({"volumes": [{"name": "sock", "host": {"sourcePath": "/var/run/docker.sock"}}]}, {}, "host volume sock"),
+    # Both spellings at once: the check must read the one the container is built from.
+    ({"volumes": [{"name": "sock", "host": {"sourcePath": ""}, "Host": {"SourcePath": "/"}}]}, {}, "host volume sock"),
+    ({}, {"linuxParameters": {"capabilities": {"add": ["SYS_PTRACE"]}, "Capabilities": {"Add": ["SYS_ADMIN"]}}},
+     "Linux capabilities SYS_ADMIN"),
     ({"pidMode": "host"}, {}, "pidMode host"),
     ({"ipcMode": "host"}, {}, "ipcMode host"),
     ({}, {"linuxParameters": {"capabilities": {"add": ["SYS_PTRACE", "NET_ADMIN"]}}}, "Linux capabilities NET_ADMIN"),
