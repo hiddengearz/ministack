@@ -15690,12 +15690,16 @@ def test_lambda_container_python_ssl_trusts_the_gateway_under_use_ssl(monkeypatc
 
 def test_lambda_trust_files_are_copied_not_mounted_when_ministack_runs_in_docker(monkeypatch, tmp_path):
     """In a container the trust files are docker cp'd, not bind-mounted; a symlink is followed."""
+    import subprocess
     import tarfile
+    import tempfile
 
     real = tmp_path / "real.crt"
-    real.write_text("-----BEGIN CERTIFICATE-----\n")
+    # A real certificate: only the certificates read from the file are handed to a container.
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(tmp_path / "server.key"),
+                    "-out", str(real), "-days", "1", "-subj", "/CN=test"], check=True, capture_output=True)
     (tmp_path / "server.crt").symlink_to(real)
-    (tmp_path / "server.key").write_text("key")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setenv("USE_SSL", "1")
     monkeypatch.setenv("MINISTACK_SSL_CERT", str(tmp_path / "server.crt"))
     monkeypatch.setenv("MINISTACK_SSL_KEY", str(tmp_path / "server.key"))
@@ -17340,3 +17344,280 @@ def test_lambda_memory_size_is_validated_as_on_aws(lam):
         assert raw.update_function_configuration(FunctionName=name, MemorySize=10240)["MemorySize"] == 10240
     finally:
         raw.delete_function(FunctionName=name)
+
+
+# ---------------------------------------------------------------------------
+# Trust files copied into a container must be readable by a non-root user:
+# images commonly set USER to an unprivileged uid, and the CA bundle is written
+# 0600 by mkstemp.
+# ---------------------------------------------------------------------------
+
+
+def test_docker_cp_file_archives_a_private_file_world_readable(tmp_path):
+    import stat
+    import tarfile
+
+    from ministack.services.lambda_svc import _docker_cp_file
+
+    source = tmp_path / "ca-bundle.pem"
+    source.write_text("-----BEGIN CERTIFICATE-----\n")
+    source.chmod(0o600)
+    members = {}
+
+    class _FakeContainer:
+        def put_archive(self, path, data):
+            with tarfile.open(fileobj=data) as tar:
+                members.update({m.name: m for m in tar.getmembers()})
+
+    _docker_cp_file(_FakeContainer(), str(source), "/var/ministack/ca-bundle.pem")
+    member = members["var/ministack/ca-bundle.pem"]
+    assert stat.S_IMODE(member.mode) == 0o644
+    assert (member.uid, member.gid) == (0, 0)
+
+
+def test_lambda_container_is_handed_a_world_readable_copy_of_the_gateway_certificate(monkeypatch, tmp_path):
+    """A bind mount keeps the host file's mode, so the CA file must not be the 0600 server.crt."""
+    import stat
+    import tempfile
+
+    from ministack.services import lambda_svc as lsvc
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.delenv("MINISTACK_SSL_CERT", raising=False)
+    monkeypatch.delenv("MINISTACK_SSL_KEY", raising=False)
+    _rk, _env, mounts = _wire(monkeypatch, USE_SSL="1", MINISTACK_REGION="us-east-1")
+    source = next(m["Source"] for m in mounts if m["Target"] == lsvc._CONTAINER_CA_PATH)
+    assert stat.S_IMODE(os.stat(source).st_mode) == 0o644
+
+
+@pytest.mark.data_plane
+def test_docker_cp_file_is_readable_by_a_non_root_container_user(tmp_path):
+    docker = pytest.importorskip("docker")
+    try:
+        client = docker.from_env()
+        client.ping()
+    except docker.errors.DockerException as exc:
+        pytest.skip(f"Docker daemon unavailable: {exc}")
+    image = "public.ecr.aws/lambda/python:3.12"
+    try:
+        client.images.get(image)
+    except docker.errors.ImageNotFound:
+        client.images.pull(image)
+    from ministack.services.lambda_svc import _docker_cp_file
+
+    source = tmp_path / "ca-bundle.pem"
+    source.write_text("trust me\n")
+    source.chmod(0o600)
+    container = client.containers.create(
+        image, entrypoint=["python3", "-c", "print(open('/var/ministack/ca-bundle.pem').read().strip())"],
+        user="1000:1000", network_mode="none")
+    try:
+        _docker_cp_file(container, str(source), "/var/ministack/ca-bundle.pem")
+        container.start()
+        assert container.wait(timeout=60)["StatusCode"] == 0, container.logs().decode()
+        assert container.logs().decode().strip() == "trust me"
+    finally:
+        container.remove(force=True)
+        client.close()
+
+
+def test_gateway_certificate_file_is_never_handed_to_a_container(monkeypatch, tmp_path, caplog):
+    """No certificate-only copy (a PEM without a certificate, say): skip that trust file and warn,
+    rather than mount or copy the original file, which may carry a private key."""
+    import logging
+    import tempfile
+
+    from ministack.core import tls
+    from ministack.services import lambda_svc as lsvc
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.delenv("MINISTACK_SSL_CERT", raising=False)
+    monkeypatch.delenv("MINISTACK_SSL_KEY", raising=False)
+    monkeypatch.setattr(tls, "public_cert_path", lambda _path: None)
+    monkeypatch.setenv("USE_SSL", "1")
+    cert_path, _key = tls.resolve_tls_material()
+    for copies in (None, []):
+        run_kwargs, container_env, mounts = {}, {}, []
+        with caplog.at_level(logging.WARNING):
+            lsvc._wire_cognito_issuer_host(run_kwargs, container_env, mounts, copies=copies)
+        sources = [m["Source"] for m in mounts] + [source for _target, source in copies or ()]
+        assert cert_path not in sources
+        assert lsvc._CONTAINER_CA_PATH not in [m["Target"] for m in mounts] + [t for t, _s in copies or ()]
+        assert "NODE_EXTRA_CA_CERTS" not in container_env
+    assert "certificate" in caplog.text.lower()
+
+
+
+_SYSTEM_BUNDLE = "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+_ROOTS = b"-----BEGIN CERTIFICATE-----\nROOTS\n-----END CERTIFICATE-----\n"
+
+
+def _tar_of(name, content, mode=0o444):
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        info = tarfile.TarInfo(name)
+        info.size, info.mode = len(content), mode
+        tar.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
+
+
+def _spawn_with_own_ca_env(monkeypatch, tmp_path, env, flags="", links=None):
+    """Spawn an Image function whose own environment is ``env`` against a fake docker.
+
+    The fake image holds the system bundle and the ``links`` symlinks; ``/certs`` is ``tmp_path/certs``
+    when ``flags`` mounts it. Returns (files written, by normalised path), the create kwargs and the cert."""
+    import posixpath
+    import subprocess
+    import tarfile
+    import tempfile
+    from unittest.mock import MagicMock
+
+    from ministack.services import lambda_svc as lsvc
+
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(tmp_path / "server.key"),
+                    "-out", str(tmp_path / "server.crt"), "-days", "1", "-subj", "/CN=gateway"],
+                   check=True, capture_output=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("USE_SSL", "1")
+    monkeypatch.setenv("MINISTACK_SSL_CERT", str(tmp_path / "server.crt"))
+    monkeypatch.setenv("MINISTACK_SSL_KEY", str(tmp_path / "server.key"))
+    monkeypatch.setattr(lsvc, "_is_in_container", True)
+    monkeypatch.setattr(lsvc, "_docker_available", True)
+    monkeypatch.setattr(lsvc, "LAMBDA_DOCKER_FLAGS", flags)
+
+    written, captured = {}, {}
+    links = links or {}
+    container = _mk_container()
+    container.ports = {"8080/tcp": [{"HostPort": "9999"}]}
+
+    def _get_archive(path):
+        path = posixpath.normpath(path)
+        if path in links:
+            return iter([b""]), {"name": posixpath.basename(path), "linkTarget": links[path]}
+        if path == _SYSTEM_BUNDLE:
+            content = _ROOTS
+        elif path.startswith("/certs/") and (tmp_path / "certs" / path[len("/certs/"):]).is_file():
+            content = (tmp_path / "certs" / path[len("/certs/"):]).read_bytes()
+        else:
+            raise RuntimeError(f"Could not find the file {path} in container")
+        return iter([_tar_of(posixpath.basename(path), content)]), {"name": posixpath.basename(path), "linkTarget": ""}
+
+    def _put_archive(path, data):
+        with tarfile.open(fileobj=data) as tar:
+            for member in tar.getmembers():
+                if member.isfile():
+                    target = posixpath.normpath(posixpath.join(path, member.name))
+                    written[target] = (tar.extractfile(member).read(), member.mode)
+
+    container.get_archive.side_effect = _get_archive
+    container.put_archive.side_effect = _put_archive
+
+    def _capture(**kwargs):
+        captured.update(kwargs)
+        return container
+
+    client = MagicMock()
+    client.containers.create = _capture
+    monkeypatch.setattr(lsvc, "_get_docker_client", lambda: client)
+    lsvc._spawn_lambda_container(
+        {"FunctionName": "own-ca-fn", "PackageType": "Image", "ImageUri": "my-repo/my-image:latest",
+         "Timeout": 3, "MemorySize": 128, "Environment": {"Variables": env},
+         "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:own-ca-fn"},
+        None,
+    )
+    return written, captured, (tmp_path / "server.crt").read_bytes()
+
+
+def _outside_ministack_dir(written):
+    return sorted(path for path in written if not path.startswith("/var/ministack/"))
+
+
+def test_a_ca_bundle_the_function_names_is_copied_with_the_gateway_certificate(monkeypatch, tmp_path):
+    """CDK's BucketDeployment sets AWS_CA_BUNDLE to the Lambda image's system bundle. The variable names
+    a MiniStack copy of that bundle with the gateway certificate appended; the image file is not written."""
+    written, captured, cert = _spawn_with_own_ca_env(monkeypatch, tmp_path, {"AWS_CA_BUNDLE": _SYSTEM_BUNDLE})
+    copy = captured["environment"]["AWS_CA_BUNDLE"]
+    assert copy.startswith("/var/ministack/") and copy != _SYSTEM_BUNDLE
+    content, mode = written[copy]
+    assert content.startswith(_ROOTS)
+    assert content.endswith(cert)
+    assert mode == 0o644
+    assert _outside_ministack_dir(written) == []
+
+
+def test_a_ca_file_on_a_host_mount_is_read_never_written(monkeypatch, tmp_path):
+    (tmp_path / "certs").mkdir()
+    (tmp_path / "certs" / "mine.pem").write_bytes(_ROOTS)
+    written, captured, cert = _spawn_with_own_ca_env(
+        monkeypatch, tmp_path, {"AWS_CA_BUNDLE": "/certs/mine.pem"}, flags=f"-v {tmp_path / 'certs'}:/certs")
+    assert _outside_ministack_dir(written) == []
+    assert (tmp_path / "certs" / "mine.pem").read_bytes() == _ROOTS
+    assert written[captured["environment"]["AWS_CA_BUNDLE"]][0] == _ROOTS + cert
+
+
+def test_an_image_symlink_into_a_host_mount_is_never_written_through(monkeypatch, tmp_path):
+    """A symlink in the image that points into a writable host mount must not carry a write to the host."""
+    (tmp_path / "certs").mkdir()
+    (tmp_path / "certs" / "mine.pem").write_bytes(_ROOTS)
+    written, _captured, _cert = _spawn_with_own_ca_env(
+        monkeypatch, tmp_path, {"AWS_CA_BUNDLE": "/etc/ssl/ca.pem"}, flags=f"-v {tmp_path / 'certs'}:/certs",
+        links={"/etc/ssl/ca.pem": "/certs/mine.pem"})
+    assert _outside_ministack_dir(written) == []
+    assert (tmp_path / "certs" / "mine.pem").read_bytes() == _ROOTS
+
+
+def test_a_dot_dot_path_into_a_host_mount_is_never_written(monkeypatch, tmp_path):
+    (tmp_path / "certs").mkdir()
+    (tmp_path / "certs" / "mine.pem").write_bytes(_ROOTS)
+    written, _captured, _cert = _spawn_with_own_ca_env(
+        monkeypatch, tmp_path, {"AWS_CA_BUNDLE": "/etc/../certs/mine.pem"}, flags=f"-v {tmp_path / 'certs'}:/certs")
+    assert _outside_ministack_dir(written) == []
+    assert (tmp_path / "certs" / "mine.pem").read_bytes() == _ROOTS
+
+
+@pytest.mark.data_plane
+def test_gateway_certificate_joins_a_copy_of_an_image_ca_file_read_through_its_symlink(tmp_path):
+    """On a real Lambda image: the copy holds the bundle a symlink names plus the certificate, loads with
+    one more certificate than the bundle has, and the image's own bundle is unchanged."""
+    import subprocess
+    import tarfile
+
+    docker = pytest.importorskip("docker")
+    try:
+        client = docker.from_env()
+        client.ping()
+    except docker.errors.DockerException as exc:
+        pytest.skip(f"Docker daemon unavailable: {exc}")
+    image = "public.ecr.aws/lambda/python:3.12"
+    try:
+        client.images.get(image)
+    except docker.errors.ImageNotFound:
+        client.images.pull(image)
+    from ministack.services.lambda_svc import _copy_ca_file_with_cert
+
+    def read(container, path):
+        chunks, _stat = container.get_archive(path)
+        with tarfile.open(fileobj=io.BytesIO(b"".join(chunks))) as tar:
+            return tar.extractfile(tar.next()).read()
+
+    cert = tmp_path / "gateway.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(tmp_path / "k"),
+                    "-out", str(cert), "-days", "1", "-subj", "/CN=gateway"], check=True, capture_output=True)
+    script = ("import ssl; c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); "
+              "c.load_verify_locations('/var/ministack/copy.pem'); print(c.cert_store_stats()['x509'])")
+    container = client.containers.create(image, entrypoint=["python3", "-c", script], network_mode="none")
+    system = "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+    try:
+        before = read(container, system)
+        _copy_ca_file_with_cert(container, "/etc/pki/tls/certs/ca-bundle.crt", "/var/ministack/copy.pem", str(cert))
+        assert read(container, system) == before
+        assert read(container, "/var/ministack/copy.pem") == before.rstrip(b"\n") + b"\n" + cert.read_bytes()
+        container.start()
+        assert container.wait(timeout=60)["StatusCode"] == 0, container.logs().decode()
+        loaded = int(container.logs().decode().strip())
+    finally:
+        container.remove(force=True)
+        client.close()
+    assert loaded == before.count(b"-----BEGIN CERTIFICATE-----") + 1

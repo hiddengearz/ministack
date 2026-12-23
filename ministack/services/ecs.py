@@ -1841,14 +1841,15 @@ def _register_metadata(task_arn, cluster_arn, td, cdef, launch_type, env,
     else:
         host = "host.docker.internal"
     port = os.environ.get("GATEWAY_PORT") or os.environ.get("EDGE_PORT") or "4566"
-    env["ECS_CONTAINER_METADATA_URI_V4"] = f"http://{host}:{port}/v4/{token}"
+    scheme = "https" if use_ssl_enabled() else "http"
+    env["ECS_CONTAINER_METADATA_URI_V4"] = f"{scheme}://{host}:{port}/v4/{token}"
     if credentials_id and relative:
         # As on AWS: SDKs read it from 169.254.170.2, which the task's holder forwards to us.
         env["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"] = f"/v2/credentials/{credentials_id}"
     elif credentials_id:
-        env["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = f"http://{host}:{port}/v2/credentials/{credentials_id}"
+        env["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = f"{scheme}://{host}:{port}/v2/credentials/{credentials_id}"
         env["AWS_CONTAINER_AUTHORIZATION_TOKEN"] = secrets.token_urlsafe(32)
-    env["AWS_ENDPOINT_URL"] = f"http://{host}:{port}"
+    env["AWS_ENDPOINT_URL"] = f"{scheme}://{host}:{port}"
     # Seeded from the record, not a literal: the task is not RUNNING yet here.
     # Later transitions are pushed by _mark_task_activating/_running/_stopped.
     desired, known, per_container = (
@@ -2652,11 +2653,30 @@ def _load_held_image(docker_client, image, platform, principal_arn=None):
 
 def _run_docker_container(
         docker_client, cdef, run_kwargs, *, refresh_image=False, allow_cached=True,
-        cache_image=None, fallback_image=None, auth_config=None, execution_role=None):
+        cache_image=None, fallback_image=None, auth_config=None, execution_role=None, copies=None):
+    def launch(image):
+        if not copies:
+            return docker_client.containers.run(image, **run_kwargs)
+        # Files to place before the entrypoint runs (the gateway's trust files): create, copy, start.
+        from ministack.services import lambda_svc
+
+        container = docker_client.containers.create(image=image, **run_kwargs)
+        try:
+            for target, source in copies:
+                lambda_svc._docker_cp_file(container, source, target)
+            container.start()
+        except Exception:
+            try:
+                container.remove(force=True, v=True)
+            except Exception:
+                pass
+            raise
+        return container
+
     def run():
         held = _load_held_image(docker_client, cdef["image"], run_kwargs.get("platform"), execution_role)
         if held:
-            return docker_client.containers.run(held, **run_kwargs)
+            return launch(held)
         create_image = cdef["image"]
         if refresh_image:
             try:
@@ -2688,7 +2708,7 @@ def _run_docker_container(
                     break
                 else:
                     raise _ImagePullError(str(exc)) from exc
-        return docker_client.containers.run(create_image, **run_kwargs)
+        return launch(create_image)
 
     container = None
     try:
@@ -2861,6 +2881,11 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             effective_cdef, td, env, port_bindings, ecs_network,
             host_mode, task_id, task_arn, ministack_net_ip, cluster_arn,
         )
+        # Under USE_SSL the container trusts the gateway's certificate, as a Lambda or AgentCore container does.
+        from ministack.services import lambda_svc
+
+        trust_copies = []
+        lambda_svc._wire_cognito_issuer_host(run_kwargs, env, [], copies=trust_copies)
         net_container = holder
         if holder is None and credentials_ip:
             net_container = _start_container_net_holder(
@@ -2888,6 +2913,7 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             fallback_image=cdef["image"] if digest and "@" not in cdef["image"] else None,
             auth_config=_resolve_repository_credentials(cdef) if deployment else None,
             execution_role=td.get("executionRoleArn"),
+            copies=trust_copies,
         )
 
         if not _attach_started_container(

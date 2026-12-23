@@ -4270,11 +4270,17 @@ def _docker_cp_dir(container, src_dir: str, dest_dir: str, arcname: str = "."):
 
 
 def _docker_cp_file(container, src_path: str, dest_path: str):
-    """Copy one local file (symlinks followed) into a container at ``dest_path``."""
+    """Copy one local file (symlinks followed) into a container at ``dest_path``, root-owned and
+    world-readable, so an image that runs as a non-root user can read it."""
     import tarfile
+
+    def _readable(info):
+        info.mode, info.uid, info.gid, info.uname, info.gname = 0o644, 0, 0, "root", "root"
+        return info
+
     with io.BytesIO() as buf:
         with tarfile.open(fileobj=buf, mode="w", dereference=True) as tar:
-            tar.add(src_path, arcname=dest_path.lstrip("/"))
+            tar.add(src_path, arcname=dest_path.lstrip("/"), filter=_readable)
         buf.seek(0)
         container.put_archive("/", buf)
 
@@ -4605,12 +4611,16 @@ def _parse_docker_flags(flags: str) -> dict:
 _CONTAINER_CA_PATH = "/var/ministack/ministack-ca.pem"
 _CONTAINER_BUNDLE_PATH = "/var/ministack/ca-bundle.pem"
 _CONTAINER_TRUSTSTORE_PATH = "/var/ministack/truststore.p12"
+_CONTAINER_CA_VARS = ("NODE_EXTRA_CA_CERTS", "AWS_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE")
 
 
-def _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime="", copies=None):
+def _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime="", copies=None, own_ca=None):
     """Under USE_SSL=1, resolve the Cognito issuer hosts to the gateway and trust its cert.
 
     With ``copies`` (MiniStack in a container) the trust files are listed for docker cp, not bind-mounted.
+    With ``own_ca``, a CA variable the container's own environment already sets is pointed at a MiniStack
+    path instead, and ``(that path, the file it named, certificate file)`` is listed so the caller can
+    write a copy of the named file with the certificate appended once the container exists.
     """
     from ministack.core import tls as _tls
 
@@ -4634,8 +4644,22 @@ def _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime="", cop
         else:
             mounts.append(docker_lib.types.Mount(target, source, type="bind", read_only=True))
 
-    trust(_CONTAINER_CA_PATH, cert_path)
-    container_env.setdefault("NODE_EXTRA_CA_CERTS", _CONTAINER_CA_PATH)
+    # Only a certificate-only copy goes in, never the gateway's own file, which may carry its key.
+    public_cert = _tls.public_cert_path(cert_path)
+    # A CA file the function names itself (CDK's BucketDeployment pins AWS_CA_BUNDLE to the image's
+    # system bundle) is never written: the variable names a MiniStack copy with the certificate added.
+    if public_cert and own_ca is not None:
+        for var in _CONTAINER_CA_VARS:
+            named = container_env.get(var)
+            if named and not named.startswith("/var/ministack/"):
+                target = f"/var/ministack/function-{var.lower().replace('_', '-')}.pem"
+                own_ca.append((target, named, public_cert))
+                container_env[var] = target
+    if public_cert:
+        trust(_CONTAINER_CA_PATH, public_cert)
+        container_env.setdefault("NODE_EXTRA_CA_CERTS", _CONTAINER_CA_PATH)
+    else:
+        logger.warning("No certificate could be read from %s; containers are not given it to trust", cert_path)
     if bundle:
         trust(_CONTAINER_BUNDLE_PATH, bundle)
         for var in ("AWS_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"):
@@ -4650,6 +4674,40 @@ def _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime="", cop
                 "-Djavax.net.ssl.trustStoreType=pkcs12",
                 f"-Djavax.net.ssl.trustStorePassword={_tls.JAVA_TRUSTSTORE_PASSWORD}",
             )))
+
+
+def _copy_ca_file_with_cert(container, source: str, target: str, cert_source: str):
+    """Write ``target`` in a created container: the file at ``source`` there (read through any symlinks)
+    with the PEM in ``cert_source`` appended, root-owned 0644. ``source`` itself is only read."""
+    import posixpath
+    import tarfile
+
+    path = posixpath.normpath(source)
+
+    for _ in range(8):
+        chunks, stat = container.get_archive(path)
+        link = (stat or {}).get("linkTarget") or ""
+        if not link:
+            break
+        path = posixpath.normpath(posixpath.join(posixpath.dirname(path), link))
+    else:
+        raise RuntimeError(f"{source}: too many levels of symbolic links")
+    with tarfile.open(fileobj=io.BytesIO(b"".join(chunks))) as tar:
+        member = tar.next()
+        if member is None or not member.isfile():
+            raise RuntimeError(f"{source} is not a regular file")
+        content = tar.extractfile(member).read()
+    with open(cert_source, "rb") as f:
+        cert = f.read()
+    if cert.strip() not in content:
+        content = (content.rstrip(b"\n") + b"\n" if content.strip() else b"") + cert
+    info = tarfile.TarInfo(target.lstrip("/"))
+    info.size, info.mode, info.mtime = len(content), 0o644, int(time.time())
+    with io.BytesIO() as buf:
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            tar.addfile(info, io.BytesIO(content))
+        buf.seek(0)
+        container.put_archive("/", buf)
 
 
 _host_docker_arch_cache: list = []
@@ -5180,7 +5238,8 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
                 container_env["_MS_INIT_PROBE"] = secrets.token_hex(16)
 
     trust_copies = [] if _running_in_container() else None
-    _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime, trust_copies)
+    own_ca: list = []
+    _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime, trust_copies, own_ca)
 
     if mounts:
         run_kwargs["mounts"] = mounts
@@ -5329,6 +5388,12 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
                 _docker_cp_dir(container, ld, "/opt", arcname=".")
             for target, source in trust_copies or ():
                 _docker_cp_file(container, source, target)
+        for target, source, cert in own_ca:
+            try:
+                _copy_ca_file_with_cert(container, source, target, cert)
+            except Exception as exc:
+                logger.warning("Lambda %s: could not read %s to trust the gateway alongside it: %s",
+                               config.get("FunctionName"), source, exc)
         container.start()
         if s3_host:
             _register_s3_hosts_container(container, s3_host, s3_buckets)

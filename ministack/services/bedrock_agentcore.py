@@ -1915,22 +1915,35 @@ def _container_invocations_url(runtime):
             try:
                 import docker
                 client = _docker_client() or docker.from_env(timeout=60)
+                environment = dict(runtime.get("environmentVariables") or {})
                 run_kwargs = {
-                    "environment": runtime.get("environmentVariables", {}),
+                    "environment": environment,
                     "labels": labels,
                 }
                 network = None
+                address = None
                 try:
                     self_container = client.containers.get(os.environ.get("HOSTNAME", ""))
                     self_container.reload()
                     networks = self_container.attrs["NetworkSettings"]["Networks"]
                     network = next(iter(networks), None)
+                    address = networks[network].get("IPAddress") if network else None
                 except Exception:
                     pass  # MiniStack is running directly on the host.
                 if network:
                     run_kwargs["network"] = network
                 else:
                     run_kwargs["ports"] = {"8080/tcp": ("127.0.0.1", None)}
+                from ministack.core import tls
+                from ministack.services import lambda_svc
+
+                trust_copies = []
+                if tls.use_ssl_enabled():
+                    port = os.environ.get("GATEWAY_PORT") or os.environ.get("EDGE_PORT") or "4566"
+                    environment["AWS_ENDPOINT_URL"] = f"https://{address or 'host.docker.internal'}:{port}"
+                    if not address:
+                        run_kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
+                    lambda_svc._wire_cognito_issuer_host(run_kwargs, environment, [], copies=trust_copies)
                 from ministack.services import ecr
                 run_image = image
                 if ecr._held_image(image) is not None:
@@ -1943,6 +1956,8 @@ def _container_invocations_url(runtime):
                 except docker.errors.ImageNotFound:
                     client.images.pull(run_image)
                     container = client.containers.create(run_image, **run_kwargs)
+                for target, source in trust_copies:
+                    lambda_svc._docker_cp_file(container, source, target)
                 container.start()
                 container.reload()
                 if network:

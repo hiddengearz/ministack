@@ -808,6 +808,17 @@ def test_container_image_invoked_and_removed(monkeypatch):
     assert removed == [True, True]
 
 
+def _healthy(monkeypatch):
+    class Healthy:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+    monkeypatch.setattr(agentcore, "_local_open", lambda *_args, **_kwargs: Healthy())
+
+
 def test_container_joins_ministack_network(monkeypatch):
     started, _ = _fake_docker(monkeypatch, 8080, network="ministack-net")
     class Healthy:
@@ -1380,3 +1391,34 @@ def test_agentcore_memory_arn_from_another_account_is_denied():
         assert owner.list_actors(memoryId=memory["arn"])["actorSummaries"] == []
     finally:
         control.delete_memory(memoryId=memory["id"])
+
+
+def test_container_trusts_the_gateway_under_use_ssl(monkeypatch, tmp_path):
+    """Under USE_SSL the runtime container gets an https AWS_ENDPOINT_URL and the gateway's trust files,
+    copied in world-readable, never the gateway's own certificate file."""
+    import stat
+    import tempfile
+
+    from ministack.services import lambda_svc
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("USE_SSL", "1")
+    monkeypatch.delenv("MINISTACK_SSL_CERT", raising=False)
+    monkeypatch.delenv("MINISTACK_SSL_KEY", raising=False)
+    copied = {}
+    monkeypatch.setattr(lambda_svc, "_docker_cp_file", lambda _c, source, target: copied.__setitem__(target, source))
+    started, _ = _fake_docker(monkeypatch, 8080, network="ministack-net")
+    _healthy(monkeypatch)
+    runtime = _runtime("use_ssl_trust_test")
+    try:
+        agentcore._container_invocations_url(agentcore._runtimes[runtime["agentRuntimeId"]])
+        environment = started[0][1]["environment"]
+        assert environment["AWS_ENDPOINT_URL"].startswith("https://127.0.0.1:")
+        assert environment["NODE_EXTRA_CA_CERTS"] == "/var/ministack/ministack-ca.pem"
+        for var in ("AWS_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"):
+            assert environment[var] == "/var/ministack/ca-bundle.pem"
+        assert set(copied) == {"/var/ministack/ministack-ca.pem", "/var/ministack/ca-bundle.pem"}
+        for source in copied.values():
+            assert stat.S_IMODE(os.stat(source).st_mode) == 0o644, source
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])

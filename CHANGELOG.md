@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **TLS — gateway trust in workload containers** — The generated certificate now covers the advertised host, container addresses and regional S3 names, and the gateway keeps its private key in a private directory. Lambda, ECS and Bedrock AgentCore containers receive readable trust files, and Lambda adds the gateway certificate to a copy of any CA file the function specifies.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
