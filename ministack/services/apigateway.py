@@ -45,6 +45,7 @@ Data plane:
 import asyncio
 import base64
 import codecs
+import http.client
 import json
 import logging
 import os
@@ -54,6 +55,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from ministack.core import aws_hosts
 from ministack.core.arn import ArnParseError, execute_api_arn, execute_api_route_arn, parse_arn
 from ministack.core.concurrency import run_reentrant
 from ministack.core.responses import (
@@ -108,16 +110,61 @@ def _timeout_from_env(env_name: str, default_seconds: float) -> float:
     return parsed if parsed > 0 else float(default_seconds)
 
 
-def _urlopen_sync(request_or_url, timeout_seconds: float):
-    with urllib.request.urlopen(request_or_url, timeout=timeout_seconds) as resp:
+def _urlopen_sync(request_or_url, timeout_seconds: float, context=None):
+    if isinstance(request_or_url, _RestProxyRequest):
+        return _open_rest_proxy(request_or_url, timeout_seconds, context)
+    with urllib.request.urlopen(request_or_url, timeout=timeout_seconds, context=context) as resp:
         return resp.status, dict(resp.headers.items()), resp.read()
 
 
-async def _urlopen_async(request_or_url, timeout_seconds: float):
+class _RestProxyRequest(urllib.request.Request):
+    """REST proxy request without urllib's automatic Connection: close header."""
+
+
+def _open_rest_proxy(request, timeout_seconds, context):
+    target = urllib.parse.urlsplit(request.full_url)
+    if target.scheme == "https":
+        connection = http.client.HTTPSConnection(target.netloc, timeout=timeout_seconds, context=context)
+    elif target.scheme == "http":
+        connection = http.client.HTTPConnection(target.netloc, timeout=timeout_seconds)
+    else:
+        raise ValueError(f"Unsupported integration URI scheme: {target.scheme}")
+    try:
+        connection.request(request.get_method(), request.selector or "/", request.data, dict(request.header_items()))
+        response = connection.getresponse()
+        headers = dict(response.getheaders())
+        if not any(name.lower() == "connection" for name in headers) and not response.will_close:
+            headers["Connection"] = "keep-alive"
+        return response.status, headers, response.read()
+    finally:
+        connection.close()
+
+
+async def _urlopen_async(request_or_url, timeout_seconds: float, context=None):
     """Run a blocking ``urllib`` call on the default thread executor so the
     ASGI event loop stays responsive while upstream / JWKS sockets are in
     flight. Used by the JWKS fetcher and the HTTP_PROXY integration."""
-    return await asyncio.to_thread(_urlopen_sync, request_or_url, timeout_seconds)
+    extra = (context,) if context is not None else ()
+    return await asyncio.to_thread(_urlopen_sync, request_or_url, timeout_seconds, *extra)
+
+
+def _http_proxy_request(url: str, body: bytes, method: str, headers: dict, *, rest=False):
+    """``(request, TLS context)`` for an HTTP proxy integration's backend URL.
+
+    An AWS-owned host is never dialed: one this MiniStack answers (another
+    API's invoke URL, a Function URL) goes to its own gateway, routed there by
+    the Host header; any other raises ``aws_hosts.AwsHostRefused``.
+    """
+    target, host = aws_hosts.gateway_request_target(url)
+    request_cls = _RestProxyRequest if rest else urllib.request.Request
+    req = request_cls(target, data=body or None, method=method)
+    for k, v in headers.items():
+        if k.lower() not in ("host", "content-length"):
+            req.add_header(k, v)
+    if host is None:
+        return req, None
+    req.add_header("Host", host)
+    return req, aws_hosts.gateway_ssl_context() if target.startswith("https:") else None
 
 
 _PROXY_TIMEOUT_SECONDS = _timeout_from_env("MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS", 30.0)
@@ -1286,14 +1333,13 @@ def _apply_request_parameter_mappings(
     *,
     request_headers: dict,
     request_query: dict,
-    request_path: str,
     path_params: dict,
     context_vars: dict,
     stage_vars: dict,
-) -> tuple[dict, dict, str]:
+) -> tuple[dict, dict, str | None]:
     out_headers = dict(request_headers)
     out_query = {k: list(v) if isinstance(v, list) else [str(v)] for k, v in (request_query or {}).items()}
-    out_path = request_path
+    out_path = None
     mappings = integration.get("requestParameters") or {}
 
     for key, value in mappings.items():
@@ -1479,11 +1525,12 @@ async def _handle_execute_in_scope(
             integration,
             request_headers=request_headers,
             request_query=query_params or {},
-            request_path=path,
             path_params=path_params or {},
             context_vars=context_vars,
             stage_vars=stage_vars,
         )
+        if mapped_path is None and route_key == "$default":
+            mapped_path = _encode_http_proxy_path(path)
         response = await _invoke_http_proxy(
             integration,
             mapped_path,
@@ -1491,6 +1538,7 @@ async def _handle_execute_in_scope(
             mapped_headers,
             body,
             mapped_query,
+            path_params=path_params,
         )
     else:
         return 500, {"Content-Type": "application/json"}, json.dumps({"message": f"Unsupported integration type: {integration_type}"}).encode()
@@ -1786,10 +1834,30 @@ async def _invoke_lambda_proxy(
     return status, resp_headers, resp_body
 
 
-async def _invoke_http_proxy(integration, path, method, headers, body, query_params):
+def _encode_http_proxy_path(path: str) -> str:
+    # The HTTP API path decoder leaves %25 escaped. Restore the percent
+    # before quoting without decoding any other escapes a second time.
+    segments = path.replace("%25", "%").split("/")
+    # Preserve path separators and keep dot segments escaped on the wire.
+    return "/".join(
+        "%2E" * len(segment) if segment in (".", "..") else urllib.parse.quote(segment, safe="")
+        for segment in segments
+    )
+
+
+def _expand_http_proxy_path(template: str, path_params: dict) -> str:
+    def substitute(match):
+        value = path_params.get(match[1])
+        return match[0] if value is None else _encode_http_proxy_path(value)
+
+    return re.sub(r"\{([^{}]+)\}", substitute, template)
+
+
+async def _invoke_http_proxy(integration, path, method, headers, body, query_params, *, path_params=None):
     """Forward a request to an HTTP backend."""
     uri = integration.get("integrationUri", "")
-    url = uri.rstrip("/") + path
+    target = urllib.parse.urlsplit(uri)
+    query = target.query
     if query_params:
         pairs = []
         for key, vals in query_params.items():
@@ -1800,15 +1868,18 @@ async def _invoke_http_proxy(integration, path, method, headers, body, query_par
                 pairs.append((key, vals))
         qs = urllib.parse.urlencode(pairs, doseq=True)
         if qs:
-            url = f"{url}?{qs}"
+            query = f"{query}&{qs}" if query else qs
+    if path is None:
+        path = _expand_http_proxy_path(target.path, path_params) if path_params else target.path
+    url = target._replace(path=path, query=query).geturl()
 
-    req = urllib.request.Request(url, data=body or None, method=method)
-    for k, v in headers.items():
-        if k.lower() not in ("host", "content-length"):
-            req.add_header(k, v)
     try:
-        status, resp_headers_raw, resp_body = await _urlopen_async(req, _PROXY_TIMEOUT_SECONDS)
-        resp_headers = {"Content-Type": resp_headers_raw.get("Content-Type", "application/json")}
+        req, context = _http_proxy_request(url, body, method, headers)
+        status, resp_headers_raw, resp_body = await _urlopen_async(req, _PROXY_TIMEOUT_SECONDS, context)
+        resp_headers = {
+            name: value for name, value in resp_headers_raw.items()
+            if name.lower() not in ("connection", "transfer-encoding", "content-length", "server", "date")
+        }
         return status, resp_headers, resp_body
     except urllib.error.HTTPError as e:
         return e.code, {"Content-Type": "application/json"}, e.read()

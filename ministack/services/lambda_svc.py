@@ -9223,11 +9223,16 @@ def _build_function_url_event(
     # first address it was sent, or names the caller.
     event_headers = {k.lower(): v for k, v in headers.items()}
     first_hop = (event_headers.get("x-forwarded-for") or "").split(",", 1)[0].strip()
+    # The REST HTTP proxy forwards its edge TLS and trace headers to the function.
+    rest_gateway = "x-amzn-apigateway-api-id" in event_headers
+    tls_cipher = event_headers.get("x-amzn-tls-cipher-suite") if rest_gateway else None
+    tls_version = event_headers.get("x-amzn-tls-version") if rest_gateway else None
+    forwarded_trace = event_headers.get("x-amzn-trace-id") if rest_gateway else None
     event_headers.update({
         "host": domain_name,
-        "x-amzn-tls-cipher-suite": "TLS_AES_128_GCM_SHA256",
-        "x-amzn-tls-version": "TLSv1.3",
-        "x-amzn-trace-id": trace_root or _function_url_trace_root(),
+        "x-amzn-tls-cipher-suite": tls_cipher or "TLS_AES_128_GCM_SHA256",
+        "x-amzn-tls-version": tls_version or "TLSv1.3",
+        "x-amzn-trace-id": forwarded_trace or trace_root or _function_url_trace_root(),
         "x-forwarded-for": first_hop or source_ip,
         "x-forwarded-port": "443",
         "x-forwarded-proto": "https",

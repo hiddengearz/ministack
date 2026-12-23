@@ -93,7 +93,7 @@ try:
 except ImportError:  # optional: without it, Brotli-only viewers get the uncompressed object
     brotli = None
 
-from ministack.core import node_pool
+from ministack.core import aws_hosts, node_pool
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.concurrency import run_offloop, run_reentrant
 from ministack.core.responses import (
@@ -6067,16 +6067,8 @@ class OriginTimeout(Exception):
 
 
 # An origin addressed by an AWS-owned hostname is refused with 502, so no traffic reaches real AWS.
-_AWS_OWNED_HOST_SUFFIXES = (".amazonaws.com", ".amazonaws.com.cn", ".on.aws", ".api.aws", ".cloudfront.net")
-
-
-def _normalize_origin_host(host: str) -> str:
-    h = (host or "").strip().lower()
-    return h[:-1] if h.endswith(".") else h
-
-
-def _is_aws_owned_host(host: str) -> bool:
-    return any(host == suffix.removeprefix(".") or host.endswith(suffix) for suffix in _AWS_OWNED_HOST_SUFFIXES)
+_normalize_origin_host = aws_hosts.normalize_host
+_is_aws_owned_host = aws_hosts.is_aws_owned_host
 
 
 def _origin_connect_target(origin: dict, viewer_is_https: bool) -> tuple:

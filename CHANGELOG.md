@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **API Gateway — HTTP proxy targets and headers** — REST and HTTP APIs now route emulated AWS hosts through the local gateway and refuse other AWS targets. HTTP APIs expand route variables in the integration URI and forward the full path on the default route, while REST proxies apply header mappings and remap backend response headers.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
