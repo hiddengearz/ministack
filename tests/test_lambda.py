@@ -11614,6 +11614,45 @@ def test_lambda_durable_async_invoke_settles_execution(lam):
         lam.delete_function(FunctionName=fname)
 
 
+def test_lambda_durable_function_started_by_an_event_source(lam, eb):
+    """An event source invokes asynchronously, so it starts a durable execution as an Event
+    invoke does, with the source's event as the execution's input."""
+    import base64 as _b64
+    name = f"durable-rule-{_uuid_mod.uuid4().hex[:8]}"
+    src = ("import json\n"
+           "def handler(e, c):\n"
+           "    op = e['InitialExecutionState']['Operations'][0]\n"
+           "    detail = json.loads(op['ExecutionDetails']['InputPayload'])['detail']\n"
+           "    return {'Status': 'SUCCEEDED', 'Result': json.dumps(detail)}\n")
+    code, _ = _raw_durable("POST", "/2015-03-31/functions", body={
+        "FunctionName": name, "Runtime": "python3.12", "Role": _LAMBDA_ROLE, "Handler": "index.handler",
+        "Code": {"ZipFile": _b64.b64encode(_make_zip(src)).decode()}, "DurableConfig": {"ExecutionTimeout": 60},
+        "Publish": True,
+    })
+    assert code == 201
+    arn = f"arn:aws:lambda:us-east-1:000000000000:function:{name}:1"
+    try:
+        eb.put_rule(Name=name, EventPattern=json.dumps({"source": [name]}))
+        eb.put_targets(Rule=name, Targets=[{"Id": "1", "Arn": arn}])
+        eb.put_events(Entries=[{"Source": name, "DetailType": "t", "Detail": '{"n": 7}'}])
+        runs = []
+        for _ in range(100):
+            _, body = _raw_durable("GET", f"/2025-12-01/functions/{name}/durable-executions?Qualifier=1")
+            runs = body.get("DurableExecutions") or []
+            if runs and runs[0]["Status"] != "RUNNING":
+                break
+            time.sleep(0.1)
+        assert [run["Status"] for run in runs] == ["SUCCEEDED"]
+        assert ":1/" in runs[0]["DurableExecutionArn"]
+        from urllib.parse import quote
+        _, run = _raw_durable("GET", f"/2025-12-01/durable-executions/{quote(runs[0]['DurableExecutionArn'], safe='')}")
+        assert json.loads(run["Result"]) == {"n": 7}
+    finally:
+        eb.remove_targets(Rule=name, Ids=["1"])
+        eb.delete_rule(Name=name)
+        lam.delete_function(FunctionName=name)
+
+
 def test_lambda_durable_resume_runs_the_version_the_execution_started_on():
     """AWS pins a durable execution to the function version it started on,
     so a deploy cannot change a run halfway through. The resume scheduler
