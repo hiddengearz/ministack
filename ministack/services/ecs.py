@@ -192,6 +192,7 @@ def get_state():
     for scoped_key, task in _tasks._data.items():
         t = copy.deepcopy(task)
         t.pop("_docker_ids", None)
+        t.pop("_has_task_volumes", None)
         t.pop("_pause_id", None)
         t.pop("_vpc_eni", None)
         t.pop("_metadata_tokens", None)
@@ -1938,26 +1939,31 @@ def _register_metadata(task_arn, cluster_arn, td, cdef, launch_type, env,
     return token
 
 
-def _docker_binds_from_taskdef(td, cdef):
-    """Translate task-def `volumes` + container `mountPoints` into Docker
-    bind strings. Returns a list (not a dict) so two ECS volume entries
-    sharing the same host SourcePath don't collide on dict-key dedup.
-    """
+def _docker_mounts_from_taskdef(td, cdef, task_id, task_arn):
     vol_src = {}
-    for v in td.get("volumes", []):
+    task_volumes = {}
+    for index, v in enumerate(td.get("volumes", [])):
         name = v.get("Name") or v.get("name")
         if not name:
             continue
         host = v.get("Host") or v.get("host") or {}
         vol_src[name] = host.get("SourcePath") or host.get("sourcePath")
+        if not vol_src[name] and v.keys() <= {"name", "Name", "host", "Host"}:
+            task_volumes[name] = f"ministack-ecs-{task_id}-{index}"
     binds = []
+    mounts = []
     for mp in cdef.get("mountPoints", []):
-        src = vol_src.get(mp.get("sourceVolume"))
+        name = mp.get("sourceVolume")
+        src = vol_src.get(name)
         cp = mp.get("containerPath")
         if src and cp:
             mode = "ro" if mp.get("readOnly", False) else "rw"
             binds.append(f"{src}:{cp}:{mode}")
-    return binds
+        elif name in task_volumes and cp:
+            from docker.types import Mount
+            labels = {**container_reaper.own_labels("ecs"), "com.amazonaws.ecs.task-arn": task_arn}
+            mounts.append(Mount(cp, task_volumes[name], read_only=mp.get("readOnly", False), labels=labels))
+    return binds, mounts
 
 
 def _container_override_for(container_overrides, container_name):
@@ -1988,7 +1994,7 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
     lp = cdef.get("linuxParameters") or cdef.get("LinuxParameters") or {}
     caps = lp.get("Capabilities") or lp.get("capabilities") or {}
     cap_add = caps.get("Add") or caps.get("add") or []
-    binds = _docker_binds_from_taskdef(td, cdef)
+    binds, mounts = _docker_mounts_from_taskdef(td, cdef, task_id, task_arn)
 
     # A task definition's runtimePlatform says which architecture its image is
     # built for, and AWS launches it on that. Docker otherwise picks the host's,
@@ -2026,6 +2032,27 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
         kwargs["user"] = cdef["user"]
     if binds:
         kwargs["volumes"] = binds
+    if mounts:
+        kwargs["mounts"] = mounts
+    if "readonlyRootFilesystem" in cdef:
+        kwargs["read_only"] = cdef["readonlyRootFilesystem"]
+    if cdef.get("workingDirectory"):
+        kwargs["working_dir"] = cdef["workingDirectory"]
+    if cdef.get("memory"):
+        kwargs["mem_limit"] = int(cdef["memory"]) * 1024**2
+    if cdef.get("memoryReservation"):
+        kwargs["mem_reservation"] = int(cdef["memoryReservation"]) * 1024**2
+    if cdef.get("ulimits"):
+        from docker.types import Ulimit
+        kwargs["ulimits"] = [Ulimit(name=u["name"], soft=u["softLimit"], hard=u["hardLimit"])
+                             for u in cdef["ulimits"]]
+    if "initProcessEnabled" in lp:
+        kwargs["init"] = lp["initProcessEnabled"]
+    if lp.get("tmpfs"):
+        kwargs["tmpfs"] = {t["containerPath"]: ",".join([f"size={t['size']}m", *t.get("mountOptions", [])])
+                           for t in lp["tmpfs"]}
+    if drop := caps.get("drop") or caps.get("Drop"):
+        kwargs["cap_drop"] = drop
     if cap_add:
         kwargs["cap_add"] = cap_add
     if td.get("pidMode") == "host":
@@ -2294,6 +2321,71 @@ def _start_awslogs_forwarder(container, cdef, task_id):
     thread.start()
 
 
+def _execution_role_can_read(role_arn, bucket_arn, object_arn):
+    from ministack.app import AUTH
+
+    if not role_arn:
+        return False
+    if not AUTH:
+        return True
+    from ministack.core.iam_evaluator import EvalContext, _gather_role_policies, _permissions_boundary, evaluate
+    from ministack.services import iam
+
+    account = get_account_id()
+    name = role_arn.rsplit("/", 1)[-1]
+    if (iam._roles.get(name) or {}).get("Arn") != role_arn:
+        return False
+    policies = _gather_role_policies(name, account)
+    limits = _permissions_boundary(iam._roles, name, account)
+    for action, resource in (("s3:GetBucketLocation", bucket_arn), ("s3:GetObject", object_arn)):
+        ctx = EvalContext(principal_arn=role_arn, principal_type="AssumedRole", principal_account=account,
+                          action=action, resource_arn=resource, region=get_region())
+        if evaluate(ctx, policies, *limits).decision != "Allow":
+            return False
+    return True
+
+
+def _task_environment_files(task, td, container_overrides):
+    role = (task.get("overrides") or {}).get("executionRoleArn") or td.get("executionRoleArn")
+    files = {}
+    for cdef in td["containerDefinitions"]:
+        override = _container_override_for(container_overrides, cdef["name"])
+        entries = override.get("environmentFiles") or cdef.get("environmentFiles")
+        if entries:
+            files[cdef["name"]] = entries
+    if not files:
+        return {}
+    from ministack.services import s3
+
+    if sum(len(entries) for entries in files.values()) > 10:
+        raise ValueError
+    result = {}
+    for name, entries in files.items():
+        env = {}
+        for entry in entries:
+            arn = parse_arn(entry["value"])
+            bucket, _, key = arn.resource.partition("/")
+            if (entry["type"] != "s3" or arn.service != "s3" or arn.region or arn.account_id
+                    or not bucket or not key.endswith(".env")):
+                raise ValueError
+            if not _execution_role_can_read(role, f"arn:{arn.partition}:s3:::{bucket}", str(arn)):
+                raise PermissionError
+            body = s3._get_object_data_for_caller(bucket, key)
+            if body is None:
+                raise FileNotFoundError
+            for line in body.decode("utf-8").splitlines():
+                if not line.strip() or line.startswith("#"):
+                    continue
+                variable, sep, value = line.partition("=")
+                if not variable or not sep or "\x00" in line:
+                    raise ValueError
+                env.setdefault(variable, value)
+        if task.get("launchType") == "FARGATE":
+            env = {k: v for k, v in env.items() if v}
+        result[name] = env
+    return result
+
+
 class _SecretResolutionError(Exception):
     """A container secret's ``valueFrom`` could not be resolved.
 
@@ -2434,6 +2526,8 @@ def _remove_docker_container(docker_client, container_or_id):
 
 def _cleanup_task_resources(task, docker_client, extra_container=None):
     task_arn = task.get("taskArn", "")
+    if task.get("_has_task_volumes"):
+        docker_client = docker_client or _get_docker()
     with resource_lock("ecs-task", task_arn):
         docker_ids = list((task.get("_docker_ids") or {}).values())
         if task.get("_has_dependencies"):
@@ -2468,6 +2562,8 @@ def _cleanup_task_resources(task, docker_client, extra_container=None):
     for cid in [*net_holder_ids, credentials_container_id]:
         if cid:
             _remove_docker_container(docker_client or _get_docker(), cid)
+    if task.get("_has_task_volumes"):
+        container_reaper.reap_volumes(docker_client, "ecs", labels=[f"com.amazonaws.ecs.task-arn={task_arn}"])
 
 
 # The downward half of the lifecycle, and whether each state raises an event.
@@ -2788,6 +2884,14 @@ def _load_held_image(docker_client, image, platform, principal_arn=None):
     return loaded
 
 
+def _mount_trust_volume(run_kwargs, name, task_arn):
+    """Docker refuses to copy files into a read-only root filesystem, so the trust files go in a volume."""
+    from docker.types import Mount
+
+    labels = {**container_reaper.own_labels("ecs"), "com.amazonaws.ecs.task-arn": task_arn}
+    run_kwargs.setdefault("mounts", []).append(Mount("/var/ministack", name, labels=labels))
+
+
 def _run_docker_container(
         docker_client, cdef, run_kwargs, *, refresh_image=False, allow_cached=True,
         cache_image=None, fallback_image=None, auth_config=None, execution_role=None, copies=None):
@@ -2806,14 +2910,26 @@ def _run_docker_container(
             if test and test[0] in ("CMD", "CMD-SHELL"):
                 kwargs = dict(kwargs, healthcheck={"test": ["NONE"]})
         if not copies:
-            return docker_client.containers.run(image, **kwargs)
+            try:
+                return docker_client.containers.run(image, **kwargs)
+            except Exception:
+                # run() can leave a created container holding the volume if start() fails.
+                if run_kwargs.get("mounts"):
+                    try:
+                        failed = docker_client.containers.get(run_kwargs["name"])
+                        task_label = "com.amazonaws.ecs.task-arn"
+                        if failed.labels.get(task_label) == run_kwargs["labels"][task_label]:
+                            _remove_docker_container(docker_client, failed)
+                    except Exception:
+                        pass
+                raise
         # Files to place before the entrypoint runs (the gateway's trust files): create, copy, start.
         from ministack.services import lambda_svc
 
         container = docker_client.containers.create(image=image, **kwargs)
         try:
             for target, source in copies:
-                lambda_svc._docker_cp_file(container, source, target)
+                lambda_svc._docker_cp_file(container, source, target, "/var/ministack" if run_kwargs.get("read_only") else "/")
             container.start()
         except Exception:
             try:
@@ -2871,16 +2987,17 @@ def _run_docker_container(
             pinned = run_kwargs.pop("platform", None)
             if not pinned:
                 raise
+            detail = type(exc).__name__ if cdef.get("environmentFiles") else exc
             if _is_pull_failure(exc):
                 logger.warning("ECS: pulling %s for %s failed (%s); trying the host architecture",
-                               cdef.get("image"), pinned, exc)
+                               cdef.get("image"), pinned, detail)
             else:
                 logger.warning(
                     "ECS: task definition declares %s but this host cannot "
                     "run it (%s); running %s on the host architecture "
                     "instead. Install a binfmt/qemu handler for real "
                     "cross-architecture execution.",
-                    pinned, exc, cdef.get("image"))
+                    pinned, detail, cdef.get("image"))
             container = run()
 
         pinned = run_kwargs.get("platform")
@@ -2984,6 +3101,16 @@ def _start_task_worker(task, td, container_overrides, docker_client):
     if not _mark_task_activating(task_arn, task):
         return
 
+    try:
+        file_env = _task_environment_files(task, td, container_overrides)
+    except OSError:
+        _fail_task_start(task, docker_client,
+                         "ResourceInitializationError: The task can't download the environment variable files from Amazon S3.")
+        return
+    except Exception:
+        _fail_task_start(task, docker_client, "ResourceInitializationError")
+        return
+
     deployment = _prepare_service_images(task, td, docker_client)
 
     ecs_network = None
@@ -3041,7 +3168,8 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             e["name"]: e["value"]
             for e in container_override.get("environment", [])
         }
-        env = {e["name"]: e["value"] for e in cdef.get("environment", [])}
+        env = file_env.get(cdef["name"], {})
+        env.update({e["name"]: e["value"] for e in cdef.get("environment", [])})
         env.update(_resolve_container_secrets(cdef))
         env.update(env_override)
 
@@ -3058,6 +3186,8 @@ def _start_task_worker(task, td, container_overrides, docker_client):
                     task["containers"][i]["imageDigest"] = digest
         if "command" in container_override:
             effective_cdef["command"] = container_override["command"]
+        if container_override.get("environmentFiles"):
+            effective_cdef["environmentFiles"] = container_override["environmentFiles"]
 
         port_bindings = {}
         if td.get("networkMode") != "awsvpc":
@@ -3091,6 +3221,10 @@ def _start_task_worker(task, td, container_overrides, docker_client):
 
         trust_copies = []
         lambda_svc._wire_cognito_issuer_host(run_kwargs, env, [], copies=trust_copies, isolated=isolated)
+        if trust_copies and run_kwargs.get("read_only"):
+            _mount_trust_volume(run_kwargs, f"ministack-ecs-{task_id}-trust-{i}", task_arn)
+        if run_kwargs.get("mounts"):
+            task["_has_task_volumes"] = True
         hosts_mapped = list(run_kwargs.get("extra_hosts") or {})
         net_container = holder
         if holder is None and credentials_ip:
@@ -3159,6 +3293,10 @@ def _run_task_worker(task, td, container_overrides, docker_client, account_id, r
             logger.warning("ECS: image pull failed for %s: %s", task["taskArn"], exc)
             _fail_task_start(task, docker_client, "CannotPullContainerError: " + str(exc))
         except Exception as exc:
+            if any(c.get("environmentFiles") for c in [*td["containerDefinitions"], *container_overrides]):
+                # Docker diagnostics can include the rejected environment entry.
+                _fail_task_start(task, docker_client, "ResourceInitializationError")
+                return
             logger.warning("ECS: Docker start failed for %s: %s", task["taskArn"], exc)
             _fail_task_start(
                 task, docker_client,
@@ -5387,6 +5525,7 @@ def reset():
                 stop_timeout=2, force=True)
         except Exception:
             pass
+        container_reaper.reap_volumes(docker_client, "ecs")
     _clusters.clear()
     _task_defs.clear()
     _task_def_latest.clear()

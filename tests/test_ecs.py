@@ -5932,6 +5932,24 @@ def test_ecs_lifecycle_restart(lifecycle_task, policy, finish, code):
     _wait_until(lambda: task.describe()["lastStatus"] == "STOPPED")
     assert task.describe()["containers"][0]["exitCode"] == code
     assert task.restarted == ["app"]
+def test_ecs_docker_container_limits():
+    def build(**fields):
+        return ecs_service._build_run_kwargs(
+            {"name": "app", **fields}, {"memory": "512"}, {}, {}, None, False, "1234",
+            "arn:aws:ecs:us-east-1:000000000000:task/c/1234", None, "cluster")
+
+    plain = build()
+    options = build(
+        readonlyRootFilesystem=True, workingDirectory="/work", memory=128, memoryReservation=64,
+        ulimits=[{"name": "nofile", "softLimit": 100, "hardLimit": 200}],
+        linuxParameters={"initProcessEnabled": True, "capabilities": {"drop": ["ALL"]},
+                         "tmpfs": [{"containerPath": "/work", "size": 16, "mountOptions": ["rw", "noexec"]}]})
+    assert options == {**plain, "read_only": True, "working_dir": "/work",
+                       "mem_limit": 128 * 1024**2, "mem_reservation": 64 * 1024**2,
+                       "ulimits": [{"Name": "nofile", "Soft": 100, "Hard": 200}],
+                       "init": True, "cap_drop": ["ALL"], "tmpfs": {"/work": "size=16m,rw,noexec"}}
+    assert not plain.keys() & {"mem_limit", "mem_reservation", "ulimits", "read_only", "working_dir",
+                               "init", "cap_drop", "tmpfs", "mounts", "volumes"}
 
 
 @requires_ecs_docker
@@ -5960,3 +5978,222 @@ def test_ecs_lifecycle_docker_health(ecs):
         ecs.stop_task(cluster=cluster, task=arn)
         ecs.deregister_task_definition(taskDefinition=f"{cluster}:1")
         ecs.delete_cluster(cluster=cluster)
+@pytest.mark.parametrize("read_only", [False, True])
+def test_ecs_trust_files_reach_read_only_container(tmp_path, read_only):
+    import docker
+    client = docker.from_env()
+    cert = tmp_path / "cert.pem"
+    cert.write_text("trusted")
+    arn = "arn:aws:ecs:us-east-1:000000000000:task/c/" + uuid.uuid4().hex
+    cdef = {"name": "app", "image": "alpine:latest", "user": "65534", "readonlyRootFilesystem": read_only,
+            "command": ["cat", "/var/ministack/ca.pem"]}
+    kwargs = ecs_service._build_run_kwargs(cdef, {}, {}, {}, None, False, arn[-12:], arn, None, "c")
+    if read_only:
+        ecs_service._mount_trust_volume(kwargs, "ministack-ecs-trust-" + arn[-12:], arn)
+    container = ecs_service._run_docker_container(
+        client, cdef, kwargs, copies=[("/var/ministack/ca.pem", str(cert))])
+    try:
+        assert container.wait(timeout=30)["StatusCode"] == 0
+        assert container.logs() == b"trusted"
+    finally:
+        container.remove(force=True)
+        ecs_service.container_reaper.reap_volumes(client, "ecs", labels=[f"com.amazonaws.ecs.task-arn={arn}"])
+    assert not client.volumes.list(filters={"label": f"com.amazonaws.ecs.task-arn={arn}"})
+
+
+@requires_ecs_docker
+@pytest.mark.data_plane
+def test_ecs_shared_task_volume(ecs):
+    import docker
+    client = docker.from_env()
+    family = "shared-" + uuid.uuid4().hex[:10]
+    ecs.register_task_definition(
+        family=family, volumes=[{"name": "data", "host": {}}, {"name": "unused"}],
+        containerDefinitions=[
+            {"name": "writer", "image": "alpine:latest", "essential": False,
+             "command": ["sh", "-c", "echo shared >/out/file"],
+             "mountPoints": [{"sourceVolume": "data", "containerPath": "/out"}]},
+            {"name": "reader", "image": "alpine:latest", "command": ["sleep", "60"], "stopTimeout": 2,
+             "mountPoints": [{"sourceVolume": "data", "containerPath": "/in", "readOnly": True}]}])
+    arns = [t["taskArn"] for t in ecs.run_task(taskDefinition=family, count=2)["tasks"]]
+
+    def volumes():
+        return [v for arn in arns for v in client.volumes.list(filters={"label": f"com.amazonaws.ecs.task-arn={arn}"})]
+
+    try:
+        def tasks():
+            return ecs.describe_tasks(tasks=arns)["tasks"]
+        _wait_until(lambda: all(t["lastStatus"] == "RUNNING" for t in tasks()), timeout=30)
+        found = volumes()
+        assert len({v.name for v in found}) == 2
+        for task in tasks():
+            reader = client.containers.get(task["containers"][1]["runtimeId"])
+            mount, = reader.attrs["Mounts"]
+            assert not mount["RW"]
+            volume, = [v for v in found if v.name == mount["Name"]]
+            for label in ("ministack", "ministack.instance", "ministack.boot", "com.amazonaws.ecs.task-arn"):
+                assert volume.attrs["Labels"][label] == reader.labels[label]
+            _wait_until(lambda: reader.exec_run(["cat", "/in/file"]).output == b"shared\n")
+    finally:
+        for arn in arns:
+            ecs.stop_task(task=arn)
+    assert not volumes()
+
+
+@pytest.mark.parametrize("end", ["exit", "failed", "reset", "orphan"])
+def test_ecs_task_volume_cleanup(monkeypatch, end):
+    from unittest.mock import MagicMock
+    from ministack.core import container_reaper
+
+    client = MagicMock()
+    monkeypatch.setattr(ecs_service, "_get_docker", lambda: client)
+    volume = MagicMock()
+    client.volumes.list.return_value = [volume]
+    client.containers.list.return_value = []
+    container = client.containers.run.return_value
+    container.id = "writer"
+    container.status = "exited"
+    container.wait.return_value = {"StatusCode": 0}
+    client.containers.get.side_effect = lambda name: {"writer": container}[name]
+    if end == "failed":
+        def fail_start(image, **kwargs):
+            container.labels = kwargs["labels"]
+            client.containers.get.side_effect = None
+            client.containers.get.return_value = container
+            raise RuntimeError("start failed")
+        client.containers.run.side_effect = fail_start
+    if end == "orphan":
+        container_reaper.reap_abandoned(client)
+    else:
+        ecs_service._register_task_definition({
+            "family": "cleanup", "volumes": [
+                {"name": "data"}, {"name": "efs", "efsVolumeConfiguration": {}},
+                {"name": "docker", "dockerVolumeConfiguration": {}}, {"name": "ebs", "configuredAtLaunch": True},
+                {"name": "bind", "host": {"sourcePath": "/source"}}],
+            "containerDefinitions": [{"name": "writer", "image": "busybox", "mountPoints": [
+                {"sourceVolume": name, "containerPath": "/" + name}
+                for name in ("data", "efs", "docker", "ebs", "bind")]}]})
+        if end == "reset":
+            container.status = "running"
+        response = ecs_service._run_task({"taskDefinition": "cleanup"})
+        arn = json.loads(response[2])["tasks"][0]["taskArn"]
+        if end == "reset":
+            _wait_until(lambda: ecs_service._tasks[arn]["lastStatus"] == "RUNNING")
+            ecs_service.reset()
+        else:
+            _wait_until(lambda: ecs_service._tasks[arn]["lastStatus"] == "STOPPED")
+    _wait_until(lambda: volume.remove.called, timeout=1)
+    filters = client.volumes.list.call_args.kwargs["filters"]
+    assert "ministack=ecs" in filters["label"]
+    assert f"ministack.instance={container_reaper.instance_id()}" in filters["label"]
+    if end == "orphan":
+        assert filters["dangling"]
+        assert f"ministack.boot={container_reaper.own_labels('ecs')['ministack.boot']}" in filters["label"]
+    if end in ("exit", "failed"):
+        assert f"com.amazonaws.ecs.task-arn={arn}" in filters["label"]
+        kwargs = client.containers.run.call_args.kwargs
+        assert kwargs["volumes"] == ["/source:/bind:rw"]
+        assert [mount["Target"] for mount in kwargs["mounts"]] == ["/data"]
+        assert container.remove.called
+
+
+def _env_file(key):
+    return {"type": "s3", "value": f"arn:aws:s3:::ecs-config/{key}"}
+
+
+@pytest.mark.parametrize("launch_type", ["FARGATE", "EC2"])
+def test_ecs_environment_files(monkeypatch, launch_type):
+    from ministack.services import s3
+
+    files = {"first.env": b'#comment=yes\r\n\r\nA=first\nB=1\nC=2\nEMPTY=\nD= "x=y" #literal \\n \n',
+             "last.env": "A=last\nUNICODE=café".encode()}
+    monkeypatch.setattr(s3, "_get_object_data_for_caller", lambda bucket, key: files[key])
+    containers, client = _fake_docker_recorder()
+    monkeypatch.setattr(ecs_service, "_get_docker", lambda: client)
+    ecs_service._register_task_definition({
+        "family": "files", "executionRoleArn": "arn:aws:iam::000000000000:role/exec",
+        "containerDefinitions": [{"name": "app", "image": "busybox",
+                                  "environmentFiles": [_env_file("first.env"), _env_file("last.env")],
+                                  "environment": [{"name": "B", "value": "definition"}]}]})
+    result = ecs_service._run_task({"taskDefinition": "files", "launchType": launch_type,
+                                    "overrides": {"containerOverrides": [{"name": "app", "environment": [
+                                        {"name": "C", "value": "override"}]}]}})
+    arn = json.loads(result[2])["tasks"][0]["taskArn"]
+    try:
+        _wait_until(lambda: ecs_service._tasks[arn]["lastStatus"] in ("RUNNING", "STOPPED"))
+        env = containers.calls[0][1]["environment"]
+        assert env["A"] == "first" and env["B"] == "definition" and env["C"] == "override"
+        assert env["D"] == ' "x=y" #literal \\n ' and env["UNICODE"] == "café"
+        assert "#comment" not in env
+        assert ("EMPTY" not in env) if launch_type == "FARGATE" else env["EMPTY"] == ""
+    finally:
+        ecs_service._stop_task({"task": arn})
+
+
+@pytest.mark.parametrize("case", ["missing", "extension", "encoding", "count", "role"])
+def test_ecs_environment_files_fail_before_first_container(monkeypatch, case, caplog):
+    from ministack.services import s3
+
+    body = {"missing": None, "encoding": b"A=private\xff"}.get(case, b"A=private")
+    monkeypatch.setattr(s3, "_get_object_data_for_caller", lambda bucket, key: body)
+    containers, client = _fake_docker_recorder()
+    monkeypatch.setattr(ecs_service, "_get_docker", lambda: client)
+    ecs_service._register_task_definition({
+        "family": "bad-files", "executionRoleArn": "" if case == "role" else "arn:aws:iam::000000000000:role/exec",
+        "containerDefinitions": [
+            {"name": "first", "image": "busybox", "environmentFiles": [_env_file("ok.env")] * (10 if case == "count" else 0)},
+            {"name": "second", "image": "busybox", "environmentFiles": [
+                _env_file("bad.txt" if case == "extension" else "test.env")]}]})
+    result = ecs_service._run_task({"taskDefinition": "bad-files"})
+    task = ecs_service._tasks[json.loads(result[2])["tasks"][0]["taskArn"]]
+    try:
+        _wait_until(lambda: task["lastStatus"] in ("RUNNING", "STOPPED"))
+        assert not containers.calls
+        assert task["stopCode"] == "TaskFailedToStart"
+        assert task["stoppedReason"].startswith("ResourceInitializationError")
+        assert "private" not in task["stoppedReason"] + caplog.text
+    finally:
+        ecs_service._stop_task({"task": task["taskArn"]})
+
+
+@requires_ecs_docker
+@pytest.mark.auth_contract
+@pytest.mark.data_plane
+def test_ecs_environment_files_execution_role(ecs, iam, s3, iam_user, auth_enabled):
+    name = "ecs-files-" + uuid.uuid4().hex[:12]
+    bucket = f"arn:aws:s3:::{name}"
+    caller = iam_user(policy={"Statement": [{"Effect": "Allow", "Resource": "*",
+                                             "Action": ["ecs:RunTask", "iam:PassRole"]}]}).client("ecs")
+    role = iam.create_role(RoleName=name, AssumeRolePolicyDocument=json.dumps({"Statement": [{
+        "Effect": "Allow", "Principal": {"Service": "ecs-tasks.amazonaws.com"}, "Action": "sts:AssumeRole"}]}))["Role"]
+    s3.create_bucket(Bucket=name)
+    try:
+        s3.put_object(Bucket=name, Key="override.env", Body=b"CONFIG=loaded")
+        ecs.register_task_definition(family=name,
+                                     containerDefinitions=[{
+                                         "name": "app", "image": "alpine:latest",
+                                         "command": ["sh", "-c", 'test "$CONFIG" = loaded'],
+                                         "environmentFiles": [_env_file("missing.env")]}])
+        grants = [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": bucket + "/override.env"},
+                  {"Effect": "Allow", "Action": "s3:GetBucketLocation", "Resource": bucket}]
+        for statements in (grants[:1], grants[1:], grants):
+            iam.put_role_policy(RoleName=name, PolicyName=name, PolicyDocument=json.dumps({"Statement": statements}))
+            arn = caller.run_task(taskDefinition=name, overrides={
+                "executionRoleArn": role["Arn"], "containerOverrides": [
+                    {"name": "app", "environmentFiles": [{"type": "s3", "value": bucket + "/override.env"}]}]
+            })["tasks"][0]["taskArn"]
+            def task():
+                return ecs.describe_tasks(tasks=[arn])["tasks"][0]
+            _wait_until(lambda: task()["lastStatus"] == "STOPPED", timeout=30)
+            stopped = task()
+            if auth_enabled and len(statements) < 2:
+                assert stopped["stopCode"] == "TaskFailedToStart"
+                assert stopped["stoppedReason"].startswith("ResourceInitializationError")
+                assert "runtimeId" not in stopped["containers"][0]
+            else:
+                assert stopped["containers"][0]["exitCode"] == 0
+    finally:
+        s3.delete_object(Bucket=name, Key="override.env")
+        s3.delete_bucket(Bucket=name)
+        iam.delete_role_policy(RoleName=name, PolicyName=name)
+        iam.delete_role(RoleName=name)
