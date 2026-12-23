@@ -3327,6 +3327,32 @@ def test_apigwv1_custom_id_duplicate_rejected_across_regions():
     )
 
 
+@pytest.mark.parametrize("domain", ["execute-api.localhost", "execute-api.us-east-1.amazonaws.com"])
+def test_apigwv1_custom_id_api_answers_on_its_invoke_host(apigw_v1, domain):
+    """A REST API whose id was set with ms-custom-id answers at {restapi_id}.execute-api.<domain>/{stage}/, as one
+    with a generated id does: the id is the host's first label whatever its length or hyphens."""
+    api_id = f"v1-host-{_uuid_mod.uuid4().hex[:8]}"
+    assert apigw_v1.create_rest_api(name=api_id, tags={"ms-custom-id": api_id})["id"] == api_id
+    try:
+        root = next(r for r in apigw_v1.get_resources(restApiId=api_id)["items"] if r["path"] == "/")
+        hello = apigw_v1.create_resource(restApiId=api_id, parentId=root["id"], pathPart="hello")["id"]
+        apigw_v1.put_method(restApiId=api_id, resourceId=hello, httpMethod="POST", authorizationType="NONE")
+        apigw_v1.put_integration(restApiId=api_id, resourceId=hello, httpMethod="POST", type="MOCK",
+                                 requestTemplates={"application/json": '{"statusCode": 200}'})
+        apigw_v1.put_method_response(restApiId=api_id, resourceId=hello, httpMethod="POST", statusCode="200")
+        apigw_v1.put_integration_response(restApiId=api_id, resourceId=hello, httpMethod="POST", statusCode="200",
+                                          responseTemplates={"application/json": '{"from": "custom-id"}'})
+        apigw_v1.create_deployment(restApiId=api_id, stageName="s")
+
+        req = urllib.request.Request(f"http://localhost:{_EXECUTE_PORT}/s/hello", data=b"{}", method="POST",
+                                     headers={"Host": f"{api_id}.{domain}", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read()) == {"from": "custom-id"}
+    finally:
+        apigw_v1.delete_rest_api(restApiId=api_id)
+
+
 def test_apigwv1_custom_id_absent_uses_random(apigw_v1):
     resp = apigw_v1.create_rest_api(name="v1-random")
     # _new_id() returns up to 10 hex chars; trimmed to [:8] in _create_rest_api.
