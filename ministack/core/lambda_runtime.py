@@ -7,6 +7,7 @@ the handler once (cold start) and then handles subsequent invocations without
 re-importing (warm).
 """
 
+import base64
 import hashlib
 import json
 import logging
@@ -1073,6 +1074,103 @@ function patchAwsSdk() {
 
 let handlerFn = null;
 
+// Response streaming as AWS's Node.js runtime client provides it: the `awslambda` global
+// (src/utils/globals.ts) marks a handler with streamifyResponse, HttpResponseStream.from
+// (src/stream/http-response-stream.ts) frames status and headers as a JSON prelude and eight NUL
+// bytes ahead of the first write, and the stream itself (src/stream/response-stream.ts) refuses a
+// content type once written to and JSON-encodes a write that is not a string or bytes.
+const _MS_HANDLER_STREAMING = Symbol.for("aws.lambda.runtime.handler.streaming");
+const _MS_HANDLER_HIGHWATERMARK = Symbol.for("aws.lambda.runtime.handler.streaming.highWaterMark");
+
+function _msInstallAwsLambdaGlobal() {
+  const off = process.env.AWS_LAMBDA_NODEJS_NO_GLOBAL_AWSLAMBDA;
+  if (off === "1" || off === "true") return;
+  globalThis.awslambda = Object.assign({}, globalThis.awslambda, {
+    streamifyResponse: (handler, options) => {
+      handler[_MS_HANDLER_STREAMING] = "response";
+      if (typeof options?.highWaterMark === "number") {
+        handler[_MS_HANDLER_HIGHWATERMARK] = parseInt(String(options.highWaterMark));
+      }
+      return handler;
+    },
+    HttpResponseStream: class HttpResponseStream {
+      static from(underlyingStream, prelude) {
+        underlyingStream.setContentType("application/vnd.awslambda.http-integration-response");
+        const metadataPrelude = JSON.stringify(prelude);
+        underlyingStream._onBeforeFirstWrite = (write) => {
+          write(metadataPrelude);
+          write(new Uint8Array(8));
+        };
+        return underlyingStream;
+      }
+    },
+  });
+}
+
+// The writable a streaming handler gets: what it writes is collected for MiniStack's reply.
+function _msResponseStream(highWaterMark, live) {
+  const { Writable } = require("stream");
+  const chunks = [];
+  let written = false;
+  const stream = new Writable({
+    highWaterMark,
+    write(chunk, encoding, cb) {
+      const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding);
+      chunks.push(data);
+      if (live && data.length) {
+        _realStdoutWrite(JSON.stringify({ status: "chunk", data: data.toString("base64") }) + "\n");
+      }
+      cb();
+    },
+  });
+  const origWrite = stream.write.bind(stream);
+  stream.write = (chunk, encoding, callback) => {
+    let data = chunk;
+    if (typeof chunk !== "string" && !Buffer.isBuffer(chunk) && !(chunk instanceof Uint8Array)) {
+      data = JSON.stringify(chunk);
+    }
+    if (!written && typeof stream._onBeforeFirstWrite === "function") {
+      const prelude = [];
+      stream._onBeforeFirstWrite((ch) => prelude.push(Buffer.from(ch)));
+      data = Buffer.concat([...prelude, Buffer.from(data, typeof encoding === "string" ? encoding : undefined)]);
+      encoding = typeof encoding === "function" ? encoding : undefined;
+    }
+    written = true;
+    return origWrite(data, encoding, callback);
+  };
+  stream.setContentType = (contentType) => {
+    if (written) {
+      throw _msRuntimeError("Runtime.InvalidStreamingOperation", "Cannot set content-type, too late.");
+    }
+  };
+  return { stream, body: () => Buffer.concat(chunks).toString("base64") };
+}
+
+// One streaming invocation, as the runtime's StreamingInvokeProcessor runs it: the handler must
+// return a promise, and the invocation ends when that settles and the stream has finished. A
+// failure after the first write keeps what was written; the runtime sends it with error trailers.
+async function _msInvokeStreaming(event, context, live) {
+  const rs = _msResponseStream(handlerFn[_MS_HANDLER_HIGHWATERMARK], live);
+  try {
+    const result = handlerFn(event, rs.stream, context);
+    if (typeof result !== "object" || result === null || typeof result.then !== "function") {
+      throw new Error("Streaming does not support non-async handlers.");
+    }
+    if (typeof (await result) !== "undefined") console.warn("Streaming handlers ignore return values.");
+    await require("stream").promises.finished(rs.stream);
+  } catch (e) {
+    console.error("Invoke Error", JSON.stringify(_msFormatError(e)));
+    const payload = _msFormatError(e);
+    const taskRoot = process.env.LAMBDA_TASK_ROOT || process.cwd();
+    payload.trace = payload.trace
+      .filter((line) => !line.includes(__filename + ":"))
+      .map((line) => line.replaceAll(taskRoot + "/", "/var/task/"));
+    _msFail(e, { payload, trace: (e && e.stack) || "", stream: rs.body() });
+    return;
+  }
+  _realStdoutWrite(JSON.stringify({ status: "ok", result: null, stream: rs.body() }) + "\n");
+}
+
 // The error document AWS's Node.js runtime client posts (formatError in src/utils/error.ts).
 function _msFormatError(error) {
   try {
@@ -1123,6 +1221,7 @@ rl.on("line", async (line) => {
       process.env.AWS_LAMBDA_FUNCTION_MEMORY_SIZE = String(msg.memory || process.env.AWS_LAMBDA_FUNCTION_MEMORY_SIZE || "128");
       process.env._LAMBDA_FUNCTION_ARN = msg.arn || process.env._LAMBDA_FUNCTION_ARN || "";
       patchAwsSdk();
+      _msInstallAwsLambdaGlobal();
       try {
         const fullPath = path.resolve(code_dir, modPath);
         let mod;
@@ -1261,6 +1360,10 @@ rl.on("line", async (line) => {
       context.succeed = (res) => settle(null, res);
       context.fail = (err) => settle(err || new Error("fail"));
 
+      if (handlerFn[_MS_HANDLER_STREAMING]) {
+        await _msInvokeStreaming(event, context, ctx.live_stream);
+        return;
+      }
       const result = handlerFn(event, context, callback);
       if (result && typeof result.then === "function") {
         // Async/Promise handler
@@ -1604,7 +1707,8 @@ class Worker:
         return "\n".join(lines)
 
     def invoke(self, event, request_id: str, *, trace_id: str | None = None,
-               depth=None, durable: dict | None = None, invoked_function_arn: str | None = None) -> dict:
+               depth=None, durable: dict | None = None, invoked_function_arn: str | None = None,
+               on_chunk=None) -> dict:
         """Run one invocation on this worker.
 
         The per-invocation values travel beside the payload, not inside it:
@@ -1636,6 +1740,7 @@ class Worker:
                     "trace_id": trace_id,
                     "depth": depth,
                     "durable": durable or {},
+                    "live_stream": on_chunk is not None,
                 },
             }
             result_box: list = []
@@ -1645,6 +1750,13 @@ class Worker:
                     self._proc.stdin.write(json.dumps(envelope) + "\n")
                     self._proc.stdin.flush()
                     response_line = self._responses.readline()
+                    while on_chunk is not None and response_line:
+                        response = json.loads(response_line)
+                        if response.get("status") != "chunk":
+                            result_box.append(response)
+                            return
+                        on_chunk(base64.b64decode(response["data"]))
+                        response_line = self._responses.readline()
                     if not response_line:
                         try:
                             returncode = self._proc.wait(timeout=5)
@@ -2670,3 +2782,106 @@ class ContainerWorker(ProvidedWorker):
         if init_timeout is None:
             init_timeout = max(_PROVIDED_INIT_TIMEOUT, float(self.config.get("Timeout", 3)))
         super()._spawn(init_timeout)
+
+
+def _stream_trailer_error(trailers):
+    """Decode the Runtime API error trailers before the emulator discards them."""
+    code = trailers.get("Lambda-Runtime-Function-Error-Type")
+    if not code:
+        return None
+    try:
+        details = json.loads(base64.b64decode(trailers.get("Lambda-Runtime-Function-Error-Body", "")))
+        if isinstance(details, dict):
+            return {**details, "errorType": code}
+    except ValueError:
+        pass
+    return {"errorType": code}
+
+
+class ResponseStreamRelay:
+    """Receive only the streaming response from a pooled Node.js ZIP runtime."""
+
+    def __init__(self, bind_host):
+        import http.client
+        import http.server
+
+        self._lock = threading.Lock()
+        self._ready = threading.Event()
+        self._request_id = self._publish = self._outcome = None
+        self.allowed = set()
+        relay = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                if self.client_address[0] not in relay.allowed:
+                    return self.send_error(403)
+                with relay._lock:
+                    request_id, publish = relay._request_id, relay._publish
+                    if not request_id or self.path != f"/2018-06-01/runtime/invocation/{request_id}/response":
+                        return self.send_error(404)
+                    if (self.headers.get("Lambda-Runtime-Function-Response-Mode") != "streaming"
+                            or self.headers.get("Transfer-Encoding", "").lower() != "chunked"):
+                        return self.send_error(400)
+                    ready = relay._ready
+                    relay._request_id = None
+                try:
+                    body, trailers = self._read_body(publish)
+                except (ValueError, http.client.HTTPException):
+                    return self.send_error(400)
+                with relay._lock:
+                    if relay._ready is not ready:
+                        return self.send_error(400)
+                    relay._outcome = ("stream", body, _stream_trailer_error(trailers))
+                    ready.set()
+                self.send_response(202)
+                self.end_headers()
+
+            def _read_body(self, publish):
+                # The Node client writes the HTTP integration prelude, delimiter
+                # and first payload separately. Deliver them as one SDK event.
+                integration = self.headers.get_content_type() == "application/vnd.awslambda.http-integration-response"
+                pending = bytearray()
+                chunks = []
+                while True:
+                    size = int(self.rfile.readline(8192).split(b";", 1)[0], 16)
+                    if size == 0:
+                        trailers = http.client.parse_headers(self.rfile)
+                        if publish and pending:
+                            publish(bytes(pending))
+                        return b"".join(chunks), trailers
+                    if size < 0:
+                        raise ValueError("Invalid chunk length")
+                    chunk = self.rfile.read(size)
+                    if self.rfile.read(2) != b"\r\n":
+                        raise ValueError("Incomplete chunk")
+                    if not publish:
+                        chunks.append(chunk)
+                    elif integration:
+                        pending.extend(chunk)
+                        end = pending.find(b"\0" * 8)
+                        if end >= 0 and len(pending) > end + 8:
+                            publish(bytes(pending))
+                            pending.clear()
+                            integration = False
+                    else:
+                        publish(chunk)
+
+        self._server = http.server.ThreadingHTTPServer((bind_host, 0), Handler)
+        self.port = self._server.server_port
+        threading.Thread(target=self._server.serve_forever, daemon=True, name="lambda-stream-relay").start()
+
+    def expect_stream(self, request_id, publish):
+        with self._lock:
+            self._ready = threading.Event()
+            self._request_id, self._publish, self._outcome = request_id, publish, None
+
+    def wait(self, timeout):
+        if self._ready.wait(timeout):
+            return self._outcome
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()

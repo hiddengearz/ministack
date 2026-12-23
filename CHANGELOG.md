@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Lambda — Node.js response streaming** — Node.js ZIP handlers using `awslambda.streamifyResponse` now stream writes through Function URLs and `InvokeWithResponseStream` on the local and Docker executors. If the handler fails after writing, clients keep the bytes already sent and `InvokeComplete` reports the error.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
