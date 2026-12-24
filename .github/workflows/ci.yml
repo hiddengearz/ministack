@@ -212,7 +212,7 @@ jobs:
   data-plane:
     name: data plane (docker, ${{ matrix.shard_index }}, ${{ matrix.shard_count }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -246,6 +246,10 @@ jobs:
 
       - name: Install dependencies
         run: uv pip install --system -e ".[test]" -r requirements.txt
+
+      # The VPC tests start MiniStack's own image for their network helper containers.
+      - name: Build the image the VPC tests use
+        run: docker build -q -t ministack:vpc-test .
 
       - name: Validate Docker and create isolated network
         run: |
