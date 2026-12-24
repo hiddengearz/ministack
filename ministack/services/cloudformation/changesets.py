@@ -59,6 +59,7 @@ from .stacks import (
     _create_then_delete_on_failure,
     _deploy_stack_async,
     _diff_resources,
+    _execution_role_error,
     _operation_event,
     _stack_region,
     _stack_region_context,
@@ -604,6 +605,9 @@ def _create_change_set(params):
         return tags_error
 
     stack = _resolve_stack(stack_name)
+    role_arn = _p(params, "RoleARN") or ((stack or {}).get("RoleARN") if cs_type != "CREATE" else "")
+    if error := _execution_role_error(role_arn):
+        return error
     if stack is not None and cs_type != "CREATE":
         # A change set is keyed by the stack's name; an UPDATE set addressed
         # by stack id carries on under the name.
@@ -851,6 +855,8 @@ def _create_change_set(params):
         "_validated": validated,
         "_operation_events": operation_events,
     }
+    if role_arn:
+        change_set["RoleARN"] = role_arn
     _change_sets[cs_id] = change_set
 
     return _xml(200, "CreateChangeSetResponse",
@@ -1028,7 +1034,6 @@ def _execute_change_set(params):
     disable_rollback = (on_stack_failure == "DO_NOTHING"
                         or _p(params, "DisableRollback", "false").lower() == "true")
 
-    cs["ExecutionStatus"] = "EXECUTE_IN_PROGRESS"
     real_stack_name = cs["StackName"]
     stack = _stacks.get(real_stack_name)
     if not stack:
@@ -1036,6 +1041,12 @@ def _execute_change_set(params):
                       f"Stack [{real_stack_name}] does not exist")
 
     stack_id = stack["StackId"]
+    role_arn = cs.get("RoleARN") or stack.get("RoleARN")
+    if error := _execution_role_error(role_arn):
+        return error
+    if role_arn:
+        stack["RoleARN"] = role_arn
+    cs["ExecutionStatus"] = "EXECUTE_IN_PROGRESS"
     template = cs["_template"]
     template_body = cs["_template_body"]
     param_values = cs["_resolved_params"]

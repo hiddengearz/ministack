@@ -72,8 +72,43 @@ def _stack_region_context(stack: dict | None, stack_id: str | None = None):
         set_request_region(previous_region)
 
 
-def _create_stack_task_in_region(coro, stack: dict | None, stack_id: str | None = None):
+def _execution_role_error(role_arn):
+    from ministack.app import AUTH
+    from ministack.services import iam
+
+    from .helpers import _error
+
+    if AUTH and role_arn and not iam.role_trusts_service(role_arn, "cloudformation.amazonaws.com"):
+        return _error("ValidationError", f"Role {role_arn} is invalid or cannot be assumed")
+
+
+async def _run_as_stack_role(coro, role_arn):
+    """Pin only the scheduled task's caller. Worker threads inherit its context."""
+    from ministack.core import iam_evaluator as evaluator
+    from ministack.core.responses import get_account_id
+    from ministack.services import iam, sts
+
+    arn, _ = sts._assumed_role_arn(role_arn, "AWSCloudFormation")
+    key = iam._gen_session_access_key()
+    sts.register_session(key, {"Arn": arn, "SecretAccessKey": iam._gen_secret(),
+                               "SessionToken": iam._gen_session_token()})
+    try:
+        principal = evaluator.resolve_principal(key, get_account_id())
+        evaluator._verified_key.set(key)
+        evaluator._request_caller_arn.set(arn)
+        evaluator._request_policy_keys.set((arn, principal.type, principal.account, principal.keys, {}))
+        await coro
+    finally:
+        sts._sessions.pop(key, None)
+
+
+def _create_stack_task_in_region(coro, stack: dict | None, stack_id: str | None = None, *, role_arn=""):
     """Schedule a stack lifecycle coroutine in the stack's owning region."""
+    from ministack.app import AUTH
+
+    role_arn = role_arn or (stack or {}).get("RoleARN")
+    if AUTH and role_arn:
+        coro = _run_as_stack_role(coro, role_arn)
     with _stack_region_context(stack, stack_id):
         asyncio.get_event_loop().create_task(coro)
 

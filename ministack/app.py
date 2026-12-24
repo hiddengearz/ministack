@@ -381,7 +381,10 @@ _SNS_NAMED_DENIALS = frozenset(f"sns:{a}" for a in (
     "TagResource", "UntagResource", "ListTagsForResource", "GetSubscriptionAttributes", "SetSubscriptionAttributes",
     "Unsubscribe"))
 _PASSES_ROLE = frozenset({"lambda:CreateFunction", "lambda:UpdateFunctionConfiguration",
-                          "scheduler:CreateSchedule", "scheduler:UpdateSchedule"})
+                          "scheduler:CreateSchedule", "scheduler:UpdateSchedule",
+                          "cloudformation:CreateStack", "cloudformation:UpdateStack",
+                          "cloudformation:CreateChangeSet", "cloudformation:DeleteStack",
+                          "cloudformation:RollbackStack", "cloudformation:ContinueUpdateRollback"})
 
 
 def _safe_json(body: bytes):
@@ -3568,6 +3571,13 @@ async def _dispatch_service_request(
                 # Passing an execution role is authorized as iam:PassRole on it (IAM User Guide, PassRole).
                 if service == "lambda":
                     role_arn = _safe_body_field(body, "Role")
+                elif service == "cloudformation":
+                    # CloudFormation gives form fields precedence over the query string.
+                    if "amz-json" in headers.get("content-type", ""):
+                        role_arn = _safe_body_field(body, "RoleARN")
+                    else:
+                        form = parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True)
+                        role_arn = (form.get("RoleARN") or query_params.get("RoleARN") or [""])[0]
                 else:
                     schedule_target = _safe_body_field(body, "Target")
                     role_arn = schedule_target.get("RoleArn") if isinstance(schedule_target, dict) else None
