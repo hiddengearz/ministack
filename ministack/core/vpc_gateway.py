@@ -132,7 +132,7 @@ def _json_request(headers, body):
         return False
     try:
         data = json.loads(body or b"{}")
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     return isinstance(data, dict)
 
@@ -244,6 +244,9 @@ def service_allowed(service, method, path, headers, body, params):
     if not action or (service != "s3" and action.partition(":")[2] not in _operations(service)):
         return False
     region, account = get_region(), get_account_id()
+    if action == "ecr:DescribeRepositories":
+        resources = actions.ecr_repository_arns(body, region, account)
+        return allows(doc, extract_access_key_id(headers, params), [(action, arn) for arn in resources])
     if service in _JSON_RESOURCES:
         resource = _json_resource(service, action.partition(":")[2], body)
     else:

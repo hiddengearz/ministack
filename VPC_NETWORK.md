@@ -58,8 +58,8 @@ These calls need no service listener on the gateway and no routing by a
 workload-supplied identifier. The helper cannot follow redirects. Each
 response frame requires a credit from the gateway and carries at most
 64 KiB. Header parsing, wire bytes, response size and elapsed time are
-bounded. AgentCore allows 30 seconds for headers and up to 100 MiB over
-one hour for an invocation, with a 30-second idle timeout. Lambda uses its function timeout and a
+bounded. AgentCore allows 15 minutes for response headers or the next chunk
+and up to 100 MiB over one hour per invocation. Lambda uses its function timeout and a
 6 MiB response ceiling for buffered calls or 200 MiB for streaming calls.
 A failed AgentCore stream ends without a success frame.
 Commands and file transfers still use Docker exec and copy.
@@ -325,7 +325,8 @@ An unsigned request has `aws:PrincipalAccount` set to `anonymous`.
   does not change the public gateway path.
 * With a policy, Logs and ECR API requests are limited to the operations and
   resource fields in `_JSON_RESOURCES` (`ministack/core/vpc_gateway.py`).
-  Others are refused.
+  ECR also supports `DescribeRepositories`. The policy must allow every
+  named repository, or `*` if no names are supplied. Other operations are refused.
 * A request signed for another region is refused. So is a
   request that repeats a query parameter, except to API Gateway. An S3
   access point needs a policy that allows both the access point and its

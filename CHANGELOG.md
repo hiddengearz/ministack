@@ -23,6 +23,10 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - **IAM** — SQS batch requests and SNS `PublishBatch` now use the same permissions as their single-message operations.
+- **ECR** — IAM and VPC endpoint policies now check each repository named in `DescribeRepositories`. Listing all repositories requires `*`.
+- **AgentCore Code Interpreter** — Each session gets a private 10 GB working disk when Docker supports loop devices. Otherwise sessions share the host disk and log a warning.
+- **Bedrock AgentCore** — `InvokeAgentRuntime` now waits up to 15 minutes for response headers or the next chunk and stops waiting when the caller disconnects.
+- **Bedrock AgentCore** — Runtime sessions retry failed health checks for up to 120 seconds without blocking other sessions. If startup times out, `InvokeAgentRuntime` returns HTTP 424 `RuntimeClientError`.
 - **Lambda — container images in a VPC** — With `MINISTACK_VPC_NETWORK=1`, images can poll the Runtime API at `127.0.0.1:9001` and stream responses without running an emulator on port 8080. Zip functions still use the emulator. When a function declares the host's architecture and exits at startup, the invocation reports the exit and its logs without retrying on the same architecture.
 - **ECR — `GetDownloadUrlForLayer`** — The signed URL now lets clients download one layer with `GET` or check it with `HEAD` without registry credentials. It expires after one hour. Missing layers return `LayersNotFoundException`.
 - **CloudFormation — `AWS::IAM::Role` keeps its `PermissionsBoundary`** — a stack created the role without the boundary, so `GetRole` did not return it and it did not limit the role. Stack create, update and removal now set it as `CreateRole`, `PutRolePermissionsBoundary` and `DeleteRolePermissionsBoundary` do.
