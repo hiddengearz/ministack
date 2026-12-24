@@ -23,6 +23,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - **CloudFormation** — Stack operations now use the associated service role under `AUTH=true` and check `iam:PassRole` when a caller specifies one.
+- **CloudFormation — conditions** — Conditions now resolve `Fn::Join`, `Fn::FindInMap`, `Fn::Sub` and pseudo parameters such as `AWS::Region`. With default parameters, CDK bootstrap attaches `AdministratorAccess` to the execution role instead of an empty policy ARN.
 - **IAM** — Policies with version `2012-10-17` now resolve variables such as session tags in resource ARNs and string and ARN conditions.
 - **IAM** — SQS batch requests and SNS `PublishBatch` now use the same permissions as their single-message operations.
 - **ECR** — IAM and VPC endpoint policies now check each repository named in `DescribeRepositories`. Listing all repositories requires `*`.

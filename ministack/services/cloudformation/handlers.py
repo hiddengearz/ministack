@@ -321,7 +321,7 @@ def _create_stack(params):
         return _error("ValidationError", str(exc))
 
     try:
-        conditions = _evaluate_conditions(template, param_values)
+        conditions = _evaluate_conditions(template, param_values, stack_name)
         validate_template_support(template, conditions, params=param_values)
     except ValueError as exc:
         return _error("ValidationError", str(exc))
@@ -1102,7 +1102,7 @@ def _update_stack(params):
         template = copy.deepcopy(stack["_template"])
     try:
         validate_template_support(
-            template, _evaluate_conditions(template, param_values), params=param_values)
+            template, _evaluate_conditions(template, param_values, stack_name, stack["StackId"]), params=param_values)
     except ValueError as exc:
         return _error("ValidationError", str(exc))
 
@@ -1155,7 +1155,7 @@ def _update_stack(params):
         for k, v in param_values.items()
     ]
     with _stack_region_context(stack, stack_id):
-        stack["_conditions"] = _evaluate_conditions(template, param_values)
+        stack["_conditions"] = _evaluate_conditions(template, param_values, stack_name, stack_id)
 
         _add_event(stack_id, stack_name, stack_name,
                    "AWS::CloudFormation::Stack", "UPDATE_IN_PROGRESS", "User Initiated",

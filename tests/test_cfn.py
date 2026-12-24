@@ -3606,6 +3606,76 @@ def test_cfn_conditions(cfn, s3):
         s3.head_bucket(Bucket="cfn-t04-cond")
 
 
+@pytest.mark.parametrize("value, expected", [
+    ({"Fn::Join": ["", {"Ref": "Empty"}]}, ""),
+    ({"Fn::Join": ["-", {"Ref": "Items"}]}, "a-b"),
+    ({"Fn::Join": ["-", ["prefix", {"Ref": "Stage"}]]}, "prefix-prod"),
+    ({"Fn::FindInMap": ["Stages", {"Ref": "Stage"}, "Name"]}, "production"),
+    ({"Fn::Sub": "prefix-${Stage}"}, "prefix-prod"),
+    ({"Ref": "AWS::Region"}, "us-east-1"),
+    ({"Ref": "AWS::Partition"}, "aws"),
+    ({"Ref": "AWS::StackName"}, "my-stack"),
+    ({"Fn::Sub": "${AWS::StackName}-${AWS::Region}"}, "my-stack-us-east-1"),
+])
+def test_cfn_condition_values(value, expected):
+    from ministack.services.cloudformation.engine import _evaluate_conditions
+
+    template = {
+        "Mappings": {"Stages": {"prod": {"Name": "production"}}},
+        "Conditions": {
+            "Match": {"Fn::Equals": [value, expected]},
+            "Mismatch": {"Fn::Equals": [value, "other"]},
+        },
+    }
+    params = {
+        "Empty": {"Type": "CommaDelimitedList", "Value": ""},
+        "Items": {"Type": "CommaDelimitedList", "Value": " a, b "},
+        "Stage": {"Type": "String", "Value": "prod"},
+    }
+    assert _evaluate_conditions(template, params, "my-stack") == {"Match": True, "Mismatch": False}
+
+
+def test_cfn_bootstrap_role_conditions(cfn, iam):
+    policy = "arn:aws:iam::aws:policy/"
+    supplied = [policy + "ReadOnlyAccess", policy + "PowerUserAccess"]
+
+    def has_items(key):
+        return {"Fn::Not": [{"Fn::Equals": ["", {"Fn::Join": ["", {"Ref": key}]}]}]}
+
+    for inputs, expected in [
+        ({}, [policy + "AdministratorAccess"]),
+        ({"Policies": ", ".join(supplied)}, supplied),
+        ({"TrustedAccounts": "123456789012"}, []),
+    ]:
+        name = f"cfn-bootstrap-{_uuid_mod.uuid4().hex[:8]}"
+        template = {
+            "Parameters": {key: {"Type": "CommaDelimitedList", "Default": ""}
+                           for key in ("Policies", "TrustedAccounts")},
+            "Conditions": {"HasPolicies": has_items("Policies"), "HasTrusted": has_items("TrustedAccounts")},
+            "Resources": {"Role": {"Type": "AWS::IAM::Role", "Properties": {
+                "RoleName": name,
+                "AssumeRolePolicyDocument": {"Version": "2012-10-17", "Statement": [{
+                    "Effect": "Allow", "Principal": {"Service": "cloudformation.amazonaws.com"},
+                    "Action": "sts:AssumeRole",
+                }]},
+                "ManagedPolicyArns": {"Fn::If": [
+                    "HasPolicies", {"Ref": "Policies"},
+                    {"Fn::If": ["HasTrusted", {"Ref": "AWS::NoValue"},
+                                [{"Fn::Sub": "arn:${AWS::Partition}:iam::aws:policy/AdministratorAccess"}]]},
+                ]},
+            }}},
+        }
+        try:
+            cfn.create_stack(StackName=name, TemplateBody=json.dumps(template),
+                             Capabilities=["CAPABILITY_NAMED_IAM"],
+                             Parameters=[{"ParameterKey": k, "ParameterValue": v} for k, v in inputs.items()])
+            assert _wait_stack(cfn, name)["StackStatus"] == "CREATE_COMPLETE"
+            attached = iam.list_attached_role_policies(RoleName=name)["AttachedPolicies"]
+            assert sorted(p["PolicyArn"] for p in attached) == sorted(expected)
+        finally:
+            _delete_cfn_test_stack(cfn, name)
+
+
 def test_cfn_condition_selects_from_comma_delimited_list(cfn):
     """Fn::Select in a condition gives one member of a CommaDelimitedList. An empty member makes the condition false,
     so the stack does not make the resource."""

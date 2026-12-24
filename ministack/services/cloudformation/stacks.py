@@ -493,7 +493,7 @@ async def _roll_back_operation(stack_name: str, stack_id: str, stack: dict,
     previous_tags = operation.get("previous_tags") or []
     imports = operation.get("imports") or {}
     mappings = template.get("Mappings", {})
-    conditions = _evaluate_conditions(template, param_values)
+    conditions = _evaluate_conditions(template, param_values, stack_name, stack_id)
     resources_defs = template.get("Resources", {})
     provisioned_resources = stack.setdefault("_resources", {})
     stack.pop("_failed_operation", None)
@@ -773,7 +773,7 @@ def _validation_errors(resources_defs, ordered, param_values, conditions, mappin
 def change_set_validation_errors(template, param_values, stack_name, stack_id, logical_ids, previous_stack=None):
     """``_validation_errors`` for the resources a change set adds or modifies;
     ``previous_stack`` is the stack an UPDATE change set changes."""
-    conditions = _evaluate_conditions(template, param_values)
+    conditions = _evaluate_conditions(template, param_values, stack_name, stack_id)
     resources_defs = template.get("Resources", {})
     return _validation_errors(resources_defs, [r for r in resources_defs if r in logical_ids], param_values,
                               conditions, template.get("Mappings", {}), stack_name, stack_id, previous_stack)
@@ -864,7 +864,7 @@ async def _deploy_stack_async(stack_name: str, stack_id: str, template: dict,
     validation_scope = stack.pop("_validation_scope", None)
 
     mappings = template.get("Mappings", {})
-    conditions = _evaluate_conditions(template, param_values)
+    conditions = _evaluate_conditions(template, param_values, stack_name, stack_id)
     resources_defs = template.get("Resources", {})
     outputs_defs = template.get("Outputs", {})
 

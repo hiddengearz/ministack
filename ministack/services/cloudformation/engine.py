@@ -595,7 +595,7 @@ def _resolve_parameters(template: dict, provided_params: list[dict],
 # Condition Evaluator
 # ===========================================================================
 
-def _evaluate_conditions(template: dict, params: dict) -> dict:
+def _evaluate_conditions(template: dict, params: dict, stack_name: str = "", stack_id: str = "") -> dict:
     """Evaluate all conditions in the template. Returns {name: bool}."""
     cond_defs = template.get("Conditions", {})
     evaluated: dict[str, bool] = {}
@@ -628,11 +628,14 @@ def _evaluate_conditions(template: dict, params: dict) -> dict:
                 pname = val["Ref"]
                 if pname in params:
                     return params[pname]["Value"]
-                return pname
+                if not pname.startswith("AWS::"):
+                    return pname
             if "Fn::Equals" in val:
                 return _eval(val)
             if "Condition" in val:
                 return _eval(val)
+            if any(fn in val for fn in ("Ref", "Fn::Join", "Fn::FindInMap", "Fn::Sub")):
+                return _resolve_refs(val, {}, params, evaluated, template.get("Mappings", {}), stack_name, stack_id)
             if "Fn::Select" in val:
                 index, items = val["Fn::Select"]
                 index = int(_resolve_cond_value(index))
