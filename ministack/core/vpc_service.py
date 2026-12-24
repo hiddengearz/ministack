@@ -19,7 +19,7 @@ import h11
 
 CHUNK = 65536
 MAX_BODY = 100 * 1024 * 1024
-HEADER_TIMEOUT = 30
+HEADER_TIMEOUT = 900
 
 
 def _forward(length, timeout, limit):
@@ -37,7 +37,7 @@ def _forward(length, timeout, limit):
 
     signal.alarm(timeout + 2)
     with socket.socket() as peer:
-        peer.settimeout(min(timeout, HEADER_TIMEOUT))
+        peer.settimeout(min(timeout, 30))
         try:
             peer.connect(("127.0.0.1", 8080))
         except ConnectionRefusedError:
@@ -91,7 +91,7 @@ def _forward(length, timeout, limit):
 
 
 class Response:
-    def __init__(self, holder, path, body, headers, timeout, limit):
+    def __init__(self, holder, path, body, headers, timeout, limit, *, on_socket=None):
         method = "GET" if body is None else "POST"
         payload = body or b""
         fields = {"Host": "127.0.0.1:8080", "Connection": "close",
@@ -108,6 +108,8 @@ class Response:
         self.sock = getattr(self.stream, "_sock", self.stream)
         self.pending = 0
         try:
+            if on_socket:
+                on_socket(self.sock)
             ready = self._read(1)
             if ready == b"N":
                 raise ConnectionRefusedError("Workload is not listening")

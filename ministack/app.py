@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import nullcontext
 from email.utils import formatdate
 from urllib.parse import parse_qs, quote, unquote, urlencode
 
@@ -3959,22 +3960,28 @@ async def app(scope, receive, send):
     if await _send_if_handled(send, response, receive, head=head_path is not None):
         return
 
-    status, resp_headers, resp_body = await _dispatch_service_request(
-        method, path, headers, body, query_params, request_id
-    )
-    if wants_query_json(headers):
-        params = _routing_params(method, path, headers, body, query_params)
-        status, resp_headers, resp_body = query_json_response(
-            detect_service(method, path, headers, params), params, headers, (status, resp_headers, resp_body))
-    if head_path is not None:
-        status, resp_headers, resp_body = _get_module("s3").format_head_response(
-            head_path, headers, (status, resp_headers, resp_body))
-    from ministack.core.responses import StreamingResponse
+    from ministack.core.iam_actions import agentcore_runtime_route
 
-    if isinstance(resp_body, StreamingResponse):
-        await _send_streaming_response(send, receive, status, resp_headers, resp_body)
-    else:
-        await _send_response(send, status, resp_headers, resp_body, head=head_path is not None)
+    watch = nullcontext()
+    if method == "POST" and (route := agentcore_runtime_route(path)) and route[0] == "invocations":
+        watch = _get_module("bedrock_agentcore").watch_invocation(receive)
+    with watch:
+        status, resp_headers, resp_body = await _dispatch_service_request(
+            method, path, headers, body, query_params, request_id
+        )
+        if wants_query_json(headers):
+            params = _routing_params(method, path, headers, body, query_params)
+            status, resp_headers, resp_body = query_json_response(
+                detect_service(method, path, headers, params), params, headers, (status, resp_headers, resp_body))
+        if head_path is not None:
+            status, resp_headers, resp_body = _get_module("s3").format_head_response(
+                head_path, headers, (status, resp_headers, resp_body))
+        from ministack.core.responses import StreamingResponse
+
+        if isinstance(resp_body, StreamingResponse):
+            await _send_streaming_response(send, receive, status, resp_headers, resp_body)
+        else:
+            await _send_response(send, status, resp_headers, resp_body, head=head_path is not None)
 
 
 # ---------------------------------------------------------------------------
