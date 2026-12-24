@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import datetime
 import io
@@ -7735,6 +7736,149 @@ def _cfn_ptc_template(prefix, upstream_prefix=None):
         props["UpstreamRepositoryPrefix"] = upstream_prefix
     return json.dumps({"Resources": {"Rule": {"Type": "AWS::ECR::PullThroughCacheRule", "Properties": props}},
                        "Outputs": {"Rule": {"Value": {"Ref": "Rule"}}}})
+
+
+def test_cfn_execution_role_task_context():
+    from ministack.app import AUTH
+    from ministack.core import iam_evaluator as evaluator
+    from ministack.core.responses import get_account_id
+    from ministack.services import sts
+    from ministack.services.cloudformation.stacks import _create_stack_task_in_region
+
+    def identity():
+        return evaluator.caller_arn(), evaluator._verified_key.get(), evaluator._request_policy_keys.get()
+
+    async def check():
+        account = get_account_id()
+        request = identity()
+        result = asyncio.get_running_loop().create_future()
+
+        async def operation():
+            result.set_result(await asyncio.to_thread(identity))
+
+        _create_stack_task_in_region(operation(), {"RoleARN": f"arn:aws:iam::{account}:role/path/exec"})
+        assert identity() == request
+        worker = await asyncio.wait_for(result, 5)
+        assert identity() == request
+        if AUTH:
+            arn, key, policy = worker
+            assert arn == f"arn:aws:sts::{account}:assumed-role/exec/AWSCloudFormation"
+            assert policy[:3] == (arn, "AssumedRole", account)
+            assert key and key != request[1] and key not in sts._sessions
+        else:
+            assert worker == request
+
+    asyncio.run(check())
+
+
+@pytest.fixture
+def cfn_execution_role(iam):
+    name = "cfn-" + _uuid_mod.uuid4().hex[:12]
+    trust = {"Statement": [{"Effect": "Allow", "Principal": {"Service": "cloudformation.amazonaws.com"},
+                            "Action": "sts:AssumeRole"}]}
+    arn = iam.create_role(RoleName=name, AssumeRolePolicyDocument=json.dumps(trust))["Role"]["Arn"]
+    try:
+        yield arn
+    finally:
+        iam.delete_role(RoleName=name)
+
+
+@pytest.mark.auth_contract
+@pytest.mark.parametrize("reader", ["role", "caller", "neither"])
+def test_cfn_execution_role_change_set(cfn, iam, iam_user, auth_enabled, cfn_execution_role, reader):
+    arn = cfn_execution_role
+    name = arn.split("/")[-1]
+    sm = make_client("secretsmanager")
+    secret = sm.create_secret(Name="ecr-pullthroughcache/" + name,
+                              SecretString='{"username":"user","accessToken":"token"}')["ARN"]
+    read = {"Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": secret}
+    operate = {"Effect": "Allow", "Action": "cloudformation:*", "Resource": "*"}
+    passed = {"Effect": "Allow", "Action": "iam:PassRole", "Resource": arn,
+              "Condition": {"StringEquals": {"iam:PassedToService": "cloudformation.amazonaws.com"}}}
+    statements = [operate, passed]
+    if reader == "caller":
+        statements.append(read)
+    if reader == "role":
+        iam.put_role_policy(RoleName=name, PolicyName="read", PolicyDocument=json.dumps({"Statement": [read]}))
+    caller = iam_user(policy={"Statement": statements}).client("cloudformation")
+    resources = {"Rule": {"Type": "AWS::ECR::PullThroughCacheRule", "Properties": {
+        "EcrRepositoryPrefix": name, "CredentialArn": secret, "UpstreamRegistry": "docker-hub",
+        "UpstreamRegistryUrl": "registry-1.docker.io"}}}
+    role = {} if reader == "neither" else {"RoleARN": arn}
+    try:
+        caller.create_change_set(StackName=name, ChangeSetName="deploy", ChangeSetType="CREATE",
+                                 TemplateBody=json.dumps({"Resources": resources}), **role)
+        assert _wait_change_set(cfn, name, "deploy")["Status"] == "CREATE_COMPLETE"
+        assert "RoleARN" not in cfn.describe_stacks(StackName=name)["Stacks"][0]
+        caller.execute_change_set(StackName=name, ChangeSetName="deploy")
+        stack = _wait_stack(cfn, name)
+        if auth_enabled and reader != "role":
+            assert stack["StackStatus"] == "ROLLBACK_COMPLETE"
+            assert "The secret is unable to be accessed" in _stack_event_reasons(cfn, name)
+            return
+        assert stack["StackStatus"] == "CREATE_COMPLETE", _stack_event_reasons(cfn, name)
+        assert stack.get("RoleARN") == role.get("RoleARN")
+        later = iam_user(policy={"Statement": [operate]}).client("cloudformation")
+        resources["Second"] = {**resources["Rule"], "Properties": dict(resources["Rule"]["Properties"])}
+        resources["Second"]["Properties"]["EcrRepositoryPrefix"] += "2"
+        later.update_stack(StackName=name, TemplateBody=json.dumps({"Resources": resources}))
+        updated = _wait_stack(cfn, name)
+        assert updated["StackStatus"] == "UPDATE_COMPLETE", _stack_event_reasons(cfn, name)
+        assert updated.get("RoleARN") == role.get("RoleARN")
+        later.delete_stack(StackName=name)
+        assert _wait_stack(cfn, name)["StackStatus"] == "DELETE_COMPLETE"
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+        sm.delete_secret(SecretId=secret, ForceDeleteWithoutRecovery=True)
+        sm.close()
+        if reader == "role":
+            iam.delete_role_policy(RoleName=name, PolicyName="read")
+
+
+@pytest.mark.auth_contract
+def test_cfn_execution_role_update(cfn, cfn_execution_role):
+    name = cfn_execution_role.split("/")[-1]
+    cfn.create_stack(StackName=name, TemplateBody=_cfn_ptc_template(name))
+    try:
+        assert _wait_stack(cfn, name)["StackStatus"] == "CREATE_COMPLETE"
+        template = json.loads(_cfn_ptc_template(name))
+        template["Resources"]["Queue"] = {"Type": "AWS::SQS::Queue"}
+        cfn.create_change_set(StackName=name, ChangeSetName="preview", TemplateBody=json.dumps(template),
+                              RoleARN=cfn_execution_role)
+        assert _wait_change_set(cfn, name, "preview")["Status"] == "CREATE_COMPLETE"
+        assert "RoleARN" not in cfn.describe_stacks(StackName=name)["Stacks"][0]
+        cfn.delete_change_set(StackName=name, ChangeSetName="preview")
+        cfn.update_stack(StackName=name, TemplateBody=json.dumps(template), RoleARN=cfn_execution_role)
+        assert _wait_stack(cfn, name)["RoleARN"] == cfn_execution_role
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+
+
+@pytest.mark.auth_contract
+@pytest.mark.parametrize("problem", ["missing", "trust", "pass"])
+def test_cfn_execution_role_validation(cfn, iam, iam_user, auth_enabled, cfn_execution_role, problem):
+    name = cfn_execution_role.split("/")[-1]
+    if problem == "trust":
+        trust = {"Statement": [{"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"},
+                                "Action": "sts:AssumeRole"}]}
+        iam.update_assume_role_policy(RoleName=name, PolicyDocument=json.dumps(trust))
+    caller = cfn if problem != "pass" else iam_user(policy={"Statement": [
+        {"Effect": "Allow", "Action": "cloudformation:*", "Resource": "*"}]}).client("cloudformation")
+    arn = cfn_execution_role + ("missing" if problem == "missing" else "")
+    args = dict(StackName=name, TemplateBody=_cfn_ptc_template(name), RoleARN=arn)
+    try:
+        if auth_enabled:
+            with pytest.raises(ClientError) as exc:
+                caller.create_stack(**args)
+            error = exc.value.response["Error"]
+            assert error["Code"] == ("AccessDenied" if problem == "pass" else "ValidationError")
+            expected = "iam:PassRole" if problem == "pass" else f"Role {arn} is invalid or cannot be assumed"
+            assert expected in error["Message"]
+        else:
+            caller.create_stack(**args)
+            assert _wait_stack(cfn, name)["RoleARN"] == arn
+    finally:
+        _delete_cfn_test_stack(cfn, name)
 
 
 def test_cfn_ecr_pull_through_cache_rule_lifecycle(cfn, ecr):

@@ -56,6 +56,7 @@ from .stacks import (
     _create_then_delete_on_failure,
     _delete_stack_async,
     _deploy_stack_async,
+    _execution_role_error,
     _roll_back_operation,
     _stack_region_context,
     _stack_tags_changed,
@@ -367,6 +368,10 @@ def _create_stack(params):
         "_resolved_params": param_values,
         "_conditions": conditions,
     }
+    if role_arn := _p(params, "RoleARN"):
+        if error := _execution_role_error(role_arn):
+            return error
+        stack["RoleARN"] = role_arn
     _stacks[stack_name] = stack
     _stack_events[stack_id] = []
 
@@ -481,6 +486,7 @@ def _describe_stacks(params):
 
         caps_xml = "".join(
             f"<member>{_esc(c)}</member>" for c in s.get("Capabilities", []))
+        role_xml = f"<RoleARN>{_esc(s['RoleARN'])}</RoleARN>" if s.get("RoleARN") else ""
         deletion_mode_xml = (f"<DeletionMode>{s['DeletionMode']}</DeletionMode>"
                              if s.get("DeletionMode") else "")
         # A nested stack reports its parent and its root, as AWS does.
@@ -499,7 +505,7 @@ def _describe_stacks(params):
             "<EnableTerminationProtection>"
             f"{str(s.get('EnableTerminationProtection', False)).lower()}"
             "</EnableTerminationProtection>"
-            f"{deletion_mode_xml}"
+            f"{role_xml}{deletion_mode_xml}"
             f"{nesting_xml}"
             f"<Capabilities>{caps_xml}</Capabilities>"
             f"<Parameters>{params_xml}</Parameters>"
@@ -923,6 +929,10 @@ def _delete_stack(params):
     if stack.get("StackStatus") == "DELETE_COMPLETE":
         return _xml(200, "DeleteStackResponse", "")
 
+    role_arn = _p(params, "RoleARN") or stack.get("RoleARN")
+    if error := _execution_role_error(role_arn):
+        return error
+
     if stack.get("EnableTerminationProtection"):
         return _error("ValidationError",
                       f"Stack [{stack['StackId']}] cannot be deleted while "
@@ -982,6 +992,7 @@ def _delete_stack(params):
         _delete_stack_async(stack_name, stack_id, frozenset(retain), force=force),
         stack,
         stack_id,
+        role_arn=role_arn,
     )
 
     return _xml(200, "DeleteStackResponse", "")
@@ -1016,6 +1027,9 @@ def _update_stack(params):
         return _error("ValidationError", "StackName is required")
 
     stack = _resolve_stack(stack_name)
+    role_arn = _p(params, "RoleARN") or (stack or {}).get("RoleARN")
+    if error := _execution_role_error(role_arn):
+        return error
     # A deleted stack is not addressable by name — updating it is "does not
     # exist", not "cannot be updated" (a deployed stack name is free to re-create).
     if not stack or stack.get("StackStatus") == "DELETE_COMPLETE":
@@ -1125,6 +1139,8 @@ def _update_stack(params):
     if stack_policy:
         stack["_stack_policy"] = stack_policy
 
+    if role_arn:
+        stack["RoleARN"] = role_arn
     stack["StackStatus"] = "UPDATE_IN_PROGRESS"
     stack["LastUpdatedTime"] = now_iso()
     stack["_disable_validation"] = _p(params, "DisableValidation", "false").lower() == "true"
@@ -1404,6 +1420,9 @@ def _cancel_update_stack(params):
 def _continue_update_rollback(params):
     stack_name = _p(params, "StackName")
     stack = _resolve_stack(stack_name)
+    role_arn = _p(params, "RoleARN") or (stack or {}).get("RoleARN")
+    if error := _execution_role_error(role_arn):
+        return error
     if not stack or stack.get("StackStatus") == "DELETE_COMPLETE":
         return _error("ValidationError", f"Stack [{stack_name}] does not exist")
     stack_name = stack.get("StackName", stack_name)
@@ -1424,6 +1443,8 @@ def _continue_update_rollback(params):
                       f"Resource(s) [{', '.join(unknown)}] cannot be skipped: only "
                       "resources whose rollback failed can be skipped")
     stack_id = stack["StackId"]
+    if role_arn:
+        stack["RoleARN"] = role_arn
     _create_stack_task_in_region(
         _continue_update_rollback_async(stack_name, stack_id, frozenset(skip)),
         stack,
@@ -1440,12 +1461,14 @@ def _rollback_stack(params):
     to its last known stable state. ``CREATE_FAILED`` has none, so what the
     create made is deleted and the stack ends ``ROLLBACK_COMPLETE``;
     ``UPDATE_FAILED`` goes back to the stack as it was before the update and
-    ends ``UPDATE_ROLLBACK_COMPLETE`` (API_RollbackStack). ``RoleARN`` is
-    accepted and not used."""
+    ends ``UPDATE_ROLLBACK_COMPLETE`` (API_RollbackStack)."""
     stack_name = _p(params, "StackName")
     if not stack_name:
         return _error("ValidationError", "StackName is required")
     stack = _resolve_stack(stack_name)
+    role_arn = _p(params, "RoleARN") or (stack or {}).get("RoleARN")
+    if error := _execution_role_error(role_arn):
+        return error
     if not stack or stack.get("StackStatus") == "DELETE_COMPLETE":
         return _error("ValidationError", f"Stack [{stack_name}] does not exist")
     stack_name = stack.get("StackName", stack_name)
@@ -1477,6 +1500,7 @@ def _rollback_stack(params):
                              reason_override="User Initiated"),
         stack,
         stack_id,
+        role_arn=role_arn,
     )
     return _xml(200, "RollbackStackResponse",
                 f"<RollbackStackResult><StackId>{_esc(stack_id)}</StackId></RollbackStackResult>")
