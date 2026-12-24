@@ -6894,6 +6894,165 @@ def test_query_and_json_services_still_name_their_action(service, headers, body,
     assert extract_iam_action(service, "POST", "/", headers, body, query) == expected
 
 
+class TestPolicyVariables:
+    prefix = "arn:aws:s3:::bucket/"
+    tag = "${AWS:PrincipalTag/orgId}"
+
+    def allowed(self, ctx, version="2012-10-17", **fields):
+        doc = {"Statement": {"Effect": "Allow", "Action": "*", **fields}}
+        if version:
+            doc["Version"] = version
+        return evaluate(ctx, [parse_policy_document(doc)]).decision == "Allow"
+
+    def test_version_and_arn_scope(self):
+        ctx = _ctx(resource=self.prefix + "us-east-1")
+        pattern = self.prefix + "${aws:RequestedRegion}"
+        for version in (None, "2008-10-17"):
+            assert not self.allowed(ctx, version, Resource=pattern)
+            assert self.allowed(_ctx(resource=pattern), version, Resource=pattern)
+            assert not self.allowed(_ctx(resource=pattern), version, Resource=self.prefix + "${*}")
+            assert not self.allowed(ctx, version, Condition={"StringEquals": {
+                "aws:RequestedRegion": "${aws:RequestedRegion}"}})
+        assert not self.allowed(ctx, Resource="arn:aws:s3::${aws:PrincipalAccount}:*")
+        assert self.allowed(ctx, Resource=pattern)
+        assert not self.allowed(ctx, NotResource=pattern)
+
+    def test_unresolved_arns_and_defaults(self):
+        pattern = self.prefix + self.tag
+        ctx = _ctx(resource=pattern)
+        assert not self.allowed(ctx, Resource=pattern)
+        assert self.allowed(ctx, NotResource=pattern)
+        ctx.tag_keys = ["team"]
+        ctx.resource_arn = self.prefix + "team"
+        assert not self.allowed(ctx, Resource=self.prefix + "${aws:TagKeys}")
+        assert self.allowed(ctx, Resource=self.prefix + "${missing, 'team'}")
+        ctx.request_tags = {"Team": "team"}
+        assert self.allowed(ctx, Resource=self.prefix + "${aws:RequestTag/TEAM, 'other'}")
+
+    @pytest.mark.parametrize("field", ["Resource", "StringLike"])
+    def test_literal_values(self, field):
+        from ministack.core.iam_evaluator import _FNMATCH_CACHE
+
+        ctx = _ctx()
+        ctx.principal_keys["aws:principaltag/orgid"] = "*?${aws:RequestedRegion}"
+        pattern = self.tag + "/${*}${?}${$}/*"
+
+        def matches(path):
+            ctx.resource_arn = self.prefix + path
+            ctx.service_context["s3:prefix"] = path
+            if field == "Resource":
+                return self.allowed(ctx, Resource=self.prefix + pattern)
+            return self.allowed(ctx, Condition={"StringLike": {"s3:prefix": pattern}})
+
+        assert matches("*?${aws:RequestedRegion}/*?$/file")
+        assert not matches("other?${aws:RequestedRegion}/*?$/file")
+        assert not matches("*x${aws:RequestedRegion}/*?$/file")
+        assert not matches("*?us-east-1/*?$/file")
+        assert not matches("*?${aws:RequestedRegion}/abc?$/file")
+        assert not matches("*?${aws:RequestedRegion}/*x$/file")
+        assert not any("*?${aws:RequestedRegion}" in key for key, _ in _FNMATCH_CACHE)
+
+    def test_condition_operators(self):
+        ctx = _ctx()
+        ctx.service_context["key"] = self.tag
+
+        def matches(op, value):
+            return self.allowed(ctx, Condition={op: {"key": value}})
+
+        for op in ("StringEquals", "StringLike", "ArnLike", "ArnEquals"):
+            assert not matches(op, self.tag)
+            assert matches(op.replace("Equals", "NotEquals").replace("Like", "NotLike"), self.tag)
+        ctx.service_context["key"] = "12"
+        ctx.principal_keys["aws:principaltag/orgid"] = "12"
+        assert not matches("NumericEquals", self.tag)
+        assert matches("StringEquals", self.tag)
+        assert matches("StringEquals", "${missing, '12'}")
+        assert not matches("StringNotEquals", ["${missing}", self.tag])
+        assert matches("ForAnyValue:ArnLikeIfExists", ["${missing}", self.tag])
+
+    def test_trust_policy_variables(self):
+        from ministack.services.eventbridge import _events_may_assume
+
+        trust = {"Statement": {
+            "Effect": "Allow", "Principal": "*", "Action": "sts:AssumeRole",
+            "Condition": {"StringEquals": {"aws:PrincipalArn": "${aws:PrincipalArn}"}},
+        }}
+        for enabled in (False, True):
+            if enabled:
+                trust["Version"] = "2012-10-17"
+            assert evaluate_trust_policy(trust, _ctx().principal_arn) is enabled
+            assert _events_may_assume({"AssumeRolePolicyDocument": json.dumps(trust)}, {}) is enabled
+
+    def test_iot_substitution_is_final(self):
+        from ministack.services.iot import _parsed_iot_policy
+
+        doc = {"Version": "2012-10-17", "Statement": {
+            "Effect": "Allow", "Action": "*", "Resource": self.prefix + "${iot:ClientId}",
+        }}
+        ctx = _ctx(resource=self.prefix + "us-east-1")
+        policies = [_parsed_iot_policy(json.dumps(doc), (("iot:clientid", "${aws:RequestedRegion}"),))]
+        assert evaluate(ctx, policies).decision == "ImplicitDeny"
+        doc["Statement"]["Resource"] = self.prefix + "${aws:RequestedRegion}"
+        assert evaluate(ctx, [parse_policy_document(doc)]).decision == "Allow"
+
+    def test_resource_policy_and_limits(self):
+        from ministack.core.iam_evaluator import evaluate_resource_policy
+        from ministack.core.vpc_gateway import allows
+        from ministack.services.eventbridge import _bus_policy_document
+
+        ctx = _ctx(resource=self.prefix + "us-east-1")
+        doc = {"Version": "2012-10-17", "Statement": {
+            "Effect": "Allow", "Principal": "*", "Action": "*",
+            "Resource": self.prefix + "${aws:RequestedRegion}",
+        }}
+        assert evaluate_resource_policy(doc, ctx).decision == "Allow"
+        policies = [parse_policy_document(doc)]
+        assert evaluate(ctx, policies, policies, policies).decision == "Allow"
+
+        assert evaluate_resource_policy(_bus_policy_document(doc), ctx).decision == "Allow"
+        legacy = {"Statement": doc["Statement"]}
+        assert evaluate_resource_policy(_bus_policy_document(legacy), ctx).decision == "ImplicitDeny"
+        doc["Statement"]["Resource"] = self.prefix + "${aws:PrincipalAccount}"
+        assert allows(doc, "", [(ctx.action, self.prefix + "anonymous")])
+
+
+@pytest.mark.auth_contract
+def test_session_tag_policy_variable(iam, iam_user, s3, auth_enabled):
+    import uuid
+
+    name = "tag-" + uuid.uuid4().hex
+    actions = ["sts:AssumeRole", "sts:TagSession"]
+    user = iam_user(policy={"Statement": {"Effect": "Allow", "Action": actions, "Resource": "*"}})
+    trust = {"Statement": {"Effect": "Allow", "Principal": {"AWS": user.arn}, "Action": actions}}
+    with contextlib.ExitStack() as cleanup:
+        role = iam.create_role(RoleName=name, AssumeRolePolicyDocument=json.dumps(trust))["Role"]
+        cleanup.callback(iam.delete_role, RoleName=name)
+        policy = {"Version": "2012-10-17", "Statement": {
+            "Effect": "Allow", "Action": "s3:GetObject",
+            "Resource": f"arn:aws:s3:::{name}/orgs/" + "${aws:PrincipalTag/orgId}/*",
+        }}
+        iam.put_role_policy(RoleName=name, PolicyName=name, PolicyDocument=json.dumps(policy))
+        cleanup.callback(iam.delete_role_policy, RoleName=name, PolicyName=name)
+        s3.create_bucket(Bucket=name)
+        cleanup.callback(s3.delete_bucket, Bucket=name)
+        for key in ("orgs/a/file", "orgs/b/file"):
+            s3.put_object(Bucket=name, Key=key, Body=b"ok")
+            cleanup.callback(s3.delete_object, Bucket=name, Key=key)
+        for tagged in (True, False):
+            tags = {"Tags": [{"Key": "orgId", "Value": "a"}]} if tagged else {}
+            creds = user.client("sts").assume_role(
+                RoleArn=role["Arn"], RoleSessionName=name, **tags)["Credentials"]
+            client = _contract_client("s3", creds["AccessKeyId"], creds["SecretAccessKey"], creds["SessionToken"])
+            cleanup.callback(client.close)
+            for key in ("orgs/a/file", "orgs/b/file"):
+                if auth_enabled and (not tagged or key == "orgs/b/file"):
+                    with pytest.raises(ClientError) as exc:
+                        client.get_object(Bucket=name, Key=key)
+                    assert exc.value.response["Error"]["Code"] == "AccessDenied"
+                else:
+                    assert client.get_object(Bucket=name, Key=key)["Body"].read() == b"ok"
+
+
 @pytest.mark.parametrize("service, operation, action", [
     ("sqs", "SendMessageBatch", "sqs:SendMessage"),
     ("sqs", "DeleteMessageBatch", "sqs:DeleteMessage"),

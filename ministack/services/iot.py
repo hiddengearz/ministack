@@ -9100,7 +9100,7 @@ def _parsed_iot_policy(document: str, context: tuple) -> list:
         value = values.get(match.group(1).lower())
         return match.group(0) if value is None else json.dumps(value)[1:-1]
 
-    return parse_policy_document(_POLICY_VARIABLE_RE.sub(substitute, document))
+    return parse_policy_document(_POLICY_VARIABLE_RE.sub(substitute, document), expand_variables=False)
 
 
 @functools.lru_cache(maxsize=256)

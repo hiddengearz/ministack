@@ -45,6 +45,7 @@ class ParsedStatement:
     resources: list[str] = field(default_factory=list)
     not_resources: list[str] = field(default_factory=list)
     conditions: dict = field(default_factory=dict)
+    variables: bool = False
 
 
 @dataclass
@@ -98,18 +99,20 @@ class AuthError:
 _FNMATCH_CACHE: dict[tuple[str, bool], re.Pattern] = {}
 
 
+def _wildcard_regex(pattern: str) -> str:
+    return re.escape(pattern).replace(r"\*", ".*").replace(r"\?", ".")
+
+
 def _fnmatch_compile(pattern: str, ignore_case: bool) -> re.Pattern:
     key = (pattern.lower() if ignore_case else pattern, ignore_case)
     compiled = _FNMATCH_CACHE.get(key)
     if compiled is None:
-        regex = ""
-        for ch in key[0]:
-            if ch == "*":
-                regex += ".*"
-            elif ch == "?":
-                regex += "."
-            else:
-                regex += re.escape(ch)
+        # Unexpanded variables in older policies are literal, including ${*}.
+        if "${" in key[0] and not ignore_case:
+            regex = "".join(re.escape(part) if i % 2 else _wildcard_regex(part)
+                            for i, part in enumerate(re.split(r"(\$\{[^{}]*\})", key[0])))
+        else:
+            regex = _wildcard_regex(key[0])
         compiled = re.compile(f"^{regex}$", re.IGNORECASE if ignore_case else 0)
         if len(_FNMATCH_CACHE) < 4096:
             _FNMATCH_CACHE[key] = compiled
@@ -126,13 +129,15 @@ def fnmatch_iam(value: str, pattern: str) -> bool:
     return _fnmatch_compile(pattern, True).match(value) is not None
 
 
-def fnmatch_iam_cs(value: str, pattern: str) -> bool:
+def fnmatch_iam_cs(value: str, pattern: str | re.Pattern) -> bool:
     """Case-sensitive IAM wildcard match, for Resource/NotResource, StringLike
     and the Arn operators: "In the Resource element, the IAM user name is case
     sensitive" (reference_policies_elements_resource), "Case-sensitive matching"
     for StringLike and "Case-sensitive matching of the ARN" for ArnEquals/ArnLike
     (reference_policies_elements_condition_operators).
     """
+    if isinstance(pattern, re.Pattern):
+        return pattern.fullmatch(value) is not None
     if pattern == "*":
         return True
     return _fnmatch_compile(pattern, False).match(value) is not None
@@ -151,12 +156,50 @@ def _action_matches(request_action: str, actions: list[str],
     return True
 
 
-def _resource_matches(resource_arn: str, resources: list[str],
-                      not_resources: list[str]) -> bool:
-    if resources:
-        return any(fnmatch_iam_cs(resource_arn, p) for p in resources)
-    if not_resources:
-        return not any(fnmatch_iam_cs(resource_arn, p) for p in not_resources)
+_VARIABLE = re.compile(r"\$\{([^,{}]+?)(?:,\s*'([^']*)')?\}")
+
+
+def _expand_variables(text: str, ctx: EvalContext, wildcard: bool, *, resource=False) -> str | re.Pattern | None:
+    """Expand once. Only policy text can supply wildcards, never request values."""
+    if "${" not in text:
+        return text
+    parts = []
+    start = 0
+    for match in _VARIABLE.finditer(text):
+        if resource and not start and (not text.startswith("arn:") or text.count(":", 0, match.start()) < 5):
+            return None
+        key, default = match.groups()
+        # Resource tags are normally loaded only for keys on the left of a condition.
+        if key.lower().startswith("aws:resourcetag/") and key.lower() not in ctx.service_context:
+            from ministack.services.tagging import resource_tags
+            for name, tag in (resource_tags(ctx.resource_arn) or {}).items():
+                ctx.service_context.setdefault(f"aws:resourcetag/{name}".lower(), tag)
+        value = key if key in ("*", "?", "$") else _resolve_condition_key(key, ctx)
+        if value is None:
+            value = default
+        if value is None or isinstance(value, (list, tuple, set, dict)):
+            return None
+        literal = text[start:match.start()]
+        parts.append(_wildcard_regex(literal) if wildcard else literal)
+        parts.append(re.escape(str(value)) if wildcard else str(value))
+        start = match.end()
+    if not start:
+        return text
+    # Keep caller-specific patterns out of the shared wildcard cache.
+    if wildcard:
+        return re.compile("".join(parts) + _wildcard_regex(text[start:]))
+    return "".join(parts) + text[start:]
+
+
+def _resource_matches(ctx: EvalContext, stmt: ParsedStatement) -> bool:
+    def matches(pattern: str) -> bool:
+        expanded = _expand_variables(pattern, ctx, True, resource=True) if stmt.variables else pattern
+        return expanded is not None and fnmatch_iam_cs(ctx.resource_arn, expanded)
+
+    if stmt.resources:
+        return any(matches(p) for p in stmt.resources)
+    if stmt.not_resources:
+        return not any(matches(p) for p in stmt.not_resources)
     return True
 
 
@@ -398,7 +441,7 @@ _NEGATED_OPS = frozenset({
 
 
 def _evaluate_single_condition(operator: str, actual: Any,
-                               expected_values: list[str]) -> bool:
+                               expected_values: list[str], variables_ctx: EvalContext | None = None) -> bool:
     """Compare policy values using OR for affirmative operators and NOR for negated ones."""
     op_lower = operator.lower()
 
@@ -440,6 +483,10 @@ def _evaluate_single_condition(operator: str, actual: Any,
         actual_list = [str(actual)]
 
     expected_str = [str(v) for v in expected_values]
+    if variables_ctx and op_lower.startswith(("string", "arn")):
+        wildcard = op_lower.startswith("arn") or op_lower.endswith("like")
+        expected_str = [expanded for item in expected_str
+                        if (expanded := _expand_variables(item, variables_ctx, wildcard)) is not None]
     combine = all if op_lower in _NEGATED_OPS else any
 
     def matches_expected(value: str) -> bool:
@@ -453,7 +500,7 @@ def _evaluate_single_condition(operator: str, actual: Any,
     return matches_expected(str(actual))
 
 
-def _conditions_met(conditions: dict, ctx: EvalContext) -> bool:
+def _conditions_met(conditions: dict, ctx: EvalContext, variables: bool = False) -> bool:
     """All condition blocks must be satisfied (AND between operators).
     Policy values use OR for affirmative operators and NOR for negated ones."""
     if not conditions:
@@ -480,11 +527,11 @@ def _conditions_met(conditions: dict, ctx: EvalContext) -> bool:
                 elif op.startswith("forallvalues:"):
                     op = op[13:]
                 combine = all if op in _NEGATED_OPS else any
-                if not combine(_evaluate_single_condition(operator, value, expected)
+                if not combine(_evaluate_single_condition(operator, value, expected, ctx if variables else None)
                                for value in actual):
                     return False
                 continue
-            if not _evaluate_single_condition(operator, actual, expected):
+            if not _evaluate_single_condition(operator, actual, expected, ctx if variables else None):
                 return False
     return True
 
@@ -493,7 +540,7 @@ def _conditions_met(conditions: dict, ctx: EvalContext) -> bool:
 # Policy parsing
 # ---------------------------------------------------------------------------
 
-def parse_policy_document(doc: str | dict) -> list[ParsedStatement]:
+def parse_policy_document(doc: str | dict, *, expand_variables: bool = True) -> list[ParsedStatement]:
     """Parse a JSON policy document into a list of ParsedStatements."""
     if isinstance(doc, str):
         try:
@@ -534,6 +581,7 @@ def parse_policy_document(doc: str | dict) -> list[ParsedStatement]:
             resources=_as_list(stmt.get("Resource")),
             not_resources=_as_list(stmt.get("NotResource")),
             conditions=stmt.get("Condition", {}),
+            variables=expand_variables and doc.get("Version") == "2012-10-17",
         ))
     return result
 
@@ -585,8 +633,8 @@ def _first_match(ctx: EvalContext, stmts: list[ParsedStatement],
     for stmt in stmts:
         if (stmt.effect == effect
                 and _action_matches(ctx.action, stmt.actions, stmt.not_actions)
-                and _resource_matches(ctx.resource_arn, stmt.resources, stmt.not_resources)
-                and _conditions_met(stmt.conditions, ctx)):
+                and _resource_matches(ctx, stmt)
+                and _conditions_met(stmt.conditions, ctx, stmt.variables)):
             return stmt
     return None
 
@@ -756,7 +804,9 @@ def evaluate_resource_policy(doc: str | dict | None, ctx: EvalContext,
             doc = None
     if service and ctx.principal_type == "Service":
         ctx = replace(ctx, principal_keys={**ctx.principal_keys, "aws:principalservicename": service})
-    statements = doc.get("Statement", []) if isinstance(doc, dict) else []
+    if not isinstance(doc, dict):
+        doc = {}
+    statements = doc.get("Statement", [])
     if isinstance(statements, dict):
         statements = [statements]
     applicable = []
@@ -778,7 +828,7 @@ def evaluate_resource_policy(doc: str | dict | None, ctx: EvalContext,
                 applicable.append(stmt)
         elif _principal_matches(principal, ctx.principal_arn):
             applicable.append(stmt)
-    return evaluate(ctx, [parse_policy_document({"Statement": applicable})])
+    return evaluate(ctx, [parse_policy_document({**doc, "Statement": applicable})])
 
 
 def combine_resource_policy(identity: EvalResult, ctx: EvalContext,
@@ -1954,7 +2004,7 @@ def evaluate_trust_policy(trust_doc: str | dict,
         principal = stmt.get("Principal", {})
         if not _trust_principal_matches(principal, caller_arn, federated):
             continue
-        if not _conditions_met(stmt.get("Condition", {}), ctx):
+        if not _conditions_met(stmt.get("Condition", {}), ctx, trust_doc.get("Version") == "2012-10-17"):
             continue
         if stmt["Effect"] == "Deny":
             return False
