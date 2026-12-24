@@ -55,8 +55,55 @@ ThreadingHTTPServer(('0.0.0.0',8080),Handler).serve_forever()
 """
 
 
+# The traffic tests also need a plain TCP port open for security group probes.
+TRAFFIC_PORT = """
+import socket, threading
+sock = socket.create_server(("", 8080))
+def accept():
+    while True:
+        sock.accept()[0].close()
+threading.Thread(target=accept, daemon=True).start()
+"""
+
+IMAGE_RUNTIME = """
+import http.client, json, os
+address = os.environ["AWS_LAMBDA_RUNTIME_API"]
+assert address == "127.0.0.1:9001" == os.environ["AWS_LAMBDA_METADATA_API"]
+conn = http.client.HTTPConnection(address)
+conn.request("GET", "/2026-01-15/metadata/execution-environment",
+             headers={"Authorization": "Bearer " + os.environ["AWS_LAMBDA_METADATA_TOKEN"]})
+assert json.load(conn.getresponse())["AvailabilityZoneID"]
+base = "/2018-06-01/runtime/invocation/"
+count = 0
+while True:
+    conn.request("GET", base + "next")
+    response = conn.getresponse()
+    path = base + response.headers["Lambda-Runtime-Aws-Request-Id"]
+    event = json.load(response)
+    count += 1
+    if event == "error":
+        conn.request("POST", path + "/error", json.dumps({"errorType": "ValueError", "errorMessage": "boom"}))
+    elif event == "stream":
+        conn.request("POST", path + "/response", iter([b"one", b"two"]),
+                     {"Lambda-Runtime-Function-Response-Mode": "streaming"}, encode_chunked=True)
+    else:
+        conn.request("POST", path + "/response", json.dumps([event, count]))
+    result = conn.getresponse()
+    assert result.status == 202, result.read()
+    result.read()
+"""
+
+
 @pytest.fixture
-def workload(launch, monkeypatch):
+def image_config(subnet):
+    return dict(FunctionName="isolated", FunctionArn=fn._func_arn("isolated"), PackageType="Image",
+                Role=f"arn:aws:iam::{get_account_id()}:role/Worker", ImageUri=IMAGE,
+                ImageConfig={"EntryPoint": ["python"], "Command": ["-c", IMAGE_RUNTIME]},
+                VpcConfig={"SubnetIds": [subnet], "SecurityGroupIds": ["sg-workload"]}, Timeout=5)
+
+
+@pytest.fixture
+def workload(launch, monkeypatch, image_config):
     client = ecs._docker
     monkeypatch.setattr(ac, "_docker", client)
     monkeypatch.setattr(fn, "_cached_docker_client", client)
@@ -84,9 +131,6 @@ def workload(launch, monkeypatch):
     ac._runtimes["runtime"] = runtime
     interpreter = dict(codeInterpreterId="ci-1234567890", executionRoleArn=role,
                        networkConfiguration={"networkMode": "VPC", "vpcConfig": vpc})
-    config = dict(FunctionName="isolated", FunctionArn=fn._func_arn("isolated"), PackageType="Image",
-                  Role=role, ImageUri=IMAGE, ImageConfig={"EntryPoint": ["python"], "Command": ["-c", SERVER]},
-                  VpcConfig={"SubnetIds": ["subnet-a"], "SecurityGroupIds": [sg]}, Timeout=5)
     ac._code_interpreters[interpreter["codeInterpreterId"]] = interpreter
 
     def start(kind):
@@ -99,12 +143,13 @@ def workload(launch, monkeypatch):
             box = ac._ci_containers[ac._ci_key(json.loads(body)["sessionId"])]
             box.exec_run(["python", "-c", SERVER], detach=True)
             return box
-        for _ in range(2):
+        image_config["ImageConfig"]["Command"] = ["-c", TRAFFIC_PORT + IMAGE_RUNTIME]
+        for count in (1, 2):
             with request_scope("111122223333", "us-west-2"):
-                result = fn._execute_function({"config": config}, {"ok": True})
+                result = fn._execute_function({"config": image_config}, {"ok": True})
             if result.get("error"):
                 raise RuntimeError(str(result))
-            assert result["body"] == {"ok": True}
+            assert result["body"] == [{"ok": True}, count]
         entries, = fn._warm_pool.values()
         entry, = entries
         return entry["container"]
@@ -183,6 +228,48 @@ assert boto3.client('logs',region_name='us-east-1').describe_log_groups()['Respo
             box._ministack_idle_timeout = 0
             ac._reap_expired_sessions()
     assert eni["NetworkInterfaceId"] not in ec2._network_interfaces
+
+
+@pytest.mark.data_plane
+def test_lambda_image_runtime_api(workload, launch, image_config):
+    func = {"config": image_config}
+    event = {"ResponseURL": "http://localhost:4751/callback"}
+    result = fn._execute_function(func, event)
+    assert result["body"] == [event, 1], result
+    entries, = fn._warm_pool.values()
+    box = entries[0]["container"]
+    holder = box._vpc_workload.holder
+    api = fn._image_runtime_apis[box.id]
+    assert reaches(box, "127.0.0.1", 9001)
+    assert not reaches(box, "127.0.0.1", 8080)
+    assert not reaches(box, "127.0.0.1", 4751)
+    assert not box.attrs["HostConfig"]["PortBindings"]
+    peer = group("sg-other")
+    other, _, _ = launch([peer])
+    ec2_action("AuthorizeSecurityGroupIngress", GroupId="sg-workload", **permission(peer, 9001))
+    assert not reaches(other, box._vpc_workload.eni["PrivateIpAddress"], 9001)
+    result = fn._execute_function(func, "error")
+    assert result["function_error"] == "Unhandled"
+    assert result["body"] == {"errorType": "ValueError", "errorMessage": "boom"}
+
+    async def stream():
+        chunks = []
+        live = fn._LiveResponse()
+        first = await live.start(fn._execute_lambda_request(func, "stream", str(uuid.uuid4()), live, "test"))
+
+        async def send(msg):
+            chunks.append(msg["body"])
+
+        await live.body(first, lambda chunk: chunk).runner(send, None)
+        return chunks
+
+    assert asyncio.run(stream()) == [b"one", b"two", b""]
+    assert fn._execute_function(func, "warm")["body"] == ["warm", 4]
+    assert api.relay.thread.is_alive()
+    fn._pool_clear_all()
+    assert box.id not in fn._image_runtime_apis
+    assert not api.relay.thread.is_alive() and api.relay.sock.fileno() == -1
+    assert not ecs._docker.containers.list(all=True, filters={"id": holder.id})
 
 
 @pytest.mark.data_plane
