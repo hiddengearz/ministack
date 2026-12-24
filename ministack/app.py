@@ -3425,6 +3425,7 @@ async def _dispatch_service_request(
             dynamodb_service_context,
             dynamodb_transaction_checks,
             dynamodb_transaction_items,
+            ecr_repository_arns,
             eventbridge_entry_checks,
             eventbridge_resource_arns,
             extract_iam_action,
@@ -3592,6 +3593,12 @@ async def _dispatch_service_request(
                     if denied:
                         resource_arn = extra_arn
                         break
+            if iam_action == "ecr:DescribeRepositories" and not denied:
+                for extra_arn in ecr_repository_arns(body, region, get_account_id())[1:]:
+                    denied = enforce(access_key, iam_action, service, region, resource_arn=extra_arn)
+                    if denied:
+                        resource_arn = extra_arn
+                        break
             # The endpoint is checked after an implicit deny on the runtime too: an explicit Deny on either
             # always wins over the resource-policy fallback below. Its qualifier comes from the query string
             # the handler reads, not routing_params.
@@ -3671,7 +3678,7 @@ async def _dispatch_service_request(
                     named = "SNS:" + iam_action.split(":", 1)[1]
                     denial_message = identity_denial_message(named, denied.principal_arn, resource_arn,
                                                              denied.decision == "Deny")
-                if service == "lambda" and iam_action == "lambda:CreateFunction" and not denial_message:
+                if iam_action in ("lambda:CreateFunction", "ecr:DescribeRepositories") and not denial_message:
                     denial_message = identity_denial_message(iam_action, denied.principal_arn, resource_arn,
                                                              denied.decision == "Deny")
                 if (service == "sqs" and iam_action == "sqs:GetQueueUrl" and resource_arn.startswith("arn:")
