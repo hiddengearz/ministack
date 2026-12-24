@@ -827,6 +827,14 @@ def agentcore_runtime_arns(path: str, query_params: dict) -> tuple[str, str] | N
     return call[1], f"{call[1]}/runtime-endpoint/{agentcore_qualifier(query_params) or 'DEFAULT'}"
 
 
+_BATCH_IAM_ACTIONS = {
+    ("sqs", "SendMessageBatch"): "SendMessage",
+    ("sqs", "DeleteMessageBatch"): "DeleteMessage",
+    ("sqs", "ChangeMessageVisibilityBatch"): "ChangeMessageVisibility",
+    ("sns", "PublishBatch"): "Publish",
+}
+
+
 def extract_iam_action(service: str, method: str, path: str,
                        headers: dict, body: bytes,
                        query_params: dict) -> str | None:
@@ -846,12 +854,11 @@ def extract_iam_action(service: str, method: str, path: str,
         # Tier 1: Action query param (query-protocol services)
         action_name = _action_from_query(query_params, body,
                                          headers.get("content-type", ""))
+        if not action_name:
+            # Tier 2: X-Amz-Target header (JSON-protocol services)
+            action_name = _action_from_target(headers)
         if action_name:
-            return f"{namespace}:{action_name}"
-
-        # Tier 2: X-Amz-Target header (JSON-protocol services)
-        action_name = _action_from_target(headers)
-        if action_name:
+            action_name = _BATCH_IAM_ACTIONS.get((service, action_name), action_name)
             return f"{namespace}:{action_name}"
 
     # Tier 3: REST path-based mapping

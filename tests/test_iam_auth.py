@@ -6892,3 +6892,16 @@ def test_rest_action_ignores_caller_action_and_target(service, method, path, exp
 ])
 def test_query_and_json_services_still_name_their_action(service, headers, body, query, expected):
     assert extract_iam_action(service, "POST", "/", headers, body, query) == expected
+
+
+@pytest.mark.parametrize("service, operation, action", [
+    ("sqs", "SendMessageBatch", "sqs:SendMessage"),
+    ("sqs", "DeleteMessageBatch", "sqs:DeleteMessage"),
+    ("sqs", "ChangeMessageVisibilityBatch", "sqs:ChangeMessageVisibility"),
+    ("sns", "PublishBatch", "sns:Publish"),
+])
+@pytest.mark.parametrize("protocol", ["query", "json"])
+def test_batch_iam_action(service, operation, action, protocol):
+    headers = {"x-amz-target": f"{service}.{operation}"} if protocol == "json" else {}
+    params = {"Action": operation} if protocol == "query" else {}
+    assert extract_iam_action(service, "POST", "/", headers, b"", params) == action

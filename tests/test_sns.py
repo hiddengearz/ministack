@@ -2722,3 +2722,16 @@ def test_sns_subscribe_repeat_matches_aws(sns, sqs):
     finally:
         sns.delete_topic(TopicArn=topic)
         sqs.delete_queue(QueueUrl=url)
+
+
+@pytest.mark.auth_contract
+def test_batch_iam_publish(sns, iam_user, auth_enabled):
+    arn = sns.create_topic(Name=f"batch-{_uuid_mod.uuid4().hex}")["TopicArn"]
+    try:
+        client = iam_user(policy={"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": "sns:Publish", "Resource": arn}]}).client("sns")
+        result = client.publish_batch(
+            TopicArn=arn, PublishBatchRequestEntries=[{"Id": "1", "Message": "hello"}])
+        assert result["Successful"][0]["Id"] == "1"
+    finally:
+        sns.delete_topic(TopicArn=arn)

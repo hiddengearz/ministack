@@ -3363,3 +3363,28 @@ def test_sqs_queue_policy_sees_the_role_arn_of_a_session(auth_enabled):
         assert _auth_call(_auth_client("sqs", *sessions["app"]).send_message, QueueUrl=url, MessageBody="x") == "OK"
         assert _auth_call(_auth_client("sqs", *sessions["other"]).send_message, QueueUrl=url,
                           MessageBody="x") == refused
+
+
+@pytest.mark.auth_contract
+@pytest.mark.parametrize("deny", [False, True])
+def test_batch_iam_send(sqs, iam_user, auth_enabled, deny):
+    statements = [{"Effect": "Allow", "Action": "sqs:SendMessage", "Resource": "*"}]
+    if deny:
+        statements = [
+            {"Effect": "Allow", "Action": "sqs:*", "Resource": "*"},
+            {"Effect": "Deny", "Action": "sqs:SendMessage", "Resource": "*"},
+        ]
+    client = iam_user(policy={"Version": "2012-10-17", "Statement": statements}).client("sqs")
+    url = sqs.create_queue(QueueName=f"batch-{uuid.uuid4().hex}")["QueueUrl"]
+    entries = [{"Id": "1", "MessageBody": "hello"}]
+    try:
+        if deny and auth_enabled:
+            with pytest.raises(ClientError) as exc:
+                client.send_message_batch(QueueUrl=url, Entries=entries)
+            error = exc.value.response["Error"]
+            assert error["Code"] == "AccessDenied"
+            assert "sqs:SendMessage" in error["Message"] and "SendMessageBatch" not in error["Message"]
+        else:
+            assert client.send_message_batch(QueueUrl=url, Entries=entries)["Successful"][0]["Id"] == "1"
+    finally:
+        sqs.delete_queue(QueueUrl=url)
