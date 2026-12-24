@@ -67,12 +67,16 @@ threading.Thread(target=accept, daemon=True).start()
 
 IMAGE_RUNTIME = """
 import http.client, json, os
+# The image sets PYTHONOPTIMIZE, which strips assert.
+def check(ok, *detail):
+    if not ok:
+        raise RuntimeError(detail)
 address = os.environ["AWS_LAMBDA_RUNTIME_API"]
-assert address == "127.0.0.1:9001" == os.environ["AWS_LAMBDA_METADATA_API"]
+check(address == "127.0.0.1:9001" == os.environ["AWS_LAMBDA_METADATA_API"], address)
 conn = http.client.HTTPConnection(address)
 conn.request("GET", "/2026-01-15/metadata/execution-environment",
              headers={"Authorization": "Bearer " + os.environ["AWS_LAMBDA_METADATA_TOKEN"]})
-assert json.load(conn.getresponse())["AvailabilityZoneID"]
+check(json.load(conn.getresponse())["AvailabilityZoneID"])
 base = "/2018-06-01/runtime/invocation/"
 count = 0
 while True:
@@ -89,8 +93,7 @@ while True:
     else:
         conn.request("POST", path + "/response", json.dumps([event, count]))
     result = conn.getresponse()
-    assert result.status == 202, result.read()
-    result.read()
+    check(result.status == 202, result.read())
 """
 
 
