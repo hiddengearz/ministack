@@ -44,16 +44,20 @@ import asyncio
 import base64
 import copy
 import datetime
+import http.client
 import json
 import logging
 import os
 import re
 import secrets
+import socket
 import string
 import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
+from contextvars import ContextVar
 from urllib.parse import unquote
 
 from ministack.core import container_reaper, emulated_hosts, vpc_network, vpc_service
@@ -1995,11 +1999,12 @@ def _invoke_agent_runtime_in_owner(runtime, headers, body):
     artifact = runtime.get("agentRuntimeArtifact", {}).get("containerConfiguration", {})
     if artifact.get("containerUri") and _docker_client() is not None:
         try:
-            url = _container_invocations_url(runtime, requested_session)
+            container = _runtime_container(runtime, requested_session)
+            url = container._ministack_invocations_url
         except (RuntimeError, ValueError) as error:
             logger.warning("AgentCore runtime container failed: %s", error)
             return error_response_json("RuntimeClientError", str(error), 424)
-        return _during_session(url, _invoke_container, url, body, headers, content_type, session_id)
+        return _during_session(container, _invoke_container, url, body, headers, content_type, session_id)
 
     if _isolated(runtime):
         return error_response_json("RuntimeClientError", "VPC runtimes require a Docker container", 424)
@@ -2030,7 +2035,64 @@ _WORKER_RESPONSE_HEADERS = (
     "x-amzn-trace-id", "traceparent", "tracestate", "baggage",
 )
 
-_LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_invocation_socket = ContextVar("invocation_socket", default=None)
+
+
+@contextmanager
+def watch_invocation(receive):
+    """Interrupt blocking reads even before the runtime sends headers."""
+    disconnected = False
+    current = None
+
+    def disconnect():
+        nonlocal disconnected
+        disconnected = True
+        if current is not None:
+            try:
+                current.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def register(sock):
+        nonlocal current
+        current = sock
+        if disconnected:
+            disconnect()
+
+    async def watch():
+        while (await receive())["type"] != "http.disconnect":
+            pass
+        disconnect()
+
+    token = _invocation_socket.set(register)
+    task = asyncio.create_task(watch())
+    try:
+        yield
+    finally:
+        task.cancel()
+        disconnect()
+        _invocation_socket.reset(token)
+
+
+class _RuntimeConnection(http.client.HTTPConnection):
+    def connect(self):
+        timeout = self.timeout
+        self.timeout = min(timeout, 30)
+        super().connect()
+        self.sock.settimeout(timeout)
+        register = _invocation_socket.get()
+        if register:
+            register(self.sock)
+
+
+class _RuntimeHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, request):
+        if request.get_method() == "POST":
+            return self.do_open(_RuntimeConnection, request)
+        return super().http_open(request)
+
+
+_LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RuntimeHTTPHandler())
 
 
 def _local_open(request, *, timeout):
@@ -2106,7 +2168,7 @@ def _reap_expired_sessions(*, isolated_only=False):
             continue
         try:
             idle = now - container._ministack_last_used > container._ministack_idle_timeout
-            active = getattr(container, "_vpc_active", 0)
+            active = getattr(container, "_vpc_active", 0) or not getattr(container, "_ready", True)
             expired = (idle and not active) or now - container._ministack_started > container._ministack_max_lifetime
         except Exception:
             logger.exception("Could not evaluate AgentCore session lifetime")
@@ -2117,7 +2179,7 @@ def _reap_expired_sessions(*, isolated_only=False):
 
 def _remove_container(container):
     try:
-        container.remove(force=True)
+        container.remove(force=True, v=True)
     except Exception:
         logger.exception("Could not remove AgentCore runtime container")
     finally:
@@ -2210,37 +2272,68 @@ def _container_invocations_url(runtime, session_id=None):
     return _runtime_container(runtime, session_id)._ministack_invocations_url
 
 
+_STARTUP_TIMEOUT = 120
+
+
+class _StartupTimeout(RuntimeError):
+    pass
+
+
+def _wait_for_runtime(container, isolated):
+    deadline = container._ready_deadline
+    while container.status not in ("exited", "dead"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            if isolated:
+                ping = vpc_service.Response(container._vpc_workload.holder, "/ping", None, {}, 1, 65536)
+                ping.close()
+                status = ping.status
+            else:
+                url = container._ministack_invocations_url.removesuffix("/invocations")
+                with _local_open(url + "/ping", timeout=min(1, remaining)) as ping:
+                    status = ping.status
+            if 200 <= status < 300 and time.monotonic() < deadline:
+                return
+        except (OSError, EOFError, ValueError, http.client.HTTPException):
+            pass
+        container.reload()
+        if container.status not in ("exited", "dead"):
+            time.sleep(max(0, min(0.1, deadline - time.monotonic())))
+    else:
+        raise RuntimeError("Container did not become ready on port 8080")
+    raise _StartupTimeout("Runtime initialization time exceeded. Please make sure that initialization completes in 120s.")
+
+
 def _runtime_container(runtime, session_id=None):
     container = _start_runtime_container(runtime, session_id)
-    if not _isolated(runtime):
-        return container
-
-    # Never wait for an untrusted HTTP peer under the global session lock.
-    with container._vpc_ready_lock:
-        if container._vpc_ready:
+    # Callers sharing a start must see the same result, even after removal.
+    with container._ready_lock:
+        if container._ready_error:
+            raise RuntimeError(container._ready_error)
+        if container._ready:
             return container
-        deadline = time.monotonic() + 30
+        isolated = _isolated(runtime)
         try:
-            while True:
-                try:
-                    ping = vpc_service.Response(container._vpc_workload.holder, "/ping", None, {}, 1, 65536)
-                except ConnectionRefusedError:
-                    container.reload()
-                    if container.status != "running" or time.monotonic() >= deadline:
-                        raise RuntimeError("Container did not become ready on port 8080")
-                    time.sleep(0.1)
-                    continue
-                ping.close()
-                if not 200 <= ping.status < 300:
-                    raise RuntimeError("Unhealthy runtime")
-                container._vpc_ready = True
-                return container
+            _wait_for_runtime(container, isolated)
         except Exception as exc:
+            if isinstance(exc, _StartupTimeout):
+                message = str(exc)
+            elif isolated:
+                message = "VPC runtime failed its health check"
+            else:
+                image = runtime["agentRuntimeArtifact"]["containerConfiguration"]["containerUri"]
+                message = f"Could not start runtime image {image}: {exc}"
+            container._ready_error = message
             key = _container_key(runtime["agentRuntimeId"], runtime["agentRuntimeVersion"], session_id)
             with _container_lock:
                 if _containers.get(key) is container:
                     _remove_container(_containers.pop(key))
-            raise RuntimeError("VPC runtime failed its health check") from exc
+            raise RuntimeError(message) from exc
+        container._ministack_last_used = _session_clock()
+        container._ready = True
+        return container
 
 
 def _start_runtime_container(runtime, session_id=None):
@@ -2257,7 +2350,7 @@ def _start_runtime_container(runtime, session_id=None):
     with _container_lock:
         _reap_expired_sessions()
         container = _containers.get(key)
-        if container is not None:
+        if container is not None and container._ready:
             try:
                 container.reload()
                 if container.status != "running":
@@ -2307,13 +2400,15 @@ def _start_runtime_container(runtime, session_id=None):
                     container = client.containers.create(run_image, **run_kwargs)
                 if workload:
                     container._vpc_workload = workload
-                    container._vpc_ready_lock = threading.Lock()
-                    container._vpc_ready = False
-                    container._vpc_active = 0
                     workload.container = container
                 for target, source in trust_copies:
                     lambda_svc._docker_cp_file(container, source, target)
+                container._vpc_active = 0
+                container._ready_lock = threading.Lock()
+                container._ready_error = None
+                container._ready = False
                 container.start()
+                container._ready_deadline = time.monotonic() + _STARTUP_TIMEOUT
                 container.reload()
                 if workload:
                     url = workload
@@ -2327,17 +2422,6 @@ def _start_runtime_container(runtime, session_id=None):
                     if not bindings:
                         raise RuntimeError("Container port 8080 was not published")
                     url = f"http://127.0.0.1:{bindings[0]['HostPort']}/invocations"
-                if not isolated:
-                    deadline = time.monotonic() + 30
-                    while True:
-                        try:
-                            with _local_open(url.removesuffix("/invocations") + "/ping", timeout=1):
-                                break
-                        except (urllib.error.URLError, TimeoutError, ConnectionError):
-                            container.reload()
-                            if container.status == "exited" or time.monotonic() >= deadline:
-                                raise RuntimeError("Container did not become ready on port 8080")
-                            time.sleep(0.1)
                 container._ministack_invocations_url = url
                 lifecycle = runtime.get("lifecycleConfiguration")
                 lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
@@ -2363,11 +2447,10 @@ def _start_runtime_container(runtime, session_id=None):
         return container
 
 
-def _during_session(workload, call, *args):
+def _during_session(container, call, *args):
     """An invocation stays active until the last response or command byte."""
-    if not isinstance(workload, vpc_network.Workload):
+    if container is None:
         return call(*args)
-    container = workload.container
     with _container_lock:
         container._vpc_active += 1
 
@@ -2404,7 +2487,7 @@ def _invoke_container(url, body, headers, content_type, session_id):
     if isinstance(url, vpc_network.Workload):
         try:
             response = vpc_service.Response(url.holder, "/invocations", body or b"", forwarded_headers,
-                                            3600, vpc_service.MAX_BODY)
+                                            3600, vpc_service.MAX_BODY, on_socket=_invocation_socket.get())
             if not 200 <= response.status < 300:
                 response.close()
                 return error_response_json("RuntimeClientError", f"Received error ({response.status}) from runtime.", 424)
@@ -2417,7 +2500,7 @@ def _invoke_container(url, body, headers, content_type, session_id):
             headers=forwarded_headers,
         )
         try:
-            response = _local_open(request, timeout=30)
+            response = _local_open(request, timeout=vpc_service.HEADER_TIMEOUT)
         except urllib.error.HTTPError as error:
             error.close()
             return error_response_json("RuntimeClientError",
@@ -2559,7 +2642,7 @@ def _invoke_agent_runtime_command(runtime_arn, headers, body, query_params=None)
     }
     out_headers.update({name: headers[name] for name in _WORKER_RESPONSE_HEADERS if name in headers})
     stream = StreamingResponse(_command_stream(api, exec_id, output, token, container.id, timeout))
-    return _during_session(getattr(container, "_vpc_workload", None), lambda: (200, out_headers, stream))
+    return _during_session(container if getattr(container, "_vpc_workload", None) else None, lambda: (200, out_headers, stream))
 
 
 _EXEC_TOKEN_VAR = "MINISTACK_EXEC_ID"
@@ -2756,6 +2839,70 @@ def _ci_root_exec(client, container, script):
     return client.api.exec_inspect(exec_id).get("ExitCode"), output.decode("utf-8", "replace")
 
 
+# Keep an open descriptor through Docker's temporary mounts for put_archive.
+# Arm autoclear immediately so even killing the helper releases an unused loop.
+_CI_DISK_SETUP = """
+truncate -s 10G /disk/image
+mkfs.ext4 -q -m0 -O ^has_journal -E lazy_itable_init=1,nodiscard /disk/image
+for attempt in 1 2 3 4 5; do
+    n=$(python -c 'import fcntl; print(fcntl.ioctl(open("/dev/loop-control", "rb"), 0x4C82))')
+    dev=/dev/loop$n
+    [ -b "$dev" ] || mknod "$dev" b 7 "$n"
+    if losetup "$dev" /disk/image; then
+        exec 9<>"$dev"
+        losetup -d "$dev"
+        mknod /disk/device b 7 "$n"
+        exec sleep 180
+    fi
+done
+exit 1
+"""
+
+
+def _ci_disk(client, labels):
+    import docker
+
+    image = vpc_network._own_image(client)
+    labels = {**labels, "ministack.agentcore.disk-helper": "true"}
+    volume = helper = None
+    try:
+        volume = client.volumes.create(labels=labels)
+        helper = client.containers.create(
+            image, entrypoint=["/bin/sh", "-ec"], command=[_CI_DISK_SETUP],
+            privileged=True, network_mode="none", labels=labels, healthcheck={"test": ["NONE"]},
+            volumes={volume.name: {"bind": "/disk", "mode": "rw"}})
+        helper.start()
+        code, _ = helper.exec_run(["sh", "-c", "until [ -b /disk/device ]; do sleep 0.1; done"])
+        if code != 0:
+            raise RuntimeError("loop device unavailable")
+        driver = docker.types.DriverConfig("local", {
+            "type": "ext4", "device": volume.attrs["Mountpoint"] + "/device"})
+        mount = docker.types.Mount(_CI_HOME, None, type="volume", no_copy=True, labels=labels, driver_config=driver)
+        return helper, volume, mount
+    except Exception:
+        if helper is None:
+            _remove_orphan_containers(client, labels)
+        if volume is not None:
+            _ci_release_disk(helper, volume)
+        else:
+            container_reaper.reap_volumes(client, "agentcore", labels=[
+                f"{key}={value}" for key, value in labels.items() if key.startswith("ministack.agentcore.")])
+        raise
+
+
+def _ci_release_disk(helper, volume):
+    if helper is not None:
+        try:
+            helper.exec_run(["sh", "-c", "if [ -b /disk/device ]; then losetup -d /disk/device; fi"])
+        except Exception:
+            logger.debug("Code Interpreter disk helper already exited", exc_info=True)
+        _remove_container(helper)
+    try:
+        volume.remove()
+    except Exception:
+        logger.exception("Could not remove Code Interpreter disk image")
+
+
 def _ci_start_container(interpreter, session_id):
     client = _docker_client()
     if client is None:
@@ -2810,30 +2957,61 @@ def _ci_start_container(interpreter, session_id):
     try:
         if isolated:
             workload = _attach_session(client, interpreter, run_kwargs, interpreter=True)
+        run_kwargs["labels"] = {**labels, "ministack.agentcore.session-container": "true"}
+        disk = None
         try:
-            container = client.containers.create(image, **run_kwargs)
-        except docker.errors.ImageNotFound:
-            client.images.pull(image)
-            container = client.containers.create(image, **run_kwargs)
-        if workload:
-            container._vpc_workload = workload
-        for target, source in trust_copies:
-            lambda_svc._docker_cp_file(container, source, target)
-        container.start()
+            if self_container is None:
+                raise RuntimeError("MiniStack is running outside Docker")
+            disk = _ci_disk(client, labels)
+            run_kwargs["mounts"] = [disk[2]]
+        except Exception as exc:
+            logger.warning("Code Interpreter using shared disk: %s", exc)
+        while True:
+            copying = False
+            try:
+                try:
+                    container = client.containers.create(image, **run_kwargs)
+                except docker.errors.ImageNotFound:
+                    client.images.pull(image)
+                    container = client.containers.create(image, **run_kwargs)
+                copying = True
+                for target, source in trust_copies:
+                    lambda_svc._docker_cp_file(container, source, target)
+                copying = False
+                container.start()
+                break
+            except Exception as exc:
+                if not disk or (copying and "mount" not in str(exc).lower()):
+                    raise
+                if container is not None:
+                    _remove_container(container)
+                    container = None
+                else:
+                    _remove_orphan_containers(client, run_kwargs["labels"])
+                logger.warning("Code Interpreter using shared disk: %s", exc)
+                run_kwargs.pop("mounts")
+            finally:
+                if disk:
+                    _ci_release_disk(*disk[:2])
+                    disk = None
         code, output = _ci_root_exec(client, container, (
-            f"mkdir -p {_CI_HOME} && chown {_CI_USER} {_CI_HOME} && "
+            f"mkdir -p {_CI_HOME} && " +
+            (f"rmdir {_CI_HOME}/lost+found && " if "mounts" in run_kwargs else "") +
+            f"chown {_CI_USER} {_CI_HOME} && "
             "if [ -x /bin/bash ]; then echo /bin/bash; else echo /bin/sh; fi"))
         if code != 0:
             raise RuntimeError(f"could not prepare the session directory: {output.strip()}")
         container._ministack_shell = output.strip().splitlines()[-1]
         container._ministack_network = session_network
+        if workload:
+            container._vpc_workload = workload
     except Exception:
         if container is not None:
             _remove_container(container)
         else:
-            if workload:
-                workload.close()
-            _remove_orphan_containers(client, labels)
+            _remove_orphan_containers(client, run_kwargs["labels"])
+        if workload:
+            workload.close()
         if session_network is not None:
             _ci_remove_network(session_network)
         raise
