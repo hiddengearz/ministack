@@ -135,21 +135,47 @@ def test_runtime_listener_only_accepts_local_connections(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("headers,body", [
-    ({"Content-Length": str(6 * 1024**2 + 1)}, b""),
-    ({"Content-Length": "-1"}, b""),
-    ({"Transfer-Encoding": "chunked"}, b"1\r\nx\r\n600000\r\n"),
-    ({"Transfer-Encoding": "chunked", "Lambda-Runtime-Function-Response-Mode": "streaming"},
-     b"1\r\nx\r\nc800000\r\n"),
+STREAMING = {"Transfer-Encoding": "chunked", "Lambda-Runtime-Function-Response-Mode": "streaming"}
+
+
+@pytest.mark.parametrize("headers,body,sink", [
+    ({"Content-Length": str(6 * 1024**2 + 1)}, b"", False),
+    ({"Content-Length": "-1"}, b"", False),
+    ({"Transfer-Encoding": "chunked"}, b"1\r\nx\r\n600000\r\n", False),
+    # A streaming header doesn't raise the limit of a buffered invocation.
+    (STREAMING, b"1\r\nx\r\n600000\r\n", False),
+    (STREAMING, b"1\r\nx\r\nc800000\r\n", True),
 ])
-def test_runtime_rejects_oversize_before_reading(runtime, headers, body):
+def test_runtime_rejects_oversize_before_reading(runtime, headers, body, sink):
     api, _ = runtime
+    api.submit("id", b"{}", deadline_ms=0, function_arn="", publish=(lambda chunk: None) if sink else None)
+    api._take()
     conn = http.client.HTTPConnection(api.bind_host, api.port, timeout=2)
     try:
         conn.request("POST", "/2018-06-01/runtime/invocation/id/response", body, headers)
         assert conn.getresponse().status == 413
     finally:
         conn.close()
+
+
+def test_runtime_accepts_a_large_stream(runtime):
+    api, _ = runtime
+    size = 0
+
+    def publish(chunk):
+        nonlocal size
+        size += len(chunk)
+
+    api.submit("id", b"{}", deadline_ms=0, function_arn="", publish=publish)
+    api._take()
+    conn = http.client.HTTPConnection(api.bind_host, api.port, timeout=10)
+    try:
+        conn.request("POST", "/2018-06-01/runtime/invocation/id/response", iter([b"x" * 1024**2] * 7),
+                     STREAMING, encode_chunked=True)
+        assert conn.getresponse().status == 202
+    finally:
+        conn.close()
+    assert size == 7 * 1024**2
 
 
 def test_runtime_channel_death_interrupts_invoke(runtime):

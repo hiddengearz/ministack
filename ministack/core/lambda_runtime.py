@@ -2859,8 +2859,9 @@ class ContainerRuntimeAPI:
             def log_message(self, fmt, *args):
                 pass
 
-            def _read_body(self, publish, streaming):
-                remaining = (200 if streaming else 6) * 1024 * 1024
+            def _read_body(self, publish):
+                # Only a streaming invocation in flight has a sink. A header can't claim one.
+                remaining = (200 if publish else 6) * 1024 * 1024
                 if "chunked" not in self.headers.get("Transfer-Encoding", "").lower():
                     length = int(self.headers.get("Content-Length", 0))
                     if isolated and not 0 <= length <= remaining:
@@ -3000,7 +3001,7 @@ class ContainerRuntimeAPI:
                         if match.group(1) == api._request_id and api._event is None:
                             publish = api._publish
                 try:
-                    body, trailers = self._read_body(publish, streaming)
+                    body, trailers = self._read_body(publish)
                 except OverflowError:
                     self.close_connection = True
                     self._respond(413)
