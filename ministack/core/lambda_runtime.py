@@ -2829,9 +2829,13 @@ class ContainerRuntimeAPI:
     check can only be loopback, which no other machine can reach.
     """
 
-    def __init__(self, bind_host: str, *, zone_id: str | None = None):
+    def __init__(self, bind_host: str, *, zone_id: str | None = None, holder=None):
         import http.client
         import http.server
+        import io
+
+        isolated = holder is not None
+        self.relay = None
 
         self.metadata_token = secrets.token_urlsafe(32) if zone_id else None
         self._cond = threading.Condition()
@@ -2855,33 +2859,41 @@ class ContainerRuntimeAPI:
             def log_message(self, fmt, *args):
                 pass
 
-            def _read_body(self, publish=None):
+            def _read_body(self, publish):
+                # Only a streaming invocation in flight has a sink. A header can't claim one.
+                remaining = (200 if publish else 6) * 1024 * 1024
                 if "chunked" not in self.headers.get("Transfer-Encoding", "").lower():
                     length = int(self.headers.get("Content-Length", 0))
+                    if isolated and not 0 <= length <= remaining:
+                        raise OverflowError
                     return self.rfile.read(length), {}
 
                 # The Node client writes the HTTP integration prelude, delimiter
                 # and first payload separately. Deliver them as one SDK event.
                 integration = self.headers.get_content_type() == "application/vnd.awslambda.http-integration-response"
                 pending = bytearray()
-                chunks = []
+                chunks = io.BytesIO()
                 while True:
                     size = int(self.rfile.readline(8192).split(b";", 1)[0], 16)
                     if size == 0:
                         trailers = http.client.parse_headers(self.rfile)
                         if publish and pending:
                             publish(bytes(pending))
-                        return b"".join(chunks), trailers
+                        return chunks.getvalue(), trailers
                     if size < 0:
                         raise ValueError("Invalid chunk length")
+                    if isolated:
+                        remaining -= size
+                        if remaining < 0:
+                            raise OverflowError
                     chunk = self.rfile.read(size)
                     if self.rfile.read(2) != b"\r\n":
                         raise ValueError("Incomplete chunk")
                     if not publish:
-                        chunks.append(chunk)
+                        chunks.write(chunk)
                     elif integration:
                         pending.extend(chunk)
-                        end = pending.find(b"\0" * 8)
+                        end = pending.find(b"\0" * 8, max(0, len(pending) - len(chunk) - 8))
                         if end >= 0 and len(pending) > end + 8:
                             publish(bytes(pending))
                             pending.clear()
@@ -2964,6 +2976,19 @@ class ContainerRuntimeAPI:
             def do_POST(self):
                 if not self._caller_allowed():
                     return
+                # Only one invocation is in flight. Never allocate a full
+                # streaming response for each concurrent connection.
+                if isolated and not api._posting.acquire(blocking=False):
+                    self.close_connection = True
+                    self._respond(429)
+                    return
+                try:
+                    self._post()
+                finally:
+                    if isolated:
+                        api._posting.release()
+
+            def _post(self):
                 if self.path.rstrip("/") == _METADATA_PATH and api.metadata_token:
                     return self._unsupported_method()
                 match = _CONTAINER_RESULT_RE.fullmatch(self.path.rstrip("/"))
@@ -2977,6 +3002,10 @@ class ContainerRuntimeAPI:
                             publish = api._publish
                 try:
                     body, trailers = self._read_body(publish)
+                except OverflowError:
+                    self.close_connection = True
+                    self._respond(413)
+                    return
                 except (ValueError, http.client.HTTPException):
                     self.close_connection = True
                     self._respond(400)
@@ -3011,11 +3040,47 @@ class ContainerRuntimeAPI:
                     return
                 self._respond(202, b'{"status":"OK"}\n')
 
-        self._server = http.server.ThreadingHTTPServer((bind_host, 0), Handler)
-        self._server.daemon_threads = True
+        class IsolatedServer(http.server.ThreadingHTTPServer):
+            # Count handlers too. A disconnected /next can still be waiting
+            # on the condition after its channel has gone away.
+            daemon_threads = False
+
+            def verify_request(self, request, address):
+                with api._cond:
+                    if len(api._clients) >= RUNTIME_CONNECTIONS or api._closed:
+                        return False
+                    api._clients.add(request)
+                    return True
+
+            def shutdown_request(self, request):
+                with api._cond:
+                    api._clients.discard(request)
+                super().shutdown_request(request)
+
+        if isolated:
+            from ministack.core.vpc_listener import RUNTIME_CONNECTIONS
+            from ministack.core.vpc_relay import RuntimeRelay
+            self._posting = threading.Lock()
+            self._clients = set()
+            self.allow({"127.0.0.1"})
+        server = IsolatedServer if isolated else http.server.ThreadingHTTPServer
+        self._server = server((bind_host, 0), Handler)
         self.port = self._server.server_address[1]
-        threading.Thread(target=self._server.serve_forever, daemon=True,
-                         name="ministack-lambda-runtime-api").start()
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True,
+                                        name="ministack-lambda-runtime-api")
+        try:
+            self._thread.start()
+            if isolated:
+                self.relay = RuntimeRelay(holder, self.port, self._stop_server)
+        except Exception:
+            self.close()
+            raise
+
+    @property
+    def reusable(self):
+        with self._cond:
+            return not (self._closed or (self.relay and self.relay.closed)
+                        or (self._outcome and self._outcome[0] == "init_error"))
 
     def allow(self, addresses) -> None:
         """The environment's own addresses: the only callers the API answers."""
@@ -3057,6 +3122,8 @@ class ContainerRuntimeAPI:
         with self._cond:
             if self._outcome is None:
                 self._cond.wait(seconds)
+            if self._outcome is None and self.relay and (self.relay.closed or self._closed):
+                raise RuntimeError("Lambda Runtime API channel closed")
             return self._outcome
 
     def abandon(self) -> None:
@@ -3065,10 +3132,28 @@ class ContainerRuntimeAPI:
             self._event = self._request_id = self._publish = self._outcome = None
 
     def close(self) -> None:
+        if self.relay:
+            self.relay.close()  # joins the relay, which stops the server on exit
+        else:
+            self._stop_server()
+
+    def _stop_server(self):
         with self._cond:
+            if self._closed:
+                return
             self._closed = True
             self._cond.notify_all()
-        self._server.shutdown()
+        if self._thread.is_alive():
+            self._server.shutdown()
+            self._thread.join()
+        if hasattr(self, "_clients"):
+            import socket
+            with self._cond:
+                for client in self._clients:
+                    try:
+                        client.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
         self._server.server_close()
 
     def _take(self):

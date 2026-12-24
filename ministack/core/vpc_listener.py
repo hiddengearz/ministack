@@ -15,6 +15,7 @@ from collections import Counter
 CHUNK = 65536
 WINDOW = 4
 IDLE = 120
+RUNTIME_CONNECTIONS = 8
 
 
 class Stream:
@@ -30,6 +31,9 @@ class Stream:
 
 
 async def listen(resolver, reader, output):
+    # Without a resolver this exec serves one Lambda environment. Its
+    # connection frames contain no address, and /next can wait indefinitely.
+    runtime = resolver is None
     streams, pending = {}, {}
     connections, queries = Counter(), Counter()
     numbers = itertools.count(1)
@@ -40,7 +44,7 @@ async def listen(resolver, reader, output):
 
     async def accept(reader, writer):
         src = writer.get_extra_info("peername")[0]
-        if len(streams) >= 256 or connections[src] >= 64:
+        if len(streams) >= (RUNTIME_CONNECTIONS if runtime else 256) or connections[src] >= 64:
             writer.close()
             return
         number = next(numbers)
@@ -73,9 +77,13 @@ async def listen(resolver, reader, output):
                 send(b"D", number, data)
                 await output.drain()
 
-        dst, port = writer.get_extra_info("sockname")
-        send(b"C", number, struct.pack("!4s4sH", socket.inet_aton(src), socket.inet_aton(dst), port))
-        timer = loop.call_later(IDLE, expire)
+        if runtime:
+            send(b"C", number)
+            timer = None
+        else:
+            dst, port = writer.get_extra_info("sockname")
+            send(b"C", number, struct.pack("!4s4sH", socket.inet_aton(src), socket.inet_aton(dst), port))
+            timer = loop.call_later(IDLE, expire)
         task = asyncio.create_task(upload())
 
         def failed(job):
@@ -94,7 +102,8 @@ async def listen(resolver, reader, output):
         except OSError:
             writer.transport.abort()
         finally:
-            timer.cancel()
+            if timer:
+                timer.cancel()
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             streams.pop(number)
@@ -127,10 +136,13 @@ async def listen(resolver, reader, output):
                 pending[number] = self.transport, peer, loop.call_later(5, finish, number)
                 send(b"U", number, data)
 
-    servers = [await asyncio.start_server(accept, "0.0.0.0", port) for port in (80, 443)]
-    for address in (resolver, "169.254.169.253"):
-        servers.append(await asyncio.start_server(accept, address, 53))
-        await loop.create_datagram_endpoint(DNS, local_addr=(address, 53))
+    if runtime:
+        servers = [await asyncio.start_server(accept, "127.0.0.1", 9001)]
+    else:
+        servers = [await asyncio.start_server(accept, "0.0.0.0", port) for port in (80, 443)]
+        for address in (resolver, "169.254.169.253"):
+            servers.append(await asyncio.start_server(accept, address, 53))
+            await loop.create_datagram_endpoint(DNS, local_addr=(address, 53))
     send(b"R")
     while True:
         op, number, size = struct.unpack("!cII", await reader.readexactly(9))
@@ -155,4 +167,4 @@ async def main(resolver):
 if __name__ == "__main__":
     if os.getuid() == 0:
         raise RuntimeError("Requires an unprivileged user")
-    asyncio.run(main(sys.argv[1]))
+    asyncio.run(main(sys.argv[1] if len(sys.argv) > 1 else None))

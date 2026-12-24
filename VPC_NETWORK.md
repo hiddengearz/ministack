@@ -52,9 +52,9 @@ selection stay unchanged.
 ### Service calls
 
 MiniStack starts a separate Docker exec in the trusted holder for each
-health check, invocation or Lambda Runtime Interface Emulator (RIE)
-request. It opens one connection to `127.0.0.1:8080` in that namespace.
-There is no service listener on the gateway and no routing by a
+AgentCore health check or invocation and each Lambda Zip request to
+the Runtime Interface Emulator (RIE). It opens one connection to `127.0.0.1:8080` in that namespace.
+These calls need no service listener on the gateway and no routing by a
 workload-supplied identifier. The helper cannot follow redirects. Each
 response frame requires a credit from the gateway and carries at most
 64 KiB. Header parsing, wire bytes, response size and elapsed time are
@@ -69,10 +69,16 @@ connections to port 8080 over the private IP. They do not govern service
 calls over loopback. A workload that listens on all interfaces can also
 receive traffic permitted by its security groups.
 
-Isolated Lambda images must serve the RIE invocation path on port 8080.
-Images that require a gateway-hosted Runtime API cannot run this way.
-The gateway's Node.js streaming callback is disabled in isolated mode.
-RIE may buffer output and drop error trailers.
+Lambda images use the [Runtime API](https://docs.aws.amazon.com/lambda/latest/dg/runtimes-api.html).
+The runtime polls `127.0.0.1:9001` inside its own network namespace. The
+metadata API uses the same address. Images need no RIE or port 8080.
+A private Docker exec in the holder carries up to eight connections to
+that environment's Runtime API on the gateway's loopback interface.
+It adds no route to the gateway. If the channel closes during an invocation,
+the invocation fails and MiniStack discards the environment.
+
+Zip functions still use RIE. The Node.js streaming callback is disabled
+for isolated Zip functions. RIE may buffer output and drop error trailers.
 
 ## Running CodeBuild in a VPC
 

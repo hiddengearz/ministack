@@ -1886,7 +1886,7 @@ def _isolation_error(config):
     if (_proxy_url_for(config) or config.get("_ms_runtime_api") or runs_snapstart_in_container(config)
             or not (LAMBDA_STRICT or LAMBDA_EXECUTOR == "docker" or config.get("PackageType") == "Image"
                     or not config.get("Runtime", "python3.12").startswith(("python", "nodejs", "provided")))):
-        return "VPC functions require the Docker RIE executor. Host, proxy and local execution are disabled."
+        return "VPC functions require the Docker executor. Host, proxy and local execution are disabled."
     return None
 
 
@@ -3025,6 +3025,26 @@ class _LiveResponse:
         self.chunks = asyncio.Queue()
         self.executed_version = "$LATEST"
         self.disconnected = False
+        self.slots = None
+
+    def bounded_sink(self, api):
+        # Charge even tiny writes before scheduling a callback on the ASGI
+        # loop. A byte limit alone would allow millions of queued callbacks.
+        self.slots = threading.BoundedSemaphore(8)
+
+        def publish(chunk):
+            while not self.disconnected and api.reusable and not self.task.done():
+                if self.slots.acquire(timeout=0.1):
+                    self.publish(chunk)
+                    return
+
+        return publish
+
+    async def _next_chunk(self):
+        chunk = await self.chunks.get()
+        if self.slots and chunk is not None:
+            self.slots.release()
+        return chunk
 
     def _deliver(self, chunk):
         if not self.disconnected:
@@ -3043,7 +3063,7 @@ class _LiveResponse:
         self.task = asyncio.create_task(run())
         self.task.add_done_callback(lambda task: None if task.cancelled() else task.exception())
         try:
-            return await self.chunks.get()
+            return await self._next_chunk()
         except asyncio.CancelledError:
             self.disconnected = True
             raise
@@ -3055,7 +3075,7 @@ class _LiveResponse:
                 while chunk is not None:
                     if chunk:
                         await send({"type": "http.response.body", "body": encode(chunk), "more_body": True})
-                    chunk = await self.chunks.get()
+                    chunk = await self._next_chunk()
                 result = await self.task
                 final = complete(result) if complete else b""
                 await send({"type": "http.response.body", "body": final, "more_body": False})
@@ -3796,6 +3816,9 @@ def _is_container_running(container) -> bool:
     try:
         workload = getattr(container, "_vpc_workload", None)
         if isinstance(workload, vpc_network.Workload):
+            api = _image_runtime_apis.get(container.id)
+            if api is not None and not api.reusable:
+                return False
             # A fresh environment must cover the maximum 15-minute invocation.
             if workload.role.record.get("Expiration", 0) <= time.time() + 900:
                 return False
@@ -4552,6 +4575,29 @@ def _rie_terminal_result(exc: BaseException, timeout: int, logs: str, request_id
     }
 
 
+def _read_container_logs(container, since=None, *, tail=None):
+    isolated = isinstance(getattr(container, "_vpc_workload", None), vpc_network.Workload)
+    kwargs = {"stdout": True, "stderr": True}
+    if since is not None:
+        kwargs["since"] = since
+    if tail is not None:
+        kwargs["tail"] = tail
+    if not isolated:
+        return container.logs(**kwargs).decode("utf-8", errors="replace").strip()
+    # A workload may print forever. Never buffer its entire log on the gateway.
+    kwargs.setdefault("tail", 1024)
+    stream = container.logs(**kwargs, stream=True, follow=False)
+    try:
+        data = bytearray()
+        for chunk in stream:
+            data.extend(chunk[:1048576 - len(data)])
+            if len(data) == 1048576:
+                break
+        return data.decode("utf-8", errors="replace").strip()
+    finally:
+        stream.close()
+
+
 def _invoke_rie(container, event: dict, timeout: int, request_id: str, *, relay=None) -> dict:
     """POST event to a running RIE container's HTTP endpoint."""
     import urllib.request
@@ -4564,23 +4610,6 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str, *, relay=
     isolated = isinstance(workload, vpc_network.Workload)
     if not isolated and isinstance(event, dict) and event.get("ResponseURL"):
         event = {**event, "ResponseURL": _rewrite_host_for_container(event["ResponseURL"])}
-    def read_logs(since=None):
-        kwargs = {"stdout": True, "stderr": True}
-        if since is not None:
-            kwargs["since"] = since
-        if not isolated:
-            return container.logs(**kwargs).decode("utf-8", errors="replace").strip()
-        # A workload may print forever. Never buffer its entire log on the gateway.
-        stream = container.logs(**kwargs, stream=True, follow=False, tail=1024)
-        try:
-            data = bytearray()
-            for chunk in stream:
-                data.extend(chunk[:1048576 - len(data)])
-                if len(data) == 1048576:
-                    break
-            return data.decode("utf-8", errors="replace").strip()
-        finally:
-            stream.close()
 
     max_attempts = int(timeout * 10) + 20
     dialed = None
@@ -4650,7 +4679,7 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str, *, relay=
                 parsed, raw_payload = body, True
             # The REPORT line can reach the container log after RIE has answered.
             deadline = time.monotonic() + 0.25
-            while (f"REPORT RequestId: {request_id}" not in (logs := read_logs(invoke_time))
+            while (f"REPORT RequestId: {request_id}" not in (logs := _read_container_logs(container, invoke_time))
                    and time.monotonic() < deadline):
                 time.sleep(0.05)
             # The two POSTs can finish in either order. Only the relay
@@ -4686,12 +4715,12 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str, *, relay=
         except (urllib.error.URLError, ConnectionRefusedError, OSError) as exc:
             if isolated and not isinstance(exc, (ConnectionRefusedError, TimeoutError, urllib.error.HTTPError)):
                 raise  # No retry after a possible delivery.
-            delivered = f"START RequestId: {request_id}" in read_logs(attempt_start)
+            delivered = f"START RequestId: {request_id}" in _read_container_logs(container, attempt_start)
             if delivered or not _rie_failure_is_retryable(exc):
                 # Once RIE logged START the runtime has the event: it exited
                 # mid-invoke. Re-sending would run the handler a second time
                 # (for a durable function, with a stale CheckpointToken).
-                logs = read_logs(attempt_start)
+                logs = _read_container_logs(container, attempt_start)
                 if delivered and _rie_failure_is_retryable(exc):
                     # The connection dropped after delivery: report the exit
                     # RIE logged, as AWS does ("Runtime exited with error").
@@ -4712,7 +4741,7 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str, *, relay=
             time.sleep(0.1)
             continue
     # Never became reachable
-    stdout = read_logs()
+    stdout = _read_container_logs(container)
     if dialed and container.status == "running":
         # The runtime is up but MiniStack cannot reach it: say where, not what the runtime last logged.
         return _service_error_response(
@@ -4738,18 +4767,22 @@ def _invoke_runtime_api(container, runtime_api, event, timeout: int, request_id:
     The deadline is the function's Timeout from the invocation's start. Before the runtime takes
     the event it also has the Init phase's 10 seconds (lambda-runtime-environment.html).
     """
-    if isinstance(event, dict) and event.get("ResponseURL"):
+    isolated = isinstance(getattr(container, "_vpc_workload", None), vpc_network.Workload)
+    if not isolated and isinstance(event, dict) and event.get("ResponseURL"):
         # As in _invoke_rie: the custom-resource callback must reach MiniStack from the container.
         event = {**event, "ResponseURL": _rewrite_host_for_container(event["ResponseURL"])}
     started = time.time()
     since = runtime_api.logs_since or started
+    publish = _response_chunk_sink.get()
+    if isinstance(publish, _LiveResponse):
+        publish = publish.bounded_sink(runtime_api)
     runtime_api.submit(request_id, json.dumps(event).encode(), deadline_ms=int((started + timeout) * 1000),
-                       function_arn=config.get("FunctionArn", ""), publish=_response_chunk_sink.get())
+                       function_arn=config.get("FunctionArn", ""), publish=publish)
 
     def _logs() -> str:
         runtime_api.logs_since = time.time()
         try:
-            return container.logs(stdout=True, stderr=True, since=since).decode("utf-8", errors="replace").strip()
+            return _read_container_logs(container, since)
         except Exception:
             return ""
 
@@ -5782,29 +5815,6 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
                 return _platform_fallback(f"pull failed: {exc}")
             raise RuntimeError(f"Failed to pull image {image}: {exc}")
 
-    # Lambda serves every execution environment the Runtime API and names it in the reserved
-    # AWS_LAMBDA_RUNTIME_API, which an image's runtime interface client requires (runtimes-api.html).
-    runtime_api = None
-    if not isolated and (package_type == "Image" or relay):
-        bind_host, api_host = _runtime_api_address(client, network)
-        if api_host == "host.docker.internal":
-            run_kwargs.setdefault("extra_hosts", {}).setdefault("host.docker.internal", "host-gateway")
-    if relay:
-        runtime_api = ContainerRuntimeAPI(bind_host)
-        container_env["_MS_STREAM_API"] = f"{api_host}:{runtime_api.port}"
-    elif not isolated and package_type == "Image":
-        from ministack.services import ec2
-
-        # Pick a stable emulated AZ for this environment, preferring a configured subnet.
-        subnets = (config.get("VpcConfig") or {}).get("SubnetIds") or []
-        zone_id = next((s["AvailabilityZoneId"] for sid in subnets
-                        if (s := ec2._subnets.get(sid)) and s.get("AvailabilityZoneId")),
-                       ec2._az_id_for_zone_name(get_region() + "a"))
-        runtime_api = ContainerRuntimeAPI(bind_host, zone_id=zone_id)
-        container_env["AWS_LAMBDA_RUNTIME_API"] = f"{api_host}:{runtime_api.port}"
-        container_env["AWS_LAMBDA_METADATA_API"] = container_env["AWS_LAMBDA_RUNTIME_API"]
-        container_env["AWS_LAMBDA_METADATA_TOKEN"] = runtime_api.metadata_token
-
     workload = None
     if isolated:
         from ministack.core.vpc_gateway import ExecutionRole
@@ -5815,18 +5825,48 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
             client, vpc["SubnetIds"], vpc.get("SecurityGroupIds", []),
             f"AWS Lambda VPC ENI-{config['FunctionName']}-{new_uuid()}", "lambda", run_kwargs["labels"])
         workload.role = role
-        try:
-            workload.configure(run_kwargs)
-            container_env.update(role.environment())
-        except Exception:
-            workload.close()
-            raise
+    runtime_api = None
 
     def _close_runtime_api():
-        if workload:
-            workload.close()
         if runtime_api is not None:
             runtime_api.close()
+        if workload:
+            workload.close()
+
+    try:
+        if workload:
+            workload.configure(run_kwargs)
+            container_env.update(role.environment())
+
+        # Lambda serves every execution environment the Runtime API and names it in the reserved
+        # AWS_LAMBDA_RUNTIME_API, which an image's runtime interface client requires (runtimes-api.html).
+        if isolated:
+            bind_host = api_host = "127.0.0.1"
+        elif package_type == "Image" or relay:
+            bind_host, api_host = _runtime_api_address(client, network)
+            if api_host == "host.docker.internal":
+                run_kwargs.setdefault("extra_hosts", {}).setdefault("host.docker.internal", "host-gateway")
+        if relay:
+            runtime_api = ContainerRuntimeAPI(bind_host)
+            container_env["_MS_STREAM_API"] = f"{api_host}:{runtime_api.port}"
+        elif package_type == "Image":
+            from ministack.services import ec2
+
+            # Pick a stable emulated AZ for this environment, preferring a configured subnet.
+            subnets = (config.get("VpcConfig") or {}).get("SubnetIds") or []
+            if workload:
+                subnets = [workload.eni["SubnetId"]]
+            zone_id = next((s["AvailabilityZoneId"] for sid in subnets
+                            if (s := ec2._subnets.get(sid)) and s.get("AvailabilityZoneId")),
+                           ec2._az_id_for_zone_name(get_region() + "a"))
+            runtime_api = ContainerRuntimeAPI(bind_host, zone_id=zone_id, holder=workload.holder if isolated else None)
+            container_env["AWS_LAMBDA_RUNTIME_API"] = f"{api_host}:{9001 if isolated else runtime_api.port}"
+            container_env["AWS_LAMBDA_METADATA_API"] = container_env["AWS_LAMBDA_RUNTIME_API"]
+            container_env["AWS_LAMBDA_METADATA_TOKEN"] = runtime_api.metadata_token
+
+    except Exception:
+        _close_runtime_api()
+        raise
 
     # Always create then start, never containers.run(): run() creates the
     # container before starting it and drops the handle when start raises, so
@@ -5873,8 +5913,10 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
             except Exception as exc:
                 logger.warning("Lambda %s: could not read %s to trust the gateway alongside it: %s",
                                config.get("FunctionName"), source, exc)
+        if runtime_api is not None and package_type == "Image" and (isolated or docker_platform):
+            runtime_api.logs_since = time.time()
         container.start()
-        if runtime_api is not None:
+        if runtime_api is not None and not isolated:
             # Only the environment itself may call its Runtime API. A loopback listener is reached
             # through the engine's forwarder, which hides the container's address.
             if runtime_api.bind_host == "127.0.0.1":
@@ -5898,12 +5940,9 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
             return _platform_fallback(f"container start failed: {exc}")
         raise
 
-    if docker_platform:
-        # A host with no emulation handler starts the container fine and its
-        # entrypoint dies instantly with an exec-format error — docker raises
-        # nothing, and without this check the failure surfaces later as an
-        # opaque invoke timeout. An immediate exit while pinned means the host
-        # cannot run the declared platform: fall back to the host's.
+    if docker_platform and docker_arch != _host_docker_arch(client):
+        # A foreign entrypoint can die immediately without emulation. On
+        # the native architecture let invoke report the exit and its logs.
         time.sleep(0.25)
         try:
             container.reload()
@@ -5912,7 +5951,7 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
             died = False
         if died:
             try:
-                tail = container.logs(tail=5).decode(errors="replace").strip()
+                tail = _read_container_logs(container, tail=5)
             except Exception:
                 tail = ""
             try:
@@ -6024,6 +6063,8 @@ def _execute_function_docker(func: dict, event: dict, request_id: str) -> dict:
                                                   vpc_network.Workload):
             raise RuntimeError("Missing VPC attachment")
         runtime_api = _image_runtime_apis.get(getattr(entry["container"], "id", None))
+        if package_type == "Image" and runtime_api is None and isolated_vpc(config):
+            raise RuntimeError("Missing VPC Runtime API")
         if runtime_api is not None and package_type == "Image":
             result = _invoke_runtime_api(entry["container"], runtime_api, event, timeout, request_id, config)
         elif runtime_api is not None:
@@ -6283,7 +6324,7 @@ def executions_in_flight() -> tuple[int, dict]:
 def _execute_function(func: dict, event: dict, request_id: str | None = None) -> dict:
     """Dispatch an invocation to the right executor and emit CloudWatch Logs.
 
-    - Image PackageType always uses the unified Docker RIE pool.
+    - Image PackageType uses the Runtime API in the Docker pool.
     - LAMBDA_EXECUTOR=docker routes Zip functions through the same pool.
     - provided runtimes use the in-process Runtime API (Go/Rust binaries).
     - python/nodejs use the subprocess warm worker pool.
@@ -9921,7 +9962,11 @@ async def handle_function_url_request(
 
 
 async def _execute_lambda_request(exec_record, event, request_id, live, thread_name):
-    token = _response_chunk_sink.set(live.publish if live is not None else None)
+    config = exec_record.get("config") or exec_record
+    sink = live.publish if live is not None else None
+    if live and config.get("PackageType") == "Image" and isolated_vpc(config):
+        sink = live
+    token = _response_chunk_sink.set(sink)
     try:
         return await run_reentrant(_execute_function_with_config_scope, exec_record, event, request_id,
                                    thread_name=thread_name)
