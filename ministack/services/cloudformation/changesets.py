@@ -512,7 +512,7 @@ def _resolve_props_for_diff(template, params, stack_name, stack_id):
     if not template:
         return {}
     try:
-        conditions = _evaluate_conditions(template, params)
+        conditions = _evaluate_conditions(template, params, stack_name, stack_id)
     except Exception:
         conditions = {}
     mappings = template.get("Mappings", {})
@@ -704,7 +704,7 @@ def _create_change_set(params):
         template = copy.deepcopy(stack["_template"])
     try:
         validate_template_support(
-            template, _evaluate_conditions(template, param_values), params=param_values)
+            template, _evaluate_conditions(template, param_values, stack_name, stack_id), params=param_values)
     except ValueError as exc:
         return _rejected(str(exc))
 
@@ -1082,7 +1082,7 @@ def _execute_change_set(params):
         for k, v in param_values.items()
     ]
     with _stack_region_context(stack, stack_id):
-        stack["_conditions"] = _evaluate_conditions(template, param_values)
+        stack["_conditions"] = _evaluate_conditions(template, param_values, real_stack_name, stack_id)
 
         _add_event(stack_id, real_stack_name, real_stack_name,
                    "AWS::CloudFormation::Stack", f"{status_prefix}_IN_PROGRESS",
@@ -1140,7 +1140,7 @@ async def _import_resources_async(cs, stack, new_stack):
     """Adopt an IMPORT change set's resources unchanged; one that cannot be read rolls it back."""
     stack_id, stack_name = stack["StackId"], stack["StackName"]
     template, param_values = cs["_template"], cs["_resolved_params"]
-    conditions = _evaluate_conditions(template, param_values)
+    conditions = _evaluate_conditions(template, param_values, stack_name, stack_id)
     definitions = template.get("Resources", {})
     entries = {e["LogicalResourceId"]: e for e in cs["_resources_to_import"]}
     order = [lid for lid in _topological_sort(definitions, conditions) if lid in entries]

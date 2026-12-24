@@ -5257,7 +5257,7 @@ def _cfn_nested_stack_deploy(logical_id, props, parent_stack_name, *,
         "_template": template,
         "_template_body": template_body,
         "_resolved_params": param_values,
-        "_conditions": _evaluate_conditions(template, param_values),
+        "_conditions": _evaluate_conditions(template, param_values, child_name, child_stack_id),
         "_parent_stack_name": parent_stack_name,
         # AWS: ParentId is the direct parent, RootId the top-level stack at every depth.
         "RootId": _nested_root_id(parent_stack_name),
