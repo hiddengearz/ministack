@@ -325,7 +325,8 @@ An unsigned request has `aws:PrincipalAccount` set to `anonymous`.
   does not change the public gateway path.
 * With a policy, Logs and ECR API requests are limited to the operations and
   resource fields in `_JSON_RESOURCES` (`ministack/core/vpc_gateway.py`).
-  Others are refused.
+  ECR also supports `DescribeRepositories`. The policy must allow every
+  named repository, or `*` if no names are supplied. Other operations are refused.
 * A request signed for another region is refused. So is a
   request that repeats a query parameter, except to API Gateway. An S3
   access point needs a policy that allows both the access point and its

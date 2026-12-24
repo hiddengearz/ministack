@@ -363,7 +363,7 @@ async def handle_request(method, path, headers, body, query_params):
     else:
         try:
             data = json.loads(body) if body else {}
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return error_response_json("SerializationException", "Invalid JSON", 400)
 
     handlers = {
@@ -481,7 +481,9 @@ def _paged(data, key, items):
 
 
 def _describe_repositories(data):
-    names = data.get("repositoryNames", [])
+    names = data.get("repositoryNames", []) if isinstance(data, dict) else None
+    if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+        return error_response_json("SerializationException", "Expected a list of repository names", 400)
 
     if names:
         repos = []
