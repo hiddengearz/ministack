@@ -7051,3 +7051,16 @@ def test_session_tag_policy_variable(iam, iam_user, s3, auth_enabled):
                     assert exc.value.response["Error"]["Code"] == "AccessDenied"
                 else:
                     assert client.get_object(Bucket=name, Key=key)["Body"].read() == b"ok"
+
+
+@pytest.mark.parametrize("service, operation, action", [
+    ("sqs", "SendMessageBatch", "sqs:SendMessage"),
+    ("sqs", "DeleteMessageBatch", "sqs:DeleteMessage"),
+    ("sqs", "ChangeMessageVisibilityBatch", "sqs:ChangeMessageVisibility"),
+    ("sns", "PublishBatch", "sns:Publish"),
+])
+@pytest.mark.parametrize("protocol", ["query", "json"])
+def test_batch_iam_action(service, operation, action, protocol):
+    headers = {"x-amz-target": f"{service}.{operation}"} if protocol == "json" else {}
+    params = {"Action": operation} if protocol == "query" else {}
+    assert extract_iam_action(service, "POST", "/", headers, b"", params) == action

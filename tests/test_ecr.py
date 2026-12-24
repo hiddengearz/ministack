@@ -1877,3 +1877,57 @@ def test_ecr_registry_host_held_image_resolves_in_callers_scope(ecr_module_state
     monkeypatch.delenv("ECR_REGISTRY_HOST")
     with request_scope("111111111111", "eu-west-1"):
         assert ecr_svc._held_image("localhost:4566/held-local:v1") is None
+
+
+@pytest.mark.auth_contract
+def test_describe_repositories_permissions(ecr, iam_user, auth_enabled):
+    names = [f"team/{_uuid_mod.uuid4().hex}" for _ in range(2)]
+    allowed, refused = [ecr.create_repository(repositoryName=n)["repository"]["repositoryArn"] for n in names]
+    client = iam_user(policy={"Statement": [{
+        "Effect": "Allow", "Action": "ecr:DescribeRepositories", "Resource": allowed,
+    }]}).client("ecr")
+
+    assert client.describe_repositories(repositoryNames=names[:1])["repositories"][0]["repositoryArn"] == allowed
+    for args in ({"repositoryNames": names}, {}):
+        if auth_enabled:
+            with pytest.raises(ClientError) as exc:
+                client.describe_repositories(**args)
+            error = exc.value.response["Error"]
+            assert "AccessDenied" in error["Code"]
+            if args:
+                assert refused in error["Message"]
+        else:
+            assert len(client.describe_repositories(**args)["repositories"]) >= 2
+
+
+def test_describe_repositories_endpoint_policy():
+    from ministack.core import iam_evaluator, vpc_gateway
+
+    headers = {"x-amz-target": "AmazonEC2ContainerRegistry_V20150921.DescribeRepositories"}
+    statement = {"Principal": "*", "Effect": "Allow", "Action": "ecr:DescribeRepositories",
+                 "Resource": f"arn:aws:ecr:{get_region()}:{get_account_id()}:repository/team/*"}
+
+    def permitted(body):
+        return vpc_gateway.service_allowed("ecr", "POST", "/", headers, body, {})
+
+    token = iam_evaluator.request_endpoint.set({"PolicyDocument": {"Statement": [statement]}})
+    try:
+        assert permitted(b'{"repositoryNames":["team/a","team/b"]}')
+        assert not permitted(b'{"repositoryNames":["team/a","other/b"]}')
+        assert not permitted(b'{}')
+        statement["Resource"] = "*"
+        assert permitted(b'{}')
+        for body in (b'{', b'[]', b'{"repositoryNames":"team/a"}', b'{"repositoryNames":["team/a",null]}'):
+            assert not permitted(body)
+    finally:
+        iam_evaluator.request_endpoint.reset(token)
+
+
+def test_describe_repositories_malformed_body():
+    from ministack.core.iam_actions import extract_resource_arn
+
+    headers = {"x-amz-target": "AmazonEC2ContainerRegistry_V20150921.DescribeRepositories"}
+    for body in (b'[]', b'{"repositoryNames":[{}]}', b'{"repositoryNames":42}', b'\xff'):
+        assert extract_resource_arn("ecr", "POST", "/", headers, body, {}, REGION, get_account_id()) == "*"
+        status, _, _ = asyncio.run(ecr_svc.handle_request("POST", "/", headers, body, {}))
+        assert status == 400

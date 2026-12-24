@@ -827,6 +827,14 @@ def agentcore_runtime_arns(path: str, query_params: dict) -> tuple[str, str] | N
     return call[1], f"{call[1]}/runtime-endpoint/{agentcore_qualifier(query_params) or 'DEFAULT'}"
 
 
+_BATCH_IAM_ACTIONS = {
+    ("sqs", "SendMessageBatch"): "SendMessage",
+    ("sqs", "DeleteMessageBatch"): "DeleteMessage",
+    ("sqs", "ChangeMessageVisibilityBatch"): "ChangeMessageVisibility",
+    ("sns", "PublishBatch"): "Publish",
+}
+
+
 def extract_iam_action(service: str, method: str, path: str,
                        headers: dict, body: bytes,
                        query_params: dict) -> str | None:
@@ -846,12 +854,11 @@ def extract_iam_action(service: str, method: str, path: str,
         # Tier 1: Action query param (query-protocol services)
         action_name = _action_from_query(query_params, body,
                                          headers.get("content-type", ""))
+        if not action_name:
+            # Tier 2: X-Amz-Target header (JSON-protocol services)
+            action_name = _action_from_target(headers)
         if action_name:
-            return f"{namespace}:{action_name}"
-
-        # Tier 2: X-Amz-Target header (JSON-protocol services)
-        action_name = _action_from_target(headers)
-        if action_name:
+            action_name = _BATCH_IAM_ACTIONS.get((service, action_name), action_name)
             return f"{namespace}:{action_name}"
 
     # Tier 3: REST path-based mapping
@@ -1440,6 +1447,9 @@ def extract_resource_arn(service: str, method: str, path: str,
         return "*"
 
     if service == "ecr":
+        if _action_from_target(headers) == "DescribeRepositories":
+            resources = ecr_repository_arns(body, region, account_id)
+            return resources[0] if resources else "*"
         name = _safe_json_field(body, "repositoryName")
         if name:
             return f"arn:aws:ecr:{region}:{account_id}:repository/{name}"
@@ -2100,6 +2110,18 @@ def _dynamodb_table_arn(table: str, region: str, account_id: str) -> str:
     if table.startswith("arn:"):
         return table
     return f"arn:aws:dynamodb:{region}:{account_id}:table/{table}"
+
+
+def ecr_repository_arns(body: bytes, region: str, account_id: str) -> list[str]:
+    """DescribeRepositories checks '*' for a listing. An empty result signals malformed input."""
+    try:
+        data = json.loads(body or b"{}")
+    except (ValueError, TypeError, RecursionError):
+        return []
+    names = data.get("repositoryNames", []) if isinstance(data, dict) else None
+    if not isinstance(names, list) or any(not isinstance(n, str) or not n.strip() or ":" in n for n in names):
+        return []
+    return [f"arn:aws:ecr:{region}:{account_id}:repository/{name}" for name in names] or ["*"]
 
 
 def dynamodb_resource_arns(body: bytes, region: str, account_id: str) -> list[str]:
