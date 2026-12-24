@@ -1140,7 +1140,7 @@ def _bus_policy_document(policy):
             return None
         if readable is not None:
             evaluable.append(readable)
-    return {"Version": "2012-10-17", "Statement": evaluable}
+    return {"Version": policy.get("Version") if isinstance(policy, dict) else None, "Statement": evaluable}
 
 
 def _foreign_bus_denial(entries):
@@ -2782,7 +2782,8 @@ def _events_may_assume(role, rule, service="events.amazonaws.com"):
     )
 
     try:
-        statements = json.loads(role.get("AssumeRolePolicyDocument") or "{}").get("Statement", [])
+        trust = json.loads(role.get("AssumeRolePolicyDocument") or "{}")
+        statements = trust.get("Statement", [])
     except (ValueError, AttributeError):
         return False
     ctx = EvalContext(
@@ -2811,7 +2812,7 @@ def _events_may_assume(role, rule, service="events.amazonaws.com"):
                 "sts:AssumeRole", [actions] if isinstance(actions, str) else actions,
                 [not_actions] if isinstance(not_actions, str) else not_actions):
             continue
-        if not _conditions_met(stmt.get("Condition") or {}, ctx):
+        if not _conditions_met(stmt.get("Condition") or {}, ctx, trust.get("Version") == "2012-10-17"):
             continue
         if stmt.get("Effect") == "Deny":
             return False
