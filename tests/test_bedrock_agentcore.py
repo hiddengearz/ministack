@@ -829,6 +829,134 @@ def _fake_docker(monkeypatch, port, *, fail=False, network=None, networks=None,
     return started, removed
 
 
+@pytest.fixture
+def startup(monkeypatch):
+    from ministack.services import lambda_svc
+
+    started, removed = _fake_docker(monkeypatch, 8080)
+    monkeypatch.setattr(lambda_svc, "_wire_cognito_issuer_host", lambda *args, **kwargs: None)
+    runtime = agentcore._runtimes[_runtime("startup")["agentRuntimeId"]]
+    clock = types.SimpleNamespace(now=0)
+
+    def advance(seconds):
+        clock.now += seconds
+
+    clock.time = agentcore.time.time
+    clock.monotonic = lambda: clock.now
+    clock.sleep = advance
+    monkeypatch.setattr(agentcore, "time", clock)
+    monkeypatch.setattr(agentcore, "_ensure_vpc_expiry", lambda: None)
+    monkeypatch.setattr(agentcore, "_attach_session", lambda *_: types.SimpleNamespace(holder=None, close=lambda: None))
+
+    def configure(isolated, ping):
+        monkeypatch.setattr(agentcore, "_isolated", lambda _: isolated)
+        monkeypatch.setattr(agentcore.vpc_service, "Response", ping)
+        monkeypatch.setattr(agentcore, "_local_open", ping)
+
+    try:
+        yield runtime, configure, clock, started, removed
+    finally:
+        agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+
+
+def _ping_response(status):
+    from io import BytesIO
+
+    response = BytesIO()
+    response.status = status
+    return response
+
+
+@pytest.mark.parametrize("isolated", [True, False])
+@pytest.mark.parametrize("failure", [TimeoutError, ConnectionResetError, 503])
+def test_startup_retries(startup, isolated, failure):
+    runtime, configure, clock, started, _ = startup
+
+    def ping(*args, **kwargs):
+        if not clock.now:
+            clock.now = 31
+            if failure != 503:
+                raise failure()
+            return _ping_response(503)
+        return _ping_response(200)
+
+    configure(isolated, ping)
+    agentcore._runtime_container(runtime)
+    assert clock.now > 31
+    assert len(started) == 1
+
+
+@pytest.mark.parametrize("isolated", [True, False])
+def test_startup_deadline(startup, isolated):
+    runtime, configure, clock, _, removed = startup
+
+    def ping(*args, **kwargs):
+        clock.now += 1
+        raise ConnectionRefusedError()
+
+    configure(isolated, ping)
+    status, headers, body = _invoke(runtime["agentRuntimeArn"])
+    assert status == 424
+    assert headers["x-amzn-errortype"] == "RuntimeClientError"
+    assert json.loads(body)["message"] == (
+        "Runtime initialization time exceeded. Please make sure that initialization completes in 120s.")
+    assert 120 <= clock.now < 121
+    assert removed == [True]
+
+
+def test_startup_exit(startup, monkeypatch):
+    from unittest.mock import Mock
+
+    runtime, configure, clock, _, removed = startup
+    containers = agentcore._docker_client().containers
+    create = containers.create
+
+    def exited(*args, **kwargs):
+        container = create(*args, **kwargs)
+        container.status = "exited"
+        return container
+
+    monkeypatch.setattr(containers, "create", exited)
+    ping = Mock(side_effect=ConnectionRefusedError)
+    configure(False, ping)
+    with pytest.raises(RuntimeError, match="Could not start runtime image.*Container did not become ready"):
+        agentcore._runtime_container(runtime)
+    ping.assert_not_called()
+    assert clock.now == 0
+    assert removed == [True]
+
+
+@pytest.mark.parametrize("isolated", [True, False])
+def test_startup_other_session(startup, isolated):
+    from concurrent.futures import ThreadPoolExecutor
+
+    runtime, configure, _, started, removed = startup
+    waiting = threading.Event()
+    release = threading.Event()
+
+    def ping(*args, **kwargs):
+        if not waiting.is_set():
+            waiting.set()
+            assert release.wait(5)
+            raise TimeoutError()
+        return _ping_response(200)
+
+    configure(isolated, ping)
+    with ThreadPoolExecutor(3) as pool:
+        first = pool.submit(agentcore._runtime_container, runtime, "first")
+        try:
+            assert waiting.wait(2)
+            same = pool.submit(agentcore._runtime_container, runtime, "first")
+            other = pool.submit(agentcore._runtime_container, runtime, "other")
+            other.result(timeout=2)
+            assert not same.done()
+        finally:
+            release.set()
+        assert first.result() is same.result()
+    assert len(started) == 2
+    assert not removed
+
+
 def _worker(response_status=200):
     requests = []
 
@@ -910,6 +1038,8 @@ def test_container_image_invoked_and_removed(monkeypatch):
 
 def _healthy(monkeypatch):
     class Healthy:
+        status = 200
+
         def __enter__(self):
             return self
 
@@ -1000,6 +1130,8 @@ def test_container_on_ministack_network_reaches_it_by_its_advertised_name(monkey
 def test_container_joins_ministack_network(monkeypatch):
     started, _ = _fake_docker(monkeypatch, 8080, network="ministack-net")
     class Healthy:
+        status = 200
+
         def __enter__(self):
             return self
 
@@ -1025,6 +1157,8 @@ def test_container_joins_docker_network_when_ministack_has_several(monkeypatch):
         "another-session": {"IPAddress": "10.9.0.2"}, "home": {"IPAddress": "127.0.0.1"}})
 
     class Healthy:
+        status = 200
+
         def __enter__(self):
             return self
 
@@ -1356,7 +1490,11 @@ def test_idle_and_max_lifetime_end_a_session(monkeypatch):
         asyncio.run(body.runner(_discard, None))
 
     try:
-        invoke()
+        _, _, pending = _invoke(arn, _session_headers(_SESSION_A))
+        now[0] += 61
+        agentcore._reap_expired_sessions()
+        assert not removed
+        asyncio.run(pending.runner(_discard, None))
         now[0] += 50
         invoke()                      # used within the idle window: same container
         assert len(started) == 1
@@ -3626,3 +3764,94 @@ def test_container_trusts_the_gateway_under_use_ssl(monkeypatch, tmp_path):
             assert stat.S_IMODE(os.stat(source).st_mode) == 0o644, source
     finally:
         agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+@pytest.mark.parametrize("gap", [False, True], ids=["headers", "between_chunks"])
+@pytest.mark.parametrize("outcome", ["success", "timeout", "disconnect"])
+def test_invocation_wait(monkeypatch, isolated, gap, outcome):
+    import socket
+    import struct
+
+    from ministack import app
+
+    service = agentcore.vpc_service
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        client = socket.create_connection(listener.getsockname())
+        peer, _ = listener.accept()
+
+    # Scale the old and new limits down to 20 and 300 milliseconds.
+    def scaled(timeout):
+        if outcome == "disconnect":
+            return 0.3
+        return {30: 0.02, 900: 0.3}[timeout]
+
+    monkeypatch.setattr(service, "HEADER_TIMEOUT", scaled(service.HEADER_TIMEOUT))
+    if isolated:
+        url = object.__new__(agentcore.vpc_network.Workload)
+        url.holder = types.SimpleNamespace(exec_run=lambda *a, **kw: (0, client))
+
+        def frame(data):
+            return struct.pack("!B3xII", 1, len(data) + 4, len(data)) + data
+
+        peer.sendall(struct.pack("!B3xI", 1, 1) + b"R")
+        first = frame(b'[200, {}]') + frame(b"a")
+        last = frame(b"b") + frame(b"")
+    else:
+        url = "http://127.0.0.1:8080/invocations"
+
+        def connect(address, timeout, *args):
+            client.settimeout(scaled(timeout) if timeout in (30, 900) else timeout)
+            return client
+
+        monkeypatch.setattr(socket, "create_connection", connect)
+        first = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na"
+        last = b"b"
+
+    def invoke(*args):
+        return agentcore._invoke_container(url, b"{}", {}, "application/json", "session")
+
+    monkeypatch.setattr(agentcore, "_invoke_agent_runtime", invoke)
+    frames = []
+    messages = asyncio.Queue()
+    messages.put_nowait({"type": "http.request", "body": b"{}"})
+
+    async def send(message):
+        frames.append(message)
+
+    async def run():
+        scope = {"type": "http", "method": "POST", "path": "/runtimes/test/invocations",
+                 "headers": [(b"authorization", b"AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/bedrock-agentcore/aws4_request")]}
+        if gap:
+            peer.sendall(first)
+        task = asyncio.create_task(app.app(scope, messages.get, send))
+        try:
+            peer.setblocking(False)
+            await asyncio.wait_for(asyncio.get_running_loop().sock_recv(peer, 4096), 1)
+            if gap:
+                while not frames or frames[-1].get("body") != b"a":
+                    assert not task.done()
+                    await asyncio.sleep(0.001)
+            if outcome == "disconnect":
+                messages.put_nowait({"type": "http.disconnect"})
+                await asyncio.wait_for(task, 0.1)
+            else:
+                await asyncio.sleep(0.06)
+                assert not task.done()
+                if outcome == "success":
+                    peer.sendall(last if gap else first + last)
+                await asyncio.wait_for(task, 0.6)
+                if outcome == "timeout" and not gap:
+                    assert frames[0]["status"] == 424
+                else:
+                    assert frames[0]["status"] == 200
+                    assert b"".join(f.get("body", b"") for f in frames) == (b"ab" if outcome == "success" else b"a")
+                    assert frames[-1]["more_body"] == (outcome == "timeout")
+            assert client.fileno() == -1
+        finally:
+            peer.close()
+
+    with client, peer:
+        asyncio.run(asyncio.wait_for(run(), 2))
