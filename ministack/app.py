@@ -4226,6 +4226,7 @@ def _stop_docker_containers(include_unlabelled: bool = False):
         return
     container_reaper.reap_all(client, include_unlabelled=include_unlabelled)
     container_reaper.reap_volumes(client, "ecs")
+    container_reaper.reap_volumes(client, "agentcore")
     # *_PERSIST=0 keeps no data across a restart, so that service's named volumes go too.
     for service, flag in (("rds", "RDS_PERSIST"), ("mwaa", "MWAA_PERSIST"), ("dsql", "DSQL_PERSIST")):
         if os.environ.get(flag, "0").lower() not in ("1", "true", "yes"):

@@ -2117,7 +2117,7 @@ def _reap_expired_sessions(*, isolated_only=False):
 
 def _remove_container(container):
     try:
-        container.remove(force=True)
+        container.remove(force=True, v=True)
     except Exception:
         logger.exception("Could not remove AgentCore runtime container")
     finally:
@@ -2756,6 +2756,70 @@ def _ci_root_exec(client, container, script):
     return client.api.exec_inspect(exec_id).get("ExitCode"), output.decode("utf-8", "replace")
 
 
+# Keep an open descriptor through Docker's temporary mounts for put_archive.
+# Arm autoclear immediately so even killing the helper releases an unused loop.
+_CI_DISK_SETUP = """
+truncate -s 10G /disk/image
+mkfs.ext4 -q -m0 -O ^has_journal -E lazy_itable_init=1,nodiscard /disk/image
+for attempt in 1 2 3 4 5; do
+    n=$(python -c 'import fcntl; print(fcntl.ioctl(open("/dev/loop-control", "rb"), 0x4C82))')
+    dev=/dev/loop$n
+    [ -b "$dev" ] || mknod "$dev" b 7 "$n"
+    if losetup "$dev" /disk/image; then
+        exec 9<>"$dev"
+        losetup -d "$dev"
+        mknod /disk/device b 7 "$n"
+        exec sleep 180
+    fi
+done
+exit 1
+"""
+
+
+def _ci_disk(client, labels):
+    import docker
+
+    image = vpc_network._own_image(client)
+    labels = {**labels, "ministack.agentcore.disk-helper": "true"}
+    volume = helper = None
+    try:
+        volume = client.volumes.create(labels=labels)
+        helper = client.containers.create(
+            image, entrypoint=["/bin/sh", "-ec"], command=[_CI_DISK_SETUP],
+            privileged=True, network_mode="none", labels=labels, healthcheck={"test": ["NONE"]},
+            volumes={volume.name: {"bind": "/disk", "mode": "rw"}})
+        helper.start()
+        code, _ = helper.exec_run(["sh", "-c", "until [ -b /disk/device ]; do sleep 0.1; done"])
+        if code != 0:
+            raise RuntimeError("loop device unavailable")
+        driver = docker.types.DriverConfig("local", {
+            "type": "ext4", "device": volume.attrs["Mountpoint"] + "/device"})
+        mount = docker.types.Mount(_CI_HOME, None, type="volume", no_copy=True, labels=labels, driver_config=driver)
+        return helper, volume, mount
+    except Exception:
+        if helper is None:
+            _remove_orphan_containers(client, labels)
+        if volume is not None:
+            _ci_release_disk(helper, volume)
+        else:
+            container_reaper.reap_volumes(client, "agentcore", labels=[
+                f"{key}={value}" for key, value in labels.items() if key.startswith("ministack.agentcore.")])
+        raise
+
+
+def _ci_release_disk(helper, volume):
+    if helper is not None:
+        try:
+            helper.exec_run(["sh", "-c", "if [ -b /disk/device ]; then losetup -d /disk/device; fi"])
+        except Exception:
+            logger.debug("Code Interpreter disk helper already exited", exc_info=True)
+        _remove_container(helper)
+    try:
+        volume.remove()
+    except Exception:
+        logger.exception("Could not remove Code Interpreter disk image")
+
+
 def _ci_start_container(interpreter, session_id):
     client = _docker_client()
     if client is None:
@@ -2810,30 +2874,61 @@ def _ci_start_container(interpreter, session_id):
     try:
         if isolated:
             workload = _attach_session(client, interpreter, run_kwargs, interpreter=True)
+        run_kwargs["labels"] = {**labels, "ministack.agentcore.session-container": "true"}
+        disk = None
         try:
-            container = client.containers.create(image, **run_kwargs)
-        except docker.errors.ImageNotFound:
-            client.images.pull(image)
-            container = client.containers.create(image, **run_kwargs)
-        if workload:
-            container._vpc_workload = workload
-        for target, source in trust_copies:
-            lambda_svc._docker_cp_file(container, source, target)
-        container.start()
+            if self_container is None:
+                raise RuntimeError("MiniStack is running outside Docker")
+            disk = _ci_disk(client, labels)
+            run_kwargs["mounts"] = [disk[2]]
+        except Exception as exc:
+            logger.warning("Code Interpreter using shared disk: %s", exc)
+        while True:
+            copying = False
+            try:
+                try:
+                    container = client.containers.create(image, **run_kwargs)
+                except docker.errors.ImageNotFound:
+                    client.images.pull(image)
+                    container = client.containers.create(image, **run_kwargs)
+                copying = True
+                for target, source in trust_copies:
+                    lambda_svc._docker_cp_file(container, source, target)
+                copying = False
+                container.start()
+                break
+            except Exception as exc:
+                if not disk or (copying and "mount" not in str(exc).lower()):
+                    raise
+                if container is not None:
+                    _remove_container(container)
+                    container = None
+                else:
+                    _remove_orphan_containers(client, run_kwargs["labels"])
+                logger.warning("Code Interpreter using shared disk: %s", exc)
+                run_kwargs.pop("mounts")
+            finally:
+                if disk:
+                    _ci_release_disk(*disk[:2])
+                    disk = None
         code, output = _ci_root_exec(client, container, (
-            f"mkdir -p {_CI_HOME} && chown {_CI_USER} {_CI_HOME} && "
+            f"mkdir -p {_CI_HOME} && " +
+            (f"rmdir {_CI_HOME}/lost+found && " if "mounts" in run_kwargs else "") +
+            f"chown {_CI_USER} {_CI_HOME} && "
             "if [ -x /bin/bash ]; then echo /bin/bash; else echo /bin/sh; fi"))
         if code != 0:
             raise RuntimeError(f"could not prepare the session directory: {output.strip()}")
         container._ministack_shell = output.strip().splitlines()[-1]
         container._ministack_network = session_network
+        if workload:
+            container._vpc_workload = workload
     except Exception:
         if container is not None:
             _remove_container(container)
         else:
-            if workload:
-                workload.close()
-            _remove_orphan_containers(client, labels)
+            _remove_orphan_containers(client, run_kwargs["labels"])
+        if workload:
+            workload.close()
         if session_network is not None:
             _ci_remove_network(session_network)
         raise
