@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, master]
   pull_request:
-    branches: [main, master]
+    branches: [main, master, "parity/**"]
 
 # A new push to the same PR makes the in-flight run's result irrelevant — stop
 # it competing for runners with the one that supersedes it. Runs on main are
