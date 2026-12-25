@@ -7104,3 +7104,12 @@ def test_dynamodb_leading_keys_of_an_index_query(ddb, iam_user, auth_enabled):
                 assert exc.value.response["Error"]["Code"] == "AccessDeniedException"
     finally:
         ddb.delete_table(TableName=name)
+
+
+@pytest.mark.parametrize("operation,suffix", [("Query", "/index/by-email"), ("Scan", "/index/by-email"),
+                                              ("GetItem", ""), ("PutItem", ""), ("DeleteItem", "")])
+def test_dynamodb_stray_index_name_does_not_change_the_resource(operation, suffix):
+    headers = {"x-amz-target": f"DynamoDB_20120810.{operation}"}
+    body = json.dumps({"TableName": "users", "IndexName": "by-email"}).encode()
+    assert extract_resource_arn("dynamodb", "POST", "/", headers, body, {}, "us-east-1", "123") == (
+        f"arn:aws:dynamodb:us-east-1:123:table/users{suffix}")

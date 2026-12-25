@@ -1193,7 +1193,7 @@ def extract_resource_arn(service: str, method: str, path: str,
         return f"arn:aws:s3:::{bucket}"
 
     if service == "dynamodb":
-        resources = dynamodb_resource_arns(body, region, account_id)
+        resources = dynamodb_resource_arns(body, region, account_id, _action_from_target(headers))
         if resources:
             return resources[0]
         return "*"
@@ -2170,7 +2170,13 @@ def route53resolver_resource_arns(headers: dict, body: bytes, region: str, accou
     return arns or ["*"]
 
 
-def dynamodb_resource_arns(body: bytes, region: str, account_id: str) -> list[str]:
+# The operations whose input has an IndexName. Any other ignores one, so it must not name the resource.
+_DYNAMODB_INDEX_OPERATIONS = frozenset({
+    "Query", "Scan", "SearchVectors", "DescribeContributorInsights", "UpdateContributorInsights",
+})
+
+
+def dynamodb_resource_arns(body: bytes, region: str, account_id: str, operation: str | None = None) -> list[str]:
     """Return every table ARN addressed by a DynamoDB JSON request."""
     try:
         data = json.loads(body or b"{}")
@@ -2182,7 +2188,7 @@ def dynamodb_resource_arns(body: bytes, region: str, account_id: str) -> list[st
         # Tag and resource-policy actions are checked on the table or stream they name.
         return [resource]
     if isinstance(table, str) and table:
-        index = data.get("IndexName")
+        index = data.get("IndexName") if operation is None or operation in _DYNAMODB_INDEX_OPERATIONS else None
         suffix = f"/index/{index}" if isinstance(index, str) and index else ""
         return [_dynamodb_table_arn(table, region, account_id) + suffix]
     else:
