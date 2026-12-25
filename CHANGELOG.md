@@ -26,6 +26,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - **CloudFormation — conditions** — Conditions now resolve `Fn::Join`, `Fn::FindInMap`, `Fn::Sub` and pseudo parameters such as `AWS::Region`. With default parameters, CDK bootstrap attaches `AdministratorAccess` to the execution role instead of an empty policy ARN.
 - **IAM** — Policies with version `2012-10-17` now resolve variables such as session tags in resource ARNs and string and ARN conditions.
 - **IAM** — SQS batch requests and SNS `PublishBatch` now use the same permissions as their single-message operations.
+- **DynamoDB** — `dynamodb:LeadingKeys` on an index `Query` now holds the index's partition key value. It was missing when the index and table keys differ, so a policy requiring it denied the query.
 - **Route 53 Resolver** — IAM policies can now name DNS Firewall resources, such as `firewall-config/*`. Every call was checked against `*`, so a policy limited to a resource was denied.
 - **ECR** — IAM and VPC endpoint policies now check each repository named in `DescribeRepositories`. Listing all repositories requires `*`.
 - **AgentCore Code Interpreter** — Each session gets a private 10 GB working disk when Docker supports loop devices. Otherwise sessions share the host disk and log a warning.

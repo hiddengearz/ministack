@@ -2301,14 +2301,18 @@ _DYNAMODB_TRANSACT_ITEM_ACTIONS = {
 
 
 def _dynamodb_partition_key(table_arn: str) -> str | None:
-    """The partition key attribute of the table an ARN names, or None when the table is unknown."""
+    """The partition key attribute of the table or index an ARN names, or None when it is unknown."""
     from ministack.services import dynamodb as ddb
 
     parts = table_arn.split(":", 5)
     if len(parts) < 6 or not parts[5].startswith("table/"):
         return None
-    table = ddb._tables.get_scoped(parts[4], parts[3], parts[5][len("table/"):].split("/", 1)[0])
-    for element in (table or {}).get("KeySchema", []):
+    name, _, index = parts[5][len("table/"):].partition("/index/")
+    keyed = ddb._tables.get_scoped(parts[4], parts[3], name.split("/", 1)[0]) or {}
+    if index:
+        indexes = (keyed.get("GlobalSecondaryIndexes") or []) + (keyed.get("LocalSecondaryIndexes") or [])
+        keyed = next((i for i in indexes if i.get("IndexName") == index), {})
+    for element in keyed.get("KeySchema", []):
         if element.get("KeyType") == "HASH":
             return element.get("AttributeName")
     return None
