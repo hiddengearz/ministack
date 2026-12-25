@@ -45,6 +45,7 @@ import base64
 import copy
 import datetime
 import http.client
+import io
 import json
 import logging
 import os
@@ -52,6 +53,7 @@ import re
 import secrets
 import socket
 import string
+import tarfile
 import threading
 import time
 import urllib.error
@@ -89,6 +91,7 @@ _memories = AccountRegionScopedDict()    # memoryId -> memory record
 _memory_events = AccountRegionScopedDict()   # memoryId -> {actorId -> {sessionId -> session}}
 _memory_records = AccountRegionScopedDict()  # memoryId -> {memoryRecordId -> record}
 _containers = {}  # (account, region, runtime id, version, session id or "") -> Docker container
+_session_storage = {}  # container key -> [Docker volume, when the session was last called]
 _ci_sessions = AccountRegionScopedDict()  # code interpreter sessionId -> session record
 _ci_containers = {}  # (account, region, code interpreter session id) -> Docker container
 _ci_tasks = {}  # (account, region, code interpreter session id) -> {taskId -> command task}
@@ -196,6 +199,8 @@ def reset():
         for container in _ci_containers.values():
             _ci_remove(container)
         _containers.clear()
+        for key in list(_session_storage):
+            _remove_session_storage(key)
         _ci_containers.clear()
         _ci_tasks.clear()
     _ci_sessions.clear()
@@ -1570,6 +1575,10 @@ def _delete_agent_runtime(runtime_id):
     if record is None:
         return _runtime_not_found(runtime_id)
     _stop_container(runtime_id)
+    with _container_lock:
+        prefix = _container_key(runtime_id, "")[:3]
+        for key in [key for key in _session_storage if key[:3] == prefix]:
+            _remove_session_storage(key)
     _resource_policies.pop(record["agentRuntimeArn"], None)
     for endpoint in (_endpoints.get(runtime_id) or {}).values():
         _resource_policies.pop(endpoint.get("agentRuntimeEndpointArn"), None)
@@ -2175,6 +2184,50 @@ def _reap_expired_sessions(*, isolated_only=False):
             continue
         if expired:
             _remove_container(_containers.pop(key))
+    for key, (_, last_used) in list(_session_storage.items()):
+        if key not in _containers and now - last_used > _SESSION_STORAGE_RETENTION:
+            _remove_session_storage(key)
+
+
+# AWS resets a session's storage after 14 days without a call.
+_SESSION_STORAGE_RETENTION = 14 * 86400
+
+
+def _session_storage_path(runtime):
+    """Where filesystemConfigurations mounts session storage, or None."""
+    for item in runtime.get("filesystemConfigurations") or []:
+        path = ((item or {}).get("sessionStorage") or {}).get("mountPath")
+        if path:
+            return path.rstrip("/")
+    return None
+
+
+def _session_storage_mount(client, key, path, labels):
+    """The session's storage, kept in a volume that outlives its containers. Caller holds _container_lock."""
+    import docker
+
+    if key not in _session_storage:
+        _session_storage[key] = [client.volumes.create(labels=labels), _session_clock()]
+    # no_copy: the directory starts empty on AWS, whatever the image has there.
+    return docker.types.Mount(path, _session_storage[key][0].name, type="volume", no_copy=True)
+
+
+def _open_session_storage(container, path):
+    """Let any image user write to the mount: AWS stores permissions on it but does not enforce them."""
+    with io.BytesIO() as buf:
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            info = tarfile.TarInfo(path.lstrip("/"))
+            info.type, info.mode = tarfile.DIRTYPE, 0o777
+            tar.addfile(info)
+        container.put_archive("/", buf.getvalue())
+
+
+def _remove_session_storage(key):
+    volume, _ = _session_storage.pop(key)
+    try:
+        volume.remove()
+    except Exception:
+        logger.exception("Could not remove AgentCore session storage")
 
 
 def _remove_container(container):
@@ -2391,6 +2444,9 @@ def _start_runtime_container(runtime, session_id=None):
                     run_image = ecr.load_held_image(client, image)
                     if run_image is None:
                         raise RuntimeError("not found in this MiniStack's ECR for the host platform")
+                storage_path = _session_storage_path(runtime) if key[4] else None
+                if storage_path:
+                    run_kwargs["mounts"] = [_session_storage_mount(client, key, storage_path, labels)]
                 if isolated:
                     workload = _attach_session(client, runtime, run_kwargs)
                 try:
@@ -2403,6 +2459,8 @@ def _start_runtime_container(runtime, session_id=None):
                     workload.container = container
                 for target, source in trust_copies:
                     lambda_svc._docker_cp_file(container, source, target)
+                if storage_path:
+                    _open_session_storage(container, storage_path)
                 container._vpc_active = 0
                 container._ready_lock = threading.Lock()
                 container._ready_error = None
@@ -2444,6 +2502,8 @@ def _start_runtime_container(runtime, session_id=None):
                     _remove_orphan_containers(client, labels)
                 raise RuntimeError(f"Could not start runtime image {image}: {error}") from error
         container._ministack_last_used = _session_clock()
+        if key in _session_storage:
+            _session_storage[key][1] = container._ministack_last_used
         return container
 
 
@@ -2692,7 +2752,7 @@ def _command_stream(api, exec_id, output, token, container_id, timeout):
 
 
 def _stop_runtime_session(runtime_arn, headers, body, query_params=None):
-    """StopRuntimeSession: end the session's container and discard its filesystem."""
+    """StopRuntimeSession: end the session's container. Only its session storage is kept, for the next call."""
     session_id, error = _session_id_error(headers)
     if error:
         return error
