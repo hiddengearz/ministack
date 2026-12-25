@@ -810,6 +810,10 @@ def test_cfn_firewall_config(cfn, route53resolver, ec2):
     ("ListFirewallRuleGroupAssociations", {"FirewallRuleGroupId": "rg", "VpcId": "vpc-1"}, ["*"]),
     ("TagResource", {"ResourceArn": "arn:aws:route53resolver:us-east-1:123:firewall-rule-group/rg"},
      ["firewall-rule-group/rg"]),
+    ("DeleteFirewallRuleGroup", {"FirewallRuleGroupId": "rg", "FirewallDomainListId": "dl"},
+     ["firewall-rule-group/rg"]),
+    ("DisassociateFirewallRuleGroup", {"FirewallRuleGroupAssociationId": "as", "FirewallRuleGroupId": "rg"},
+     ["firewall-rule-group-association/as"]),
     ("GetFirewallConfig", {}, ["*"]),
     ("GetFirewallConfig", [], ["*"]),
 ])
@@ -819,9 +823,18 @@ def test_iam_resources(operation, body, expected):
     prefix = "arn:aws:route53resolver:us-east-1:123:"
     arns = [r if r == "*" else prefix + r for r in expected]
     raw = json.dumps(body).encode()
-    assert route53resolver_resource_arns(operation, raw, "us-east-1", "123") == arns
     headers = {"x-amz-target": f"Route53Resolver.{operation}"}
+    assert route53resolver_resource_arns(headers, raw, "us-east-1", "123") == arns
     assert extract_resource_arn("route53resolver", "POST", "/", headers, raw, {}, "us-east-1", "123") == arns[0]
+
+
+def test_iam_action_is_the_operation_that_runs():
+    from ministack.core.iam_actions import extract_iam_action
+
+    headers = {"x-amz-target": "Route53Resolver.UpdateFirewallConfig"}
+    query = {"Action": ["ListFirewallConfigs"]}
+    assert extract_iam_action("route53resolver", "POST", "/", headers, b"{}", query
+                              ) == "route53resolver:UpdateFirewallConfig"
 
 
 @pytest.mark.auth_contract

@@ -3612,8 +3612,7 @@ async def _dispatch_service_request(
                         resource_arn = extra_arn
                         break
             if service == "route53resolver" and not denied:
-                for extra_arn in route53resolver_resource_arns(iam_action.split(":", 1)[1], body, region,
-                                                               get_account_id())[1:]:
+                for extra_arn in route53resolver_resource_arns(headers, body, region, get_account_id())[1:]:
                     denied = enforce(access_key, iam_action, service, region, resource_arn=extra_arn,
                                      service_context=service_context)
                     if denied:

@@ -852,8 +852,9 @@ def extract_iam_action(service: str, method: str, path: str,
 
     if service not in _REST_SERVICES and not (service == "ses" and path.startswith("/v2/")):
         # Tier 1: Action query param (query-protocol services)
-        action_name = _action_from_query(query_params, body,
-                                         headers.get("content-type", ""))
+        # The Route 53 Resolver handler reads only the target header, so an Action parameter must not name the action.
+        action_name = None if service == "route53resolver" else _action_from_query(
+            query_params, body, headers.get("content-type", ""))
         if not action_name:
             # Tier 2: X-Amz-Target header (JSON-protocol services)
             action_name = _action_from_target(headers)
@@ -1698,7 +1699,7 @@ def extract_resource_arn(service: str, method: str, path: str,
         return "*"
 
     if service == "route53resolver":
-        return route53resolver_resource_arns(_action_from_target(headers), body, region, account_id)[0]
+        return route53resolver_resource_arns(headers, body, region, account_id)[0]
 
     if service == "cloudfront":
         # REST: /2020-05-31/distribution/{id}, /2020-05-31/vpc-origin/{id}
@@ -2127,33 +2128,46 @@ def ecr_repository_arns(body: bytes, region: str, account_id: str) -> list[str]:
     return [f"arn:aws:ecr:{region}:{account_id}:repository/{name}" for name in names] or ["*"]
 
 
-def route53resolver_resource_arns(operation: str | None, body: bytes, region: str, account_id: str) -> list[str]:
-    """Every DNS Firewall resource a call is authorized on, per the Service Authorization Reference."""
-    def arn(kind, field=None):
-        name = _safe_json_field(body, field) if field else "*"
-        return [f"arn:aws:route53resolver:{region}:{account_id}:{kind}/{name}"] if name else []
+_LIST, _GROUP, _ASSOCIATION, _CONFIG = (
+    ("firewall-domain-list", "FirewallDomainListId"),
+    ("firewall-rule-group", "FirewallRuleGroupId"),
+    ("firewall-rule-group-association", "FirewallRuleGroupAssociationId"),
+    ("firewall-config", "ResourceId"),  # a request names the VPC, never the config's own ID
+)
+# Operation -> the (resource type, request field) pairs it is authorized on. A create has no ID yet.
+_ROUTE53RESOLVER_RESOURCES = {
+    "CreateFirewallDomainList": [("firewall-domain-list", None)],
+    "GetFirewallDomainList": [_LIST],
+    "DeleteFirewallDomainList": [_LIST],
+    "UpdateFirewallDomains": [_LIST],
+    "ListFirewallDomains": [_LIST],
+    "CreateFirewallRuleGroup": [("firewall-rule-group", None)],
+    "GetFirewallRuleGroup": [_GROUP],
+    "DeleteFirewallRuleGroup": [_GROUP],
+    "ListFirewallRules": [_GROUP],
+    "CreateFirewallRule": [_GROUP, _LIST],
+    "UpdateFirewallRule": [_GROUP, _LIST],
+    "DeleteFirewallRule": [_GROUP, _LIST],
+    "AssociateFirewallRuleGroup": [("firewall-rule-group-association", None)],
+    "GetFirewallRuleGroupAssociation": [_ASSOCIATION],
+    "UpdateFirewallRuleGroupAssociation": [_ASSOCIATION],
+    "DisassociateFirewallRuleGroup": [_ASSOCIATION],
+    "GetFirewallConfig": [_CONFIG],
+    "UpdateFirewallConfig": [_CONFIG],
+}
 
-    operation = operation or ""
+
+def route53resolver_resource_arns(headers: dict, body: bytes, region: str, account_id: str) -> list[str]:
+    """Every DNS Firewall resource a call is authorized on, per the Service Authorization Reference."""
+    operation = _action_from_target(headers)
     if operation in ("TagResource", "UntagResource", "ListTagsForResource"):
-        arns = [_safe_json_field(body, "ResourceArn")]
-    elif operation in ("GetFirewallConfig", "UpdateFirewallConfig"):
-        # A request names the VPC, never the config's own ID.
-        arns = arn("firewall-config", "ResourceId")
-    elif operation == "CreateFirewallDomainList":
-        arns = arn("firewall-domain-list")
-    elif operation == "CreateFirewallRuleGroup":
-        arns = arn("firewall-rule-group")
-    elif operation == "AssociateFirewallRuleGroup":
-        arns = arn("firewall-rule-group-association")
-    elif operation in ("CreateFirewallRule", "UpdateFirewallRule", "DeleteFirewallRule"):
-        arns = arn("firewall-rule-group", "FirewallRuleGroupId") + arn("firewall-domain-list", "FirewallDomainListId")
-    elif operation == "ListFirewallRuleGroupAssociations":
-        arns = []  # its rule group is a filter, not the resource
-    else:
-        arns = (arn("firewall-domain-list", "FirewallDomainListId")
-                or arn("firewall-rule-group", "FirewallRuleGroupId")
-                or arn("firewall-rule-group-association", "FirewallRuleGroupAssociationId"))
-    return [a for a in arns if a] or ["*"]
+        return [_safe_json_field(body, "ResourceArn") or "*"]
+    arns = []
+    for kind, field in _ROUTE53RESOLVER_RESOURCES.get(operation, []):
+        name = _safe_json_field(body, field) if field else "*"
+        if name:
+            arns.append(f"arn:aws:route53resolver:{region}:{account_id}:{kind}/{name}")
+    return arns or ["*"]
 
 
 def dynamodb_resource_arns(body: bytes, region: str, account_id: str) -> list[str]:
