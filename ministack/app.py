@@ -3439,6 +3439,7 @@ async def _dispatch_service_request(
             logs_service_context,
             request_field_context,
             request_tag_context,
+            route53resolver_resource_arns,
             s3_access_point_resources,
             s3_foreign_denial_message,
             s3_service_context,
@@ -3607,6 +3608,13 @@ async def _dispatch_service_request(
             if iam_action == "ecr:DescribeRepositories" and not denied:
                 for extra_arn in ecr_repository_arns(body, region, get_account_id())[1:]:
                     denied = enforce(access_key, iam_action, service, region, resource_arn=extra_arn)
+                    if denied:
+                        resource_arn = extra_arn
+                        break
+            if service == "route53resolver" and not denied:
+                for extra_arn in route53resolver_resource_arns(headers, body, region, get_account_id())[1:]:
+                    denied = enforce(access_key, iam_action, service, region, resource_arn=extra_arn,
+                                     service_context=service_context)
                     if denied:
                         resource_arn = extra_arn
                         break

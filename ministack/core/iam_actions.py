@@ -852,8 +852,9 @@ def extract_iam_action(service: str, method: str, path: str,
 
     if service not in _REST_SERVICES and not (service == "ses" and path.startswith("/v2/")):
         # Tier 1: Action query param (query-protocol services)
-        action_name = _action_from_query(query_params, body,
-                                         headers.get("content-type", ""))
+        # The Route 53 Resolver handler reads only the target header, so an Action parameter must not name the action.
+        action_name = None if service == "route53resolver" else _action_from_query(
+            query_params, body, headers.get("content-type", ""))
         if not action_name:
             # Tier 2: X-Amz-Target header (JSON-protocol services)
             action_name = _action_from_target(headers)
@@ -1192,7 +1193,7 @@ def extract_resource_arn(service: str, method: str, path: str,
         return f"arn:aws:s3:::{bucket}"
 
     if service == "dynamodb":
-        resources = dynamodb_resource_arns(body, region, account_id)
+        resources = dynamodb_resource_arns(body, region, account_id, _action_from_target(headers))
         if resources:
             return resources[0]
         return "*"
@@ -1697,6 +1698,9 @@ def extract_resource_arn(service: str, method: str, path: str,
             return f"arn:aws:route53:::hostedzone/{zone_id}"
         return "*"
 
+    if service == "route53resolver":
+        return route53resolver_resource_arns(headers, body, region, account_id)[0]
+
     if service == "cloudfront":
         # REST: /2020-05-31/distribution/{id}, /2020-05-31/vpc-origin/{id}
         parts = [p for p in path.split("/") if p]
@@ -2124,7 +2128,55 @@ def ecr_repository_arns(body: bytes, region: str, account_id: str) -> list[str]:
     return [f"arn:aws:ecr:{region}:{account_id}:repository/{name}" for name in names] or ["*"]
 
 
-def dynamodb_resource_arns(body: bytes, region: str, account_id: str) -> list[str]:
+_LIST, _GROUP, _ASSOCIATION, _CONFIG = (
+    ("firewall-domain-list", "FirewallDomainListId"),
+    ("firewall-rule-group", "FirewallRuleGroupId"),
+    ("firewall-rule-group-association", "FirewallRuleGroupAssociationId"),
+    ("firewall-config", "ResourceId"),  # a request names the VPC, never the config's own ID
+)
+# Operation -> the (resource type, request field) pairs it is authorized on. A create has no ID yet.
+_ROUTE53RESOLVER_RESOURCES = {
+    "CreateFirewallDomainList": [("firewall-domain-list", None)],
+    "GetFirewallDomainList": [_LIST],
+    "DeleteFirewallDomainList": [_LIST],
+    "UpdateFirewallDomains": [_LIST],
+    "ListFirewallDomains": [_LIST],
+    "CreateFirewallRuleGroup": [("firewall-rule-group", None)],
+    "GetFirewallRuleGroup": [_GROUP],
+    "DeleteFirewallRuleGroup": [_GROUP],
+    "ListFirewallRules": [_GROUP],
+    "CreateFirewallRule": [_GROUP, _LIST],
+    "UpdateFirewallRule": [_GROUP, _LIST],
+    "DeleteFirewallRule": [_GROUP, _LIST],
+    "AssociateFirewallRuleGroup": [("firewall-rule-group-association", None)],
+    "GetFirewallRuleGroupAssociation": [_ASSOCIATION],
+    "UpdateFirewallRuleGroupAssociation": [_ASSOCIATION],
+    "DisassociateFirewallRuleGroup": [_ASSOCIATION],
+    "GetFirewallConfig": [_CONFIG],
+    "UpdateFirewallConfig": [_CONFIG],
+}
+
+
+def route53resolver_resource_arns(headers: dict, body: bytes, region: str, account_id: str) -> list[str]:
+    """Every DNS Firewall resource a call is authorized on, per the Service Authorization Reference."""
+    operation = _action_from_target(headers)
+    if operation in ("TagResource", "UntagResource", "ListTagsForResource"):
+        return [_safe_json_field(body, "ResourceArn") or "*"]
+    arns = []
+    for kind, field in _ROUTE53RESOLVER_RESOURCES.get(operation, []):
+        name = _safe_json_field(body, field) if field else "*"
+        if name:
+            arns.append(f"arn:aws:route53resolver:{region}:{account_id}:{kind}/{name}")
+    return arns or ["*"]
+
+
+# The operations whose input has an IndexName. Any other ignores one, so it must not name the resource.
+_DYNAMODB_INDEX_OPERATIONS = frozenset({
+    "Query", "Scan", "SearchVectors", "DescribeContributorInsights", "UpdateContributorInsights",
+})
+
+
+def dynamodb_resource_arns(body: bytes, region: str, account_id: str, operation: str | None = None) -> list[str]:
     """Return every table ARN addressed by a DynamoDB JSON request."""
     try:
         data = json.loads(body or b"{}")
@@ -2136,7 +2188,7 @@ def dynamodb_resource_arns(body: bytes, region: str, account_id: str) -> list[st
         # Tag and resource-policy actions are checked on the table or stream they name.
         return [resource]
     if isinstance(table, str) and table:
-        index = data.get("IndexName")
+        index = data.get("IndexName") if operation is None or operation in _DYNAMODB_INDEX_OPERATIONS else None
         suffix = f"/index/{index}" if isinstance(index, str) and index else ""
         return [_dynamodb_table_arn(table, region, account_id) + suffix]
     else:
@@ -2255,14 +2307,18 @@ _DYNAMODB_TRANSACT_ITEM_ACTIONS = {
 
 
 def _dynamodb_partition_key(table_arn: str) -> str | None:
-    """The partition key attribute of the table an ARN names, or None when the table is unknown."""
+    """The partition key attribute of the table or index an ARN names, or None when it is unknown."""
     from ministack.services import dynamodb as ddb
 
     parts = table_arn.split(":", 5)
     if len(parts) < 6 or not parts[5].startswith("table/"):
         return None
-    table = ddb._tables.get_scoped(parts[4], parts[3], parts[5][len("table/"):].split("/", 1)[0])
-    for element in (table or {}).get("KeySchema", []):
+    name, _, index = parts[5][len("table/"):].partition("/index/")
+    keyed = ddb._tables.get_scoped(parts[4], parts[3], name.split("/", 1)[0]) or {}
+    if index:
+        indexes = (keyed.get("GlobalSecondaryIndexes") or []) + (keyed.get("LocalSecondaryIndexes") or [])
+        keyed = next((i for i in indexes if i.get("IndexName") == index), {})
+    for element in keyed.get("KeySchema", []):
         if element.get("KeyType") == "HASH":
             return element.get("AttributeName")
     return None

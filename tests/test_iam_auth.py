@@ -17,6 +17,7 @@ import io
 import json
 import re
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from urllib.parse import urlencode
 
@@ -7064,3 +7065,51 @@ def test_batch_iam_action(service, operation, action, protocol):
     headers = {"x-amz-target": f"{service}.{operation}"} if protocol == "json" else {}
     params = {"Action": operation} if protocol == "query" else {}
     assert extract_iam_action(service, "POST", "/", headers, b"", params) == action
+
+
+@pytest.mark.auth_contract
+def test_dynamodb_leading_keys_of_an_index_query(ddb, iam_user, auth_enabled):
+    """A query on an index is checked on the index's own partition key, not the table's."""
+    name = f"lk-index-{uuid.uuid4().hex[:8]}"
+
+    def keys(partition, sort):
+        return [{"AttributeName": partition, "KeyType": "HASH"}, {"AttributeName": sort, "KeyType": "RANGE"}]
+
+    index = {"Projection": {"ProjectionType": "ALL"}}
+    arn = ddb.create_table(
+        TableName=name, BillingMode="PAY_PER_REQUEST", KeySchema=keys("pk", "sk"),
+        AttributeDefinitions=[{"AttributeName": a, "AttributeType": "S"} for a in ("pk", "sk", "gpk", "lsk")],
+        GlobalSecondaryIndexes=[{**index, "IndexName": "global", "KeySchema": keys("gpk", "sk")}],
+        LocalSecondaryIndexes=[{**index, "IndexName": "local", "KeySchema": keys("pk", "lsk")}],
+    )["TableDescription"]["TableArn"]
+    ddb.get_waiter("table_exists").wait(TableName=name)
+    client = iam_user(policy={"Statement": [{
+        "Effect": "Allow", "Action": "dynamodb:Query", "Resource": f"{arn}/index/*",
+        "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["mine"]},
+                      "Null": {"dynamodb:LeadingKeys": "false"}},
+    }]}).client("dynamodb")
+
+    def query(index_name, condition, **values):
+        return client.query(TableName=name, IndexName=index_name, KeyConditionExpression=condition,
+                            ExpressionAttributeValues={f":{k}": {"S": v} for k, v in values.items()})
+
+    try:
+        ddb.put_item(TableName=name, Item={a: {"S": "mine"} for a in ("pk", "sk", "gpk", "lsk")})
+        assert query("global", "gpk = :v", v="mine")["Count"] == 1
+        assert query("local", "pk = :v", v="mine")["Count"] == 1
+        if auth_enabled:
+            for index_name, condition in (("global", "gpk = :v"), ("local", "pk = :v")):
+                with pytest.raises(ClientError) as exc:
+                    query(index_name, condition, v="theirs")
+                assert exc.value.response["Error"]["Code"] == "AccessDeniedException"
+    finally:
+        ddb.delete_table(TableName=name)
+
+
+@pytest.mark.parametrize("operation,suffix", [("Query", "/index/by-email"), ("Scan", "/index/by-email"),
+                                              ("GetItem", ""), ("PutItem", ""), ("DeleteItem", "")])
+def test_dynamodb_stray_index_name_does_not_change_the_resource(operation, suffix):
+    headers = {"x-amz-target": f"DynamoDB_20120810.{operation}"}
+    body = json.dumps({"TableName": "users", "IndexName": "by-email"}).encode()
+    assert extract_resource_arn("dynamodb", "POST", "/", headers, body, {}, "us-east-1", "123") == (
+        f"arn:aws:dynamodb:us-east-1:123:table/users{suffix}")
