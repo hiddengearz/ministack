@@ -791,8 +791,23 @@ def _fake_docker(monkeypatch, port, *, fail=False, network=None, networks=None,
             if fail_on_start:
                 raise TimeoutError("Docker start timed out")
 
+        def put_archive(self, _path, _data):
+            return True
+
         def remove(self, force=False, v=False):
             removed.append(force)
+
+    class Volumes:
+        def __init__(self):
+            self.live = []
+
+        def create(self, labels=None):
+            volume = types.SimpleNamespace(name=_uuid_mod.uuid4().hex, labels=labels)
+            volume.remove = lambda: self.live.remove(volume)
+            self.live.append(volume)
+            return volume
+
+    volumes = Volumes()
 
     class Containers:
         def get(self, _name):
@@ -817,8 +832,10 @@ def _fake_docker(monkeypatch, port, *, fail=False, network=None, networks=None,
 
     fake_docker = types.SimpleNamespace(
         errors=types.SimpleNamespace(ImageNotFound=ImageNotFound),
+        types=types.SimpleNamespace(Mount=lambda target, source, **kwargs: {"Target": target, "Source": source}),
         from_env=lambda **_kwargs: types.SimpleNamespace(
             containers=Containers(),
+            volumes=volumes,
             images=types.SimpleNamespace(pull=lambda image: pulled.append(image)),
             ping=lambda: True,
         ),
@@ -3405,6 +3422,105 @@ def test_sessions_and_commands_against_a_real_container():
     finally:
         agentcore._delete_agent_runtime(runtime["agentRuntimeId"])
         client.images.remove(image, force=True)
+
+
+_SESSION_STORAGE = [{"sessionStorage": {"mountPath": "/mnt/workspace"}}]
+
+
+@pytest.mark.skipif(not _docker_reachable(), reason="needs Docker to run the runtime image")
+def test_session_storage_survives_a_stop_in_a_real_container():
+    """filesystemConfigurations.sessionStorage: only files under the mount path outlive the session's compute."""
+    import docker
+
+    client = docker.from_env()
+    image = "ministack-agentcore-storage-test:1"
+    # A non-root image, as agent images are: the mount has to be writable by it.
+    dockerfile = "FROM python:3-slim\nRUN echo '%s' | base64 -d > /server.py\nUSER 1000\nCMD [\"python\", \"/server.py\"]\n" % (
+        base64.b64encode(_FIXTURE_SERVER.encode()).decode())
+    subprocess.run(["docker", "build", "-q", "-t", image, "-"], input=dockerfile.encode(), check=True,
+                   capture_output=True, timeout=300)
+    runtime = _runtime("real_storage", image, filesystemConfigurations=_SESSION_STORAGE)
+    runtime_id, arn = runtime["agentRuntimeId"], runtime["agentRuntimeArn"]
+
+    def run(command, session=_SESSION_A):
+        status, _, body = _command(arn, command, session)
+        assert status == 200, body
+        chunks = [payload for _, payload in _events(_run_stream(body))]
+        return ("".join(c["contentDelta"].get("stdout", "") for c in chunks if "contentDelta" in c),
+                chunks[-1]["contentStop"]["exitCode"])
+
+    def volumes():
+        return client.volumes.list(filters={"label": f"ministack.agentcore.runtime={runtime_id}"})
+
+    try:
+        assert run("ls -A /mnt/workspace") == ("", 0)              # empty on the first call
+        assert run("touch /mnt/workspace/kept /tmp/lost")[1] == 0
+        assert _stop(arn, _SESSION_A)[0] == 200
+        assert run("ls -A /mnt/workspace") == ("kept\n", 0)
+        assert run("ls /tmp/lost")[1] != 0
+        assert run("ls -A /mnt/workspace", _SESSION_B) == ("", 0)  # another session has its own storage
+        assert len(volumes()) == 2
+        status, _, _ = agentcore._update_agent_runtime(runtime_id, json.dumps({
+            "agentRuntimeArtifact": {"containerConfiguration": {"containerUri": image}}, "roleArn": _ROLE,
+            "networkConfiguration": _NET}).encode())
+        assert status == 200
+        assert run("ls -A /mnt/workspace") == ("", 0)              # a new version starts with fresh storage
+    finally:
+        agentcore._delete_agent_runtime(runtime_id)
+        left = volumes()
+        client.images.remove(image, force=True)
+    assert left == []
+
+
+def test_session_storage_outlives_idle_compute_for_fourteen_days(monkeypatch):
+    server, thread, _ = _worker()
+    started, _ = _fake_docker(monkeypatch, server.server_port)
+    now = [1000.0]
+    monkeypatch.setattr(agentcore, "_session_clock", lambda: now[0])
+    runtime = _runtime("storage_expiry", filesystemConfigurations=_SESSION_STORAGE)
+    arn = runtime["agentRuntimeArn"]
+
+    def mounted(session=_SESSION_A):
+        _, _, body = _invoke(arn, _session_headers(session))
+        asyncio.run(body.runner(_discard, None))
+        return started[-1][1]["mounts"][0]
+
+    try:
+        first = mounted()
+        assert first["Target"] == "/mnt/workspace"
+        now[0] += 1000                       # past the default idle timeout: new container, same storage
+        assert mounted() == first and len(started) == 2
+        now[0] += 14 * 86400 - 1
+        assert mounted() == first            # each call restarts the fourteen days
+        now[0] += 14 * 86400 + 1
+        mounted(_SESSION_B)                  # any call reclaims storage nobody resumed
+        assert len(agentcore._docker_client().volumes.live) == 1
+        assert mounted() != first
+        agentcore.reset()
+        assert agentcore._docker_client().volumes.live == []
+    finally:
+        agentcore.reset()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_no_session_storage_without_the_configuration_or_a_session(monkeypatch):
+    server, thread, _ = _worker()
+    started, _ = _fake_docker(monkeypatch, server.server_port)
+    plain = _runtime("storage_none")
+    configured = _runtime("storage_no_session", filesystemConfigurations=_SESSION_STORAGE)
+    try:
+        for arn, headers in ((plain["agentRuntimeArn"], _session_headers(_SESSION_A)),
+                             (configured["agentRuntimeArn"], None)):
+            _, _, body = _invoke(arn, headers)
+            asyncio.run(body.runner(_discard, None))
+        assert [kwargs.get("mounts") for _, kwargs in started] == [None, None]
+    finally:
+        agentcore.reset()
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 def test_idle_timeout_defaults_to_max_lifetime_when_that_is_shorter(monkeypatch):
