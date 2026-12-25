@@ -785,3 +785,77 @@ def test_cfn_firewall_config(cfn, route53resolver, ec2):
 
     cfn.delete_stack(StackName=name)
     assert _stack_status(cfn, name) == "GONE"
+
+
+# ---------------------------------------------------------------------------
+# IAM permissions
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("operation, body, expected", [
+    ("GetFirewallConfig", {"ResourceId": "vpc-1"}, ["firewall-config/vpc-1"]),
+    ("UpdateFirewallConfig", {"ResourceId": "vpc-1", "FirewallFailOpen": "DISABLED"}, ["firewall-config/vpc-1"]),
+    ("ListFirewallConfigs", {}, ["*"]),
+    ("CreateFirewallDomainList", {"Name": "n"}, ["firewall-domain-list/*"]),
+    ("UpdateFirewallDomains", {"FirewallDomainListId": "dl"}, ["firewall-domain-list/dl"]),
+    ("ListFirewallDomainLists", {}, ["*"]),
+    ("CreateFirewallRuleGroup", {"Name": "n"}, ["firewall-rule-group/*"]),
+    ("ListFirewallRules", {"FirewallRuleGroupId": "rg"}, ["firewall-rule-group/rg"]),
+    ("CreateFirewallRule", {"FirewallRuleGroupId": "rg", "FirewallDomainListId": "dl"},
+     ["firewall-rule-group/rg", "firewall-domain-list/dl"]),
+    ("DeleteFirewallRule", {"FirewallRuleGroupId": "rg"}, ["firewall-rule-group/rg"]),
+    ("AssociateFirewallRuleGroup", {"FirewallRuleGroupId": "rg", "VpcId": "vpc-1"},
+     ["firewall-rule-group-association/*"]),
+    ("UpdateFirewallRuleGroupAssociation", {"FirewallRuleGroupAssociationId": "as"},
+     ["firewall-rule-group-association/as"]),
+    ("ListFirewallRuleGroupAssociations", {"FirewallRuleGroupId": "rg", "VpcId": "vpc-1"}, ["*"]),
+    ("TagResource", {"ResourceArn": "arn:aws:route53resolver:us-east-1:123:firewall-rule-group/rg"},
+     ["firewall-rule-group/rg"]),
+    ("GetFirewallConfig", {}, ["*"]),
+    ("GetFirewallConfig", [], ["*"]),
+])
+def test_iam_resources(operation, body, expected):
+    from ministack.core.iam_actions import extract_resource_arn, route53resolver_resource_arns
+
+    prefix = "arn:aws:route53resolver:us-east-1:123:"
+    arns = [r if r == "*" else prefix + r for r in expected]
+    raw = json.dumps(body).encode()
+    assert route53resolver_resource_arns(operation, raw, "us-east-1", "123") == arns
+    headers = {"x-amz-target": f"Route53Resolver.{operation}"}
+    assert extract_resource_arn("route53resolver", "POST", "/", headers, raw, {}, "us-east-1", "123") == arns[0]
+
+
+@pytest.mark.auth_contract
+def test_firewall_config_permissions(ec2, iam_user, auth_enabled):
+    vpc, other = _vpc(ec2), _vpc(ec2)
+    prefix = "arn:aws:route53resolver:us-east-1:000000000000:firewall-config/"
+    actions = ["route53resolver:UpdateFirewallConfig", "route53resolver:GetFirewallConfig"]
+    for resource, allowed in ((prefix + "*", (vpc, other)), (prefix + vpc, (vpc,))):
+        client = iam_user(policy={"Statement": [{"Effect": "Allow", "Action": actions, "Resource": resource}]}
+                          ).client("route53resolver")
+        for vpc_id in (vpc, other):
+            if auth_enabled and vpc_id not in allowed:
+                with pytest.raises(ClientError) as exc:
+                    client.get_firewall_config(ResourceId=vpc_id)
+                assert "AccessDenied" in _code(exc)
+            else:
+                client.update_firewall_config(ResourceId=vpc_id, FirewallFailOpen="DISABLED")
+                assert client.get_firewall_config(ResourceId=vpc_id)["FirewallConfig"]["ResourceId"] == vpc_id
+
+
+@pytest.mark.auth_contract
+def test_firewall_rule_needs_group_and_domain_list(route53resolver, iam_user, auth_enabled):
+    group, domains, other = _rule_group(route53resolver), _domain_list(route53resolver), _domain_list(route53resolver)
+    client = iam_user(policy={"Statement": [{"Effect": "Allow", "Action": "route53resolver:CreateFirewallRule",
+                                             "Resource": [group["Arn"], domains["Arn"]]}]}).client("route53resolver")
+
+    def create(domain_list, priority):
+        client.create_firewall_rule(CreatorRequestId=_name("req"), FirewallRuleGroupId=group["Id"], Name="r",
+                                    FirewallDomainListId=domain_list["Id"], Priority=priority, Action="ALLOW")
+
+    create(domains, 1)
+    if auth_enabled:
+        with pytest.raises(ClientError) as exc:
+            create(other, 2)
+        assert "AccessDenied" in _code(exc)
+    else:
+        create(other, 2)

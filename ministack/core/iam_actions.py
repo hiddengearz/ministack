@@ -1697,6 +1697,9 @@ def extract_resource_arn(service: str, method: str, path: str,
             return f"arn:aws:route53:::hostedzone/{zone_id}"
         return "*"
 
+    if service == "route53resolver":
+        return route53resolver_resource_arns(_action_from_target(headers), body, region, account_id)[0]
+
     if service == "cloudfront":
         # REST: /2020-05-31/distribution/{id}, /2020-05-31/vpc-origin/{id}
         parts = [p for p in path.split("/") if p]
@@ -2122,6 +2125,35 @@ def ecr_repository_arns(body: bytes, region: str, account_id: str) -> list[str]:
     if not isinstance(names, list) or any(not isinstance(n, str) or not n.strip() or ":" in n for n in names):
         return []
     return [f"arn:aws:ecr:{region}:{account_id}:repository/{name}" for name in names] or ["*"]
+
+
+def route53resolver_resource_arns(operation: str | None, body: bytes, region: str, account_id: str) -> list[str]:
+    """Every DNS Firewall resource a call is authorized on, per the Service Authorization Reference."""
+    def arn(kind, field=None):
+        name = _safe_json_field(body, field) if field else "*"
+        return [f"arn:aws:route53resolver:{region}:{account_id}:{kind}/{name}"] if name else []
+
+    operation = operation or ""
+    if operation in ("TagResource", "UntagResource", "ListTagsForResource"):
+        arns = [_safe_json_field(body, "ResourceArn")]
+    elif operation in ("GetFirewallConfig", "UpdateFirewallConfig"):
+        # A request names the VPC, never the config's own ID.
+        arns = arn("firewall-config", "ResourceId")
+    elif operation == "CreateFirewallDomainList":
+        arns = arn("firewall-domain-list")
+    elif operation == "CreateFirewallRuleGroup":
+        arns = arn("firewall-rule-group")
+    elif operation == "AssociateFirewallRuleGroup":
+        arns = arn("firewall-rule-group-association")
+    elif operation in ("CreateFirewallRule", "UpdateFirewallRule", "DeleteFirewallRule"):
+        arns = arn("firewall-rule-group", "FirewallRuleGroupId") + arn("firewall-domain-list", "FirewallDomainListId")
+    elif operation == "ListFirewallRuleGroupAssociations":
+        arns = []  # its rule group is a filter, not the resource
+    else:
+        arns = (arn("firewall-domain-list", "FirewallDomainListId")
+                or arn("firewall-rule-group", "FirewallRuleGroupId")
+                or arn("firewall-rule-group-association", "FirewallRuleGroupAssociationId"))
+    return [a for a in arns if a] or ["*"]
 
 
 def dynamodb_resource_arns(body: bytes, region: str, account_id: str) -> list[str]:
